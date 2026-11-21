@@ -590,74 +590,77 @@ Future<void> deploySecretOnRemote(
   });
 }
 
-Future<void> syncSecrets(
+/// Reads and decrypts the secrets in [secretNames] for deployment to
+/// [nodeName], and replaces the placeholders in their values with
+/// [substitutions]. Nothing is sent to the node.
+///
+/// Returns the values by name, each name once. A missing secret is left out
+/// with a warning (see [loadSecretForDeploy]); any other error is thrown, so
+/// the deployment stops before anything is written to the node.
+Future<Map<String, String>> loadSecretsForDeploy(
   Directory workingDir,
-  Iterable<ClusterNode> cluster,
-  ClusterNode node,
-  List<String> expectedSecrets,
-  SSHClient sshClient, {
-  required String secretsPwd,
-  bool debug = false,
-  bool overlayNetwork = true,
+  String secretsPwd,
+  Iterable<String> secretNames, {
+  required String nodeName,
+  required Map<String, String> substitutions,
 }) async {
-  // Create list of variable substitutions
-  final substitutions = Map.fromEntries(
-      cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
-
-  if (overlayNetwork) {
-    final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
-    for (final entry in overlayMeshIps.entries) {
-      substitutions['${entry.key}.overlayIp'] = entry.value;
-    }
+  final secrets = <String, String>{};
+  for (final secretName in secretNames.toSet()) {
+    final secret = await loadSecretForDeploy(workingDir, secretsPwd, secretName,
+        nodeName: nodeName);
+    if (secret == null) continue;
+    secrets[secretName] = substitute(secret, substitutions);
   }
+  return secrets;
+}
 
-  Map<String, String> nodeSubstitutions = Map.from(substitutions);
-  nodeSubstitutions['localhost.hostname'] = node.name;
-  nodeSubstitutions['localhost.ipv4'] = node.ipAddr;
-  nodeSubstitutions['localhost.overlayIp'] =
-      substitutions['${node.name}.overlayIp'] ??
-          '-- overlayIp not found in etcd --';
-
+/// Encrypts each of [secrets] (values by name, see [loadSecretsForDeploy])
+/// on [node] into `/root/secrets/<name>` with `systemd-creds encrypt`.
+Future<void> deploySecretsOnNode(
+  Directory workingDir,
+  ClusterNode node,
+  Map<String, String> secrets,
+  SSHClient sshClient, {
+  bool debug = false,
+}) async {
   final sftp = await sshClient.sftp();
-  await sftpMkDir(sftp, '/root/secrets');
-
-  if (expectedSecrets.isNotEmpty) {
-    if (debug) echoDebug("Deploy secrets on node ${node.name}");
-    if (debug) echoDebug('Expected secrets: $expectedSecrets');
-    // Deploy secrets to target node. A missing secret is skipped with a
-    // warning; a secret that exists but cannot be read stops the deployment
-    // of this node before anything is removed from /root/secrets.
-    for (final secretName in expectedSecrets) {
-      final secret = await loadSecretForDeploy(
-          workingDir, secretsPwd, secretName,
-          nodeName: node.name);
-      if (secret == null) continue;
-      final newSecret =
-          substitute(secret, substitutions, expectedSecrets: expectedSecrets);
-      await deploySecretOnRemote(
-        workingDir,
-        secretName,
-        newSecret,
-        node,
-        sshClient: sshClient,
-      );
-    }
+  try {
+    await sftpMkDir(sftp, '/root/secrets');
+  } finally {
+    // The SSH client belongs to the caller: close only the SFTP session.
+    await closeSftpQuietly(sftp);
   }
 
-  final expectedFilenamesOnRemot = ['.', '..'];
-  expectedFilenamesOnRemot.addAll(expectedSecrets);
-
-  final listOfFiles = await sftp.listdir('/root/secrets');
-  for (final file in listOfFiles) {
-    if (!expectedFilenamesOnRemot.contains(file.filename)) {
-      echo('/root/secrets/${file.filename}');
-      await sftp.remove('/root/secrets/${file.filename}');
-    }
+  if (secrets.isEmpty) return;
+  if (debug) echoDebug("Deploy secrets on node ${node.name}");
+  if (debug) echoDebug('Secrets: ${secrets.keys.toList()}');
+  for (final entry in secrets.entries) {
+    await deploySecretOnRemote(workingDir, entry.key, entry.value, node,
+        sshClient: sshClient);
   }
-  // The SSH client belongs to the caller: close only the SFTP session.
-  await closeSftpQuietly(sftp);
+}
 
-  // TODO: Garbage collect unused secrets on target node
-  // 1. check what secrets exist on remote
-  // 2. remove if it not exists in expectedSecrets
+/// Removes the files in `/root/secrets` on the node that are not in
+/// [expectedSecrets], the secrets that the node configuration refers to.
+///
+/// A secret that is missing locally is still in [expectedSecrets], so its
+/// copy on the node is kept.
+Future<void> removeUnusedSecretsOnNode(
+  SSHClient sshClient,
+  Iterable<String> expectedSecrets,
+) async {
+  final keep = {'.', '..', ...expectedSecrets};
+  final sftp = await sshClient.sftp();
+  try {
+    await sftpMkDir(sftp, '/root/secrets');
+    for (final file in await sftp.listdir('/root/secrets')) {
+      if (!keep.contains(file.filename)) {
+        echo('/root/secrets/${file.filename}');
+        await sftp.remove('/root/secrets/${file.filename}');
+      }
+    }
+  } finally {
+    // The SSH client belongs to the caller: close only the SFTP session.
+    await closeSftpQuietly(sftp);
+  }
 }

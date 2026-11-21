@@ -255,6 +255,125 @@ Future<void> deployClusterNode(
   await Future.wait(deployments);
 }
 
+/// What `deploy-apps` writes to one node, prepared locally before anything
+/// is sent (see [prepareAppDeployment]).
+class AppDeployment {
+  const AppDeployment({
+    required this.node,
+    required this.nodeConfig,
+    required this.expectedSecrets,
+    required this.expectedNetrcSecrets,
+    required this.secrets,
+  });
+
+  final ClusterNode node;
+
+  /// `nodes/<name>.nix` with the placeholders replaced, or null when the
+  /// node has no such file.
+  final String? nodeConfig;
+
+  /// The names of the secrets that [nodeConfig] refers to, each once.
+  final List<String> expectedSecrets;
+
+  /// The names of the netrc secrets (also in [expectedSecrets]), each once.
+  final List<String> expectedNetrcSecrets;
+
+  /// The secret values by name. A secret that is missing locally is not
+  /// here, but its name is in [expectedSecrets].
+  final Map<String, String> secrets;
+}
+
+/// Prepares the deployment of the apps on [node] without contacting it.
+///
+/// Replaces the placeholders in `<configDir>/nodes/<name>.nix` with
+/// [substitutions] and the `localhost.*` values of [node] (placeholders in
+/// Nix comments are left alone), checks the names of the secrets it refers
+/// to, and reads and decrypts those secrets, with [secretSubstitutions]
+/// replaced in their values.
+///
+/// Throws [InvalidSecretName] (naming the file) for a `[%%secrets/<name>%%]`
+/// placeholder with an invalid name, and the errors of
+/// [loadSecretsForDeploy] for a secret that cannot be read.
+Future<AppDeployment> prepareAppDeployment(
+  Directory workingDir,
+  ClusterNode node, {
+  required Directory configDir,
+  required String secretsPwd,
+  required Map<String, String> substitutions,
+  required Map<String, String> secretSubstitutions,
+}) async {
+  final nodeSubstitutions = {
+    ...substitutions,
+    'localhost.hostname': node.name,
+    'localhost.ipv4': node.ipAddr,
+    'localhost.overlayIp': substitutions['${node.name}.overlayIp'] ??
+        '-- overlayIp not found in etcd --',
+  };
+
+  final expectedSecrets = <String>[];
+  final expectedNetrcSecrets = <String>[];
+  String? nodeConfig;
+  final nodeConfigFile = File('${configDir.path}/nodes/${node.name}.nix');
+  if (nodeConfigFile.existsSync()) {
+    nodeConfig = substitute(
+      await nodeConfigFile.readAsString(),
+      nodeSubstitutions,
+      expectedSecrets: expectedSecrets,
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      skipNixComments: true,
+    );
+  }
+
+  for (final name in expectedSecrets) {
+    if (!isValidSecretName(name)) {
+      throw InvalidSecretName(name, source: nodeConfigFile.path);
+    }
+  }
+
+  final secrets = await loadSecretsForDeploy(
+    workingDir,
+    secretsPwd,
+    expectedSecrets,
+    nodeName: node.name,
+    substitutions: secretSubstitutions,
+  );
+
+  return AppDeployment(
+    node: node,
+    nodeConfig: nodeConfig,
+    expectedSecrets: expectedSecrets.toSet().toList(),
+    expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
+    secrets: secrets,
+  );
+}
+
+/// The files and folders in [appModulesDir], each folder before its
+/// contents, in the order that `deploy-apps` sends them.
+List<FileSystemEntity> _appModuleEntries(Directory appModulesDir) {
+  final entries = <FileSystemEntity>[];
+  final queue = appModulesDir.listSync();
+  while (queue.isNotEmpty) {
+    final item = queue.removeAt(0);
+    if (item is File) {
+      entries.add(item);
+    } else if (item is Directory) {
+      entries.add(item);
+      queue.addAll(item.listSync());
+    }
+  }
+  return entries;
+}
+
+/// Deploys the apps on [nodes]: their secrets, the app modules and their
+/// node configuration (`nodes/<name>.nix`, from [testDir] when given).
+///
+/// Every node is prepared locally first (see [prepareAppDeployment]), so an
+/// invalid secret name or a secret that cannot be read stops the command
+/// before any node is changed. Then each node gets, in this order: its
+/// secrets, the netrc bootstrap, the app modules, its node configuration,
+/// and last the removal of the secrets it no longer uses. The configuration
+/// is written after the files it uses, so a deployment that fails part way
+/// does not leave a configuration that refers to files that are not there.
 Future<void> deployAppsOnNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
@@ -265,85 +384,86 @@ Future<void> deployAppsOnNode(
   // If we are running a test, we add a test directory that contains separate node configurations
   Directory? testDir,
 }) async {
-  // Create list of variable substitutions
-  final substitutions = Map.fromEntries(
+  // Placeholders in secret values: the IP and overlay IP of each node.
+  final clusterSubstitutions = Map.fromEntries(
       cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
 
   if (overlayNetwork) {
     final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
     for (final entry in overlayMeshIps.entries) {
-      substitutions['${entry.key}.overlayIp'] = entry.value;
+      clusterSubstitutions['${entry.key}.overlayIp'] = entry.value;
     }
   }
 
-  // Add cache key for nix-store
+  // Placeholders in node configurations: also the cache key for nix-store.
   final trustedKeys = await getTrustedKeys(workingDir, secretsPwd);
-  substitutions['nix-store.trusted-public-keys'] =
-      "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]";
+  final substitutions = {
+    ...clusterSubstitutions,
+    'nix-store.trusted-public-keys':
+        "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]",
+  };
 
-  final deployments = nodes.map((node) async {
+  // 1. Prepare locally. Nothing has been written to a node yet.
+  final appModulesDir = Directory('${workingDir.path}/app_modules');
+  final appModules = _appModuleEntries(appModulesDir);
+  final deployments = await Future.wait(nodes.map((node) =>
+      prepareAppDeployment(
+        workingDir,
+        node,
+        configDir: testDir ?? workingDir,
+        secretsPwd: secretsPwd,
+        substitutions: substitutions,
+        secretSubstitutions: clusterSubstitutions,
+      )));
+
+  // 2. Write to the nodes.
+  await Future.wait(deployments.map((deployment) async {
+    final node = deployment.node;
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
-    final sftp = await sshClient.sftp();
+    try {
+      await deploySecretsOnNode(
+          workingDir, node, deployment.secrets, sshClient,
+          debug: debug);
 
-    Map<String, String> nodeSubstitutions = Map.from(substitutions);
-    nodeSubstitutions['localhost.hostname'] = node.name;
-    nodeSubstitutions['localhost.ipv4'] = node.ipAddr;
-    nodeSubstitutions['localhost.overlayIp'] =
-        substitutions['${node.name}.overlayIp'] ??
-            '-- overlayIp not found in etcd --';
+      // Bootstrap netrc: the secrets were deployed above, now decrypt and
+      // combine them for the upcoming nixos-rebuild.
+      await bootstrapNetrcOnRemote(
+          sshClient, node.name, deployment.expectedNetrcSecrets,
+          debug: debug);
 
-    final expectedSecrets = <String>[];
-    final expectedNetrcSecrets = <String>[];
-    final nodeConfigFile = File(
-        '${testDir == null ? workingDir.path : testDir.path}/nodes/${node.name}.nix');
-    if (nodeConfigFile.existsSync()) {
-      await sftpSend(
-        sftp,
-        nodeConfigFile.path,
-        '/etc/nixos/${node.name}.nix',
-        substitutions: nodeSubstitutions,
-        expectedSecrets: expectedSecrets,
-        expectedNetrcSecrets: expectedNetrcSecrets,
-      );
-    }
-    await syncSecrets(
-      workingDir,
-      cluster,
-      node,
-      expectedSecrets,
-      sshClient,
-      secretsPwd: secretsPwd,
-      debug: debug,
-      overlayNetwork: overlayNetwork,
-    );
+      final sftp = await sshClient.sftp();
+      try {
+        // Send app modules to the node recursively
+        await sftpMkDir(sftp, '/etc/nixos/app_modules');
+        for (final item in appModules) {
+          final itemRelPath = item.path.replaceFirst(appModulesDir.path, '');
+          if (item is File) {
+            await sftpSend(
+                sftp, item.path, '/etc/nixos/app_modules$itemRelPath');
+          } else {
+            await sftpMkDir(sftp, '/etc/nixos/app_modules$itemRelPath');
+          }
+        }
 
-    // Bootstrap netrc: secrets were deployed by syncSecrets above,
-    // now decrypt and combine them for the upcoming nixos-rebuild.
-    await bootstrapNetrcOnRemote(
-        sshClient, node.name, expectedNetrcSecrets, debug: debug);
-
-    // Create modules directory
-    await sftpMkDir(sftp, '/etc/nixos/app_modules');
-
-    // Send app modules to the node recursively
-    final appModulesDir = Directory('${workingDir.path}/app_modules');
-    final queue = appModulesDir.listSync();
-    while (queue.isNotEmpty) {
-      final item = queue.removeAt(0);
-      final itemRelPath = item.path.replaceFirst(appModulesDir.path, '');
-      if (item is File) {
-        await sftpSend(sftp, item.path, '/etc/nixos/app_modules$itemRelPath');
-      } else if (item is Directory) {
-        await sftpMkDir(sftp, '/etc/nixos/app_modules$itemRelPath');
-        queue.addAll(item.listSync());
+        // The node configuration imports the app modules: write it after
+        // them.
+        final nodeConfig = deployment.nodeConfig;
+        if (nodeConfig != null) {
+          await sftpWrite(sftp, nodeConfig, '/etc/nixos/${node.name}.nix');
+        }
+      } finally {
+        await closeSftpQuietly(sftp);
       }
-    }
-    await closeSshQuietly(sshClient, sftp: sftp);
-  });
 
-  await Future.wait(deployments);
+      // Last, so the secrets of the previous configuration stay until the
+      // new configuration is in place.
+      await removeUnusedSecretsOnNode(sshClient, deployment.expectedSecrets);
+    } finally {
+      await closeSshQuietly(sshClient);
+    }
+  }));
 }
 
 Future<void> registerClusterNode(

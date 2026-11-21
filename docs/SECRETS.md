@@ -232,6 +232,10 @@ services.myapp.credentialFile = "/root/secrets/[%%secrets/api-key%%]";
 
 During deployment, `[%%secrets/api-key%%]` is replaced with the secret name (`api-key`), and the actual encrypted secret file is deployed to `/root/secrets/api-key` on the target node.
 
+### Placeholders in Comments
+
+In a `.nix` file, a placeholder in a Nix comment (`# ...` or `/* ... */`) is left as it is: it is not replaced and the secret is not deployed. A comment can show the syntax, such as `# nix-infra deploys the [%%secrets/<name>%%] placeholders`. A placeholder in a string is replaced, also on a line that starts with `#` inside a `''...''` string (such as a shell script), because that line is part of the string and not a Nix comment.
+
 ### Netrc Secrets (Pre-Build Bootstrap)
 
 ```nix
@@ -242,7 +246,7 @@ infrastructure.netrc-file.credentials = [
 ];
 ```
 
-The `[%%secrets.netrc/<name>%%]` pattern works like regular secrets (deployed encrypted via `syncSecrets`), but additionally triggers a **pre-build bootstrap step**: before `nixos-rebuild switch`, nix-infra decrypts and combines all netrc secrets into `/run/keys/combined-netrc` on the remote machine. This solves the bootstrap problem where `nixos-rebuild` needs netrc credentials to fetch from private repos (e.g., via `builtins.fetchTarball`), but the NixOS module's `ExecStartPre` only runs after a successful rebuild.
+The `[%%secrets.netrc/<name>%%]` pattern works like regular secrets (deployed encrypted via `deploySecretsOnNode`), but additionally triggers a **pre-build bootstrap step**: before `nixos-rebuild switch`, nix-infra decrypts and combines all netrc secrets into `/run/keys/combined-netrc` on the remote machine. This solves the bootstrap problem where `nixos-rebuild` needs netrc credentials to fetch from private repos (e.g., via `builtins.fetchTarball`), but the NixOS module's `ExecStartPre` only runs after a successful rebuild.
 
 See [PRIVATE_REPO_PACKAGES.md](./PRIVATE_REPO_PACKAGES.md) for a detailed guide on building packages from private repositories.
 
@@ -261,20 +265,21 @@ Secret values can themselves contain placeholders that are resolved during deplo
 
 ## Deployment Flow
 
-When `deploy-apps` runs, the deployment pipeline handles secrets automatically:
+When `deploy-apps` runs, the deployment pipeline handles secrets automatically. It first prepares every target node locally, and only then changes the nodes:
 
-1. **Scan config files** — The `substitute()` function scans node config files for `[%%secrets/...%%]` and `[%%secrets.netrc/...%%]` placeholders, building a list of expected secrets (and a separate list of netrc secrets)
+1. **Scan config files** — The `substitute()` function replaces the placeholders in the node config file and collects the `[%%secrets/...%%]` and `[%%secrets.netrc/...%%]` names, building a list of expected secrets (and a separate list of netrc secrets). Placeholders in Nix comments are skipped.
 
-2. **Sync secrets** — `syncSecrets()` processes each expected secret:
+2. **Check and read the secrets locally** — `prepareAppDeployment()` checks each name, and `loadSecretsForDeploy()` processes each expected secret once, before anything is written to a node:
    - Reads and decrypts the secret locally using `SECRETS_PASS`
    - Applies variable substitutions (node IPs, overlay IPs, etc.)
-   - Deploys the secret encrypted via `systemd-creds encrypt` on the remote node to `/root/secrets/`
-3. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` (chmod 0400) on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build.
-4. **Garbage collect** — Any secrets on the remote node that are not in the expected list are removed
+3. **Deploy secrets** — `deploySecretsOnNode()` encrypts each secret on the remote node with `systemd-creds encrypt` into `/root/secrets/`.
+4. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` (chmod 0400) on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build.
+5. **App modules and node config** — `app_modules/` is copied to the node, then the node config file. The node config is written after the modules it imports.
+6. **Garbage collect** — `removeUnusedSecretsOnNode()` removes the secrets on the remote node that are not in the expected list. This is the last step, so the secrets of the previous configuration stay until the new configuration is in place.
 
 If a referenced secret doesn't exist in the local `secrets/` directory, the deployment prints a warning and continues. The warning includes instructions for creating the missing secret.
 
-If a referenced secret exists but cannot be read (wrong key, damaged file, unknown format), the deployment prints `ERROR! Secret '<name>' could not be read: <reason>` (never the value) and stops for that node, before any secret is removed from the node. Earlier versions skipped such a secret silently.
+If a placeholder gives an invalid secret name (empty or starting with `.`, such as `[%%secrets/%%]` or `[%%secrets/.x%%]`), the command stops in step 2 with `ERROR: Invalid secret name "<name>" in <file>: ...`. If a referenced secret exists but cannot be read (wrong key, damaged file, unknown format), it stops in step 2 with `ERROR! Secret '<name>' could not be read: <reason>` (never the value). In both cases no node has been changed. Earlier versions skipped an unreadable secret silently, and wrote the node config before they read the secrets, so an error left the node with the new config and the old app modules.
 
 ## Netrc Credentials for Private Repositories
 

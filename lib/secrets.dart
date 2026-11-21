@@ -41,6 +41,24 @@ class SecretExists implements Exception {
   String toString() => 'SecretExists: Secret "$name" exists';
 }
 
+/// Thrown when a secret name is empty, contains "/" or starts with "."
+/// (see [isValidSecretName]). [source] is the file whose
+/// `[%%secrets/<name>%%]` placeholder gave the name, when there is one.
+///
+/// It is an [Exception], not an [ArgumentError], so the CLI reports it as
+/// an error (`ERROR: ...`, exit code 1) and not as a usage error.
+class InvalidSecretName implements Exception {
+  const InvalidSecretName(this.name, {this.source});
+
+  final String name;
+  final String? source;
+
+  @override
+  String toString() =>
+      'Invalid secret name "$name"${source == null ? '' : ' in $source'}: '
+      'a secret name must not be empty, contain "/" or start with "."';
+}
+
 /// Where secret warnings are written. Tests can replace it to capture the
 /// output.
 void Function(String message) secretWarningSink = stderrLog;
@@ -57,13 +75,15 @@ final _random = Random.secure();
 Directory _secretsDir(Directory workingDir) =>
     Directory('${workingDir.path}/secrets');
 
-/// Refuses names that would leave the secrets folder or that are reserved
-/// (dot files, such as the temporary files of [saveSecret]).
+/// True when [name] can be the name of a secret: not empty, no "/" (it
+/// would leave the secrets folder) and no leading "." (dot files are
+/// reserved, such as the temporary files of [saveSecret]).
+bool isValidSecretName(String name) =>
+    name.isNotEmpty && !name.contains('/') && !name.startsWith('.');
+
+/// Throws [InvalidSecretName] when [name] is not a valid secret name.
 void _checkSecretName(String name) {
-  if (name.isEmpty || name.contains('/') || name.startsWith('.')) {
-    throw ArgumentError.value(name, 'name',
-        'must not be empty, contain "/" or start with "."');
-  }
+  if (!isValidSecretName(name)) throw InvalidSecretName(name);
 }
 
 /// True when `secrets/<name>` exists.

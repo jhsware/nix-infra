@@ -122,7 +122,7 @@ nix-infra fleet deploy-apps \
   --target "web-1 web-2"
 ```
 
-Deploys or updates application configurations on target nodes. Each node's `nodes/<name>/apps.nix` determines which `app_modules/` are deployed.
+Deploys or updates application configurations on target nodes. Each node's `nodes/<name>/apps.nix` determines which `app_modules/` are deployed. nix-infra first prepares every target locally (node configuration, secret names, secrets), so an invalid secret name or a secret that cannot be read stops the command before any node is changed. See [SECRETS.md](./SECRETS.md) "Deployment Flow".
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|

@@ -25,6 +25,10 @@ void main(List<String> arguments) async {
     cmd.argParser
         .addFlag('debug', defaultsTo: false, help: 'Verbose debug logging');
     await cmd.run(arguments).catchError((error) {
+      // args (2.7) throws an ArgumentError when a command reads a mandatory
+      // option that was not given, so an ArgumentError is a usage error
+      // here. Code that checks other input must throw an Exception instead
+      // (such as InvalidSecretName), which is reported below as an error.
       if (error is! UsageException && error is! ArgumentError) throw error;
       echo(error.toString());
       exit(64); // Exit code 64 indicates a usage error.

@@ -148,11 +148,40 @@ void main() {
 
     test('refuses names with "/" or a leading "."', () async {
       final key = generateFilesKey();
+      final throwsInvalidName = throwsA(isA<InvalidSecretName>());
       await expectLater(
-          saveSecret(project, key, '../x', 'v'), throwsArgumentError);
+          saveSecret(project, key, '../x', 'v'), throwsInvalidName);
       await expectLater(
-          saveSecret(project, key, '.hidden', 'v'), throwsArgumentError);
-      await expectLater(readSecret(project, key, 'a/b'), throwsArgumentError);
+          saveSecret(project, key, '.hidden', 'v'), throwsInvalidName);
+      await expectLater(readSecret(project, key, 'a/b'), throwsInvalidName);
+      await expectLater(readSecret(project, key, '...'), throwsInvalidName);
+      expect(() => secretExists(project, ''), throwsInvalidName);
+    });
+  });
+
+  group('secret names', () {
+    test('isValidSecretName', () {
+      expect(isValidSecretName('beiwe.celery-password'), isTrue);
+      expect(isValidSecretName('a..b'), isTrue);
+      expect(isValidSecretName(''), isFalse);
+      expect(isValidSecretName('a/b'), isFalse);
+      expect(isValidSecretName('.hidden'), isFalse);
+      expect(isValidSecretName('...'), isFalse);
+    });
+
+    test('InvalidSecretName is an Exception with a readable message', () {
+      // An Exception, not an ArgumentError: the CLI reports an ArgumentError
+      // as a usage error (exit 64).
+      expect(const InvalidSecretName('...'), isA<Exception>());
+      expect(const InvalidSecretName('...'), isNot(isA<ArgumentError>()));
+      expect(
+          const InvalidSecretName('...').toString(),
+          'Invalid secret name "...": a secret name must not be empty, '
+          'contain "/" or start with "."');
+      expect(
+          const InvalidSecretName('', source: 'nodes/worker001.nix')
+              .toString(),
+          startsWith('Invalid secret name "" in nodes/worker001.nix: '));
     });
   });
 

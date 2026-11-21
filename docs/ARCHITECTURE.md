@@ -204,7 +204,7 @@ Config files use a placeholder syntax `[%%key%%]` that gets replaced at deploy t
 | Overlay IPs | `[%%worker001.overlayIp%%]` | The WireGuard overlay IP of the named node (cluster mode) |
 | Secrets | `[%%secrets/api-key%%]` | The secret name (file deployed separately via systemd-creds) |
 | Netrc secrets | `[%%secrets.netrc/github-netrc%%]` | The secret name (deployed via systemd-creds AND pre-decrypted into combined-netrc before rebuild) |
-The substitution is performed by the `substitute()` function in `lib/helpers.dart`. When a `[%%secrets/...%%]` placeholder is encountered, the secret name is added to a list of expected secrets that the deployment pipeline then provisions on the target node.
+The substitution is performed by the `substitute()` function in `lib/helpers.dart`. When a `[%%secrets/...%%]` placeholder is encountered, the secret name is added to a list of expected secrets that the deployment pipeline then provisions on the target node. In the `.nix` files that nix-infra sends, placeholders in Nix comments (`#` and `/* */`, found by `lib/nix_comments.dart`) are left as they are and are not taken for secrets.
 
 
 ## Service Mesh (Cluster Mode)
@@ -301,10 +301,7 @@ systemd --> application : decrypt
 2. **Deployment** — During deploy, secrets are decrypted locally, sent over SSH, and re-encrypted on the target using `systemd-creds encrypt` into `/root/secrets/`.
 3. **Runtime** — systemd services decrypt secrets at startup using `systemd-creds`.
 
-The `syncSecrets()` function ensures only expected secrets exist on each node, removing any that are no longer referenced.
-
-
-The `syncSecrets()` function ensures only expected secrets exist on each node, removing any that are no longer referenced.
+`deploy-apps` reads and checks all secrets locally before it changes a node, and as its last step on each node `removeUnusedSecretsOnNode()` removes the secrets that the node configuration no longer refers to. See [SECRETS.md](./SECRETS.md) "Deployment Flow".
 
 ## Certificate Authority
 

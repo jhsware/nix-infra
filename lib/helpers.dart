@@ -5,6 +5,7 @@ import 'package:dotenv/dotenv.dart';
 import 'package:path/path.dart' as path;
 
 import 'package:ansi_escapes/ansi_escapes.dart';
+import 'package:nix_infra/nix_comments.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -60,9 +61,25 @@ final writeCreateMode = SftpFileOpenMode.write |
     SftpFileOpenMode.create |
     SftpFileOpenMode.truncate;
 
+/// Replaces the `[%%<key>%%]` placeholders in [contents].
+///
+/// `[%%secrets/<name>%%]` and `[%%secrets.netrc/<name>%%]` become `<name>`,
+/// and the name is added to [expectedSecrets] (and, for netrc secrets, to
+/// [expectedNetrcSecrets]). Other keys are replaced with their value in
+/// [substitutions]; unknown keys are left as they are.
+///
+/// With [skipNixComments], [contents] is Nix source and the placeholders in
+/// its comments are left as they are: they are not replaced and not added to
+/// the lists. A comment that shows the syntax, such as
+/// `# [%%secrets/<name>%%]`, is then not taken for a secret.
 String substitute(String contents, Map<String, String> substitutions,
-    {List<String>? expectedSecrets, List<String>? expectedNetrcSecrets}) {
+    {List<String>? expectedSecrets,
+    List<String>? expectedNetrcSecrets,
+    bool skipNixComments = false}) {
+  final comments =
+      skipNixComments ? nixComments(contents) : const <NixComment>[];
   return contents.replaceAllMapped(RegExp(r'\[\%\%(.*?)\%\%\]'), (match) {
+    if (isInNixComment(comments, match.start)) return match.group(0)!;
     final key = match.group(1);
     // Netrc secrets are deployed as encrypted files AND pre-decrypted into
     // combined-netrc before nixos-rebuild to solve the bootstrap problem.
@@ -91,6 +108,11 @@ Stream<Uint8List> convertToUint8List(Stream<List<int>> input) {
   return input.map((List<int> data) => Uint8List.fromList(data));
 }
 
+/// Sends the local file [localPath] to [remotePath].
+///
+/// With [substitutions], the placeholders are replaced first (see
+/// [substitute]); in a `.nix` file the placeholders in comments are left
+/// as they are.
 Future<void> sftpSend(SftpClient sftp, String localPath, String remotePath,
     {Map<String, String>? substitutions,
     List<String>? expectedSecrets,
@@ -105,7 +127,8 @@ Future<void> sftpSend(SftpClient sftp, String localPath, String remotePath,
     final contents = await local.readAsString();
     final newContents = substitute(contents, substitutions,
         expectedSecrets: expectedSecrets,
-        expectedNetrcSecrets: expectedNetrcSecrets);
+        expectedNetrcSecrets: expectedNetrcSecrets,
+        skipNixComments: localPath.endsWith('.nix'));
     await remote.writeBytes(Uint8List.fromList(utf8.encode(newContents)));
   }
 }

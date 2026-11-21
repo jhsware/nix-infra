@@ -131,4 +131,63 @@ void main() {
       expect(expectedNetrcSecrets, equals(['github-netrc']));
     });
   });
+
+  group('substitute() - Nix comments', () {
+    test('placeholders in comments are left alone with skipNixComments', () {
+      final expectedSecrets = <String>[];
+      final expectedNetrcSecrets = <String>[];
+      const input = '''
+# nix-infra detects these [%%secrets/...%%] patterns
+/* [%%secrets.netrc/old-netrc%%] */
+password = "[%%secrets/db-password%%]"; # was [%%secrets/old-password%%]
+host = "[%%nodeName%%]"; # [%%nodeName%%]
+''';
+
+      final result = substitute(input, {'nodeName': 'worker001'},
+          expectedSecrets: expectedSecrets,
+          expectedNetrcSecrets: expectedNetrcSecrets,
+          skipNixComments: true);
+
+      expect(expectedSecrets, equals(['db-password']));
+      expect(expectedNetrcSecrets, isEmpty);
+      expect(result, equals('''
+# nix-infra detects these [%%secrets/...%%] patterns
+/* [%%secrets.netrc/old-netrc%%] */
+password = "db-password"; # was [%%secrets/old-password%%]
+host = "worker001"; # [%%nodeName%%]
+'''));
+    });
+
+    test('a # in a string does not hide the placeholders after it', () {
+      final expectedSecrets = <String>[];
+      final result = substitute(
+          'url = "https://example.com/#top"; key = "[%%secrets/api-key%%]";',
+          {},
+          expectedSecrets: expectedSecrets,
+          skipNixComments: true);
+
+      expect(result,
+          equals('url = "https://example.com/#top"; key = "api-key";'));
+      expect(expectedSecrets, equals(['api-key']));
+    });
+
+    test("placeholders in a ''...'' string are replaced, also after a #", () {
+      final expectedSecrets = <String>[];
+      final result = substitute(
+          "script = ''\n  # token: [%%secrets/token%%]\n'';", {},
+          expectedSecrets: expectedSecrets, skipNixComments: true);
+
+      expect(result, equals("script = ''\n  # token: token\n'';"));
+      expect(expectedSecrets, equals(['token']));
+    });
+
+    test('without skipNixComments, comments are substituted as before', () {
+      final expectedSecrets = <String>[];
+      final result =
+          substitute('# [%%secrets/a%%]', {}, expectedSecrets: expectedSecrets);
+
+      expect(result, equals('# a'));
+      expect(expectedSecrets, equals(['a']));
+    });
+  });
 }

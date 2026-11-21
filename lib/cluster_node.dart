@@ -32,13 +32,16 @@ Future<Iterable<String>> getTrustedKeys(
 /// Reads the file locally and runs substitute() with empty substitutions
 /// just to extract the netrc secret names. This is used by deployMachine()
 /// which needs to know about netrc secrets without deploying the file.
+/// In a `.nix` file the placeholders in comments are not counted.
 List<String> scanForNetrcSecrets(String filePath) {
   final file = File(filePath);
   if (!file.existsSync()) return [];
 
   final contents = file.readAsStringSync();
   final expectedNetrcSecrets = <String>[];
-  substitute(contents, {}, expectedNetrcSecrets: expectedNetrcSecrets);
+  substitute(contents, {},
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      skipNixComments: filePath.endsWith('.nix'));
   return expectedNetrcSecrets;
 }
 

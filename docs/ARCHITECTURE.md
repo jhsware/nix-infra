@@ -378,6 +378,8 @@ The infrastructure MCPs enforce read-only access with command whitelists and bla
 
 The MCP servers take their SSH keys as the CLI does (see [SSH keys](#ssh-keys)): `SSH_KEY` and its key files, or a key map (`SSH_KEY_MAP_PATH`; then `SSH_KEY` is not required). A key map that cannot be read, or does not follow its schema, stops the start with `ERROR! SSH_KEY_MAP_PATH: <what is wrong>` on stderr; without `SSH_KEY` and without a key map the start stops with `ERROR! env-var SSH_KEY is missing`. `nix-infra-machine-mcp` and `nix-infra-cluster-mcp` take `--ssh-timeout=<seconds>` (default 10). It bounds the TCP connect, the SSH handshake and the login of each connection of a tool, each of them, and each request to the `ssh-agent`; it applies to every tool that connects, `etcd` and `file-upload` included. The CLI sets no timeout on the handshake and the login, and a request to the agent waits at most 30 seconds there. The tool `file-upload` takes local paths inside the project folder only (see [File Upload](./SECURITY.md#file-upload)).
 
+The dev MCP tool `test-runner` takes an optional `target` for `run` and `reset`. It is passed to `__test__/run-tests.sh` as the environment variable `TARGET`, never on the command line. Only letters, digits, `-` and `_` are accepted (at most 63 characters, the first a letter or digit); other values are refused, and no script is started. Without a target the tool does not set `TARGET` and the default of the script applies. The responses of `run` and `reset`, `get_output` and `list_sessions` show the target. A project's `run-tests.sh` must read the variable, for example `TARGET="${TARGET:-testnode001}"` instead of a fixed `TARGET=testnode001`.
+
 ## Node Lifecycle
 
 1. **Provision** — Create server and install NixOS

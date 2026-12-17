@@ -55,6 +55,12 @@ class MockProvider implements InfrastructureProvider {
       Directory workingDir, String keyName) async {}
 }
 
+/// The answer of the test-runner to a target that is not a node name.
+/// Written out here, not taken from test_runner.dart, so that a change of
+/// the text fails the tests.
+const invalidTargetText =
+    'Invalid target: use letters, digits, "-" and "_" (at most 63 characters)';
+
 void main() {
   group('TestRunner', () {
     late TestRunner testRunner;
@@ -133,6 +139,51 @@ void main() {
         final text = (result.content.first as TextContent).text;
         expect(text, contains('Test not found'));
       });
+    });
+
+    group('target parameter', () {
+      for (final operation in ['run', 'reset']) {
+        for (final (what, target) in <(String, Object)>[
+          ('with shell metacharacters', 'node;ls -a ~'),
+          ('with a space', 'a b'),
+          ('with "/"', '../x'),
+          ('with a leading "-"', '-node'),
+          ('of 64 characters', 'a' * 64),
+          ('with a command substitution', r'$(id)'),
+          ('that is not a string', 42),
+        ]) {
+          test('$operation refuses a target $what', () async {
+            final CallToolResult result = await testRunner.callback(
+              args: {
+                'operation': operation,
+                'test-name': 'non-existent-test-xyz',
+                'target': target,
+              },
+            );
+            final text = (result.content.first as TextContent).text;
+            expect(text, invalidTargetText);
+          });
+        }
+
+        for (final (what, target) in [
+          ('a node name', 'testnode002'),
+          ('"-" and "_"', 'node_1-a'),
+          ('63 characters', 'a' * 63),
+        ]) {
+          test('$operation with a valid target ($what) checks the test',
+              () async {
+            final CallToolResult result = await testRunner.callback(
+              args: {
+                'operation': operation,
+                'test-name': 'non-existent-test-xyz',
+                'target': target,
+              },
+            );
+            final text = (result.content.first as TextContent).text;
+            expect(text, contains('Test not found'));
+          });
+        }
+      }
     });
 
     group('get_output operation', () {
@@ -635,4 +686,135 @@ void main() {
       expect(runContent, contains('c'));
     });
   });
+
+  group('TestRunner passes the target to run-tests.sh', () {
+    late Directory dir;
+
+    setUp(() async {
+      dir = Directory.systemTemp.createTempSync('nix_infra_test_runner_');
+      final script = File('${dir.path}/__test__/run-tests.sh')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('#!/bin/sh\n'
+            'echo "TARGET=\${TARGET:-none} SOCK=\${SSH_AUTH_SOCK:-none} '
+            'ARGS=\$*"\n');
+      await Process.run('chmod', ['+x', script.path]);
+      Directory('${dir.path}/__test__/t1').createSync();
+    });
+
+    tearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+
+    String textOf(CallToolResult result) =>
+        (result.content.first as TextContent).text;
+
+    TestRunner runnerOf({Map<String, String> scriptEnvironment = const {}}) =>
+        TestRunner(
+          workingDir: dir,
+          sshKeyName: 'fake',
+          provider: MockProvider(),
+          scriptEnvironment: scriptEnvironment,
+        );
+
+    /// The JSON answer of [runner] to [args].
+    Future<dynamic> jsonOf(
+            TestRunner runner, Map<String, dynamic> args) async =>
+        jsonDecode(textOf(await runner.callback(args: args)));
+
+    /// Polls get_output of [runner] for [sessionId] until it is complete and
+    /// returns the output.
+    Future<String> outputOf(TestRunner runner, String sessionId) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 20));
+      while (true) {
+        final response = await jsonOf(
+            runner, {'operation': 'get_output', 'session_id': sessionId});
+        if (response['is_complete'] == true) return response['output'];
+        if (DateTime.now().isAfter(deadline)) fail('no output: $response');
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    test('run: the script gets the target as TARGET', () async {
+      final runner = runnerOf();
+      final started = await jsonOf(runner,
+          {'operation': 'run', 'test-name': 't1', 'target': 'testnode002'});
+      expect(started['status'], 'started');
+      expect(started['target'], 'testnode002');
+      final String sessionId = started['session_id'];
+
+      final output = await outputOf(runner, sessionId);
+      expect(output, contains('TARGET=testnode002'));
+      expect(output, contains('ARGS=run t1'));
+
+      final status = await jsonOf(
+          runner, {'operation': 'get_output', 'session_id': sessionId});
+      expect(status['target'], 'testnode002');
+
+      final list = await jsonOf(runner, {'operation': 'list_sessions'});
+      final session = (list['sessions'] as List)
+          .singleWhere((s) => s['session_id'] == sessionId);
+      expect(session['target'], 'testnode002');
+    });
+
+    test('reset: the script gets the target as TARGET', () async {
+      final runner = runnerOf();
+      final started = await jsonOf(runner,
+          {'operation': 'reset', 'test-name': 't1', 'target': 'testnode002'});
+      expect(started['target'], 'testnode002');
+
+      final output = await outputOf(runner, started['session_id']);
+      expect(output, contains('TARGET=testnode002'));
+      expect(output, contains('ARGS=reset t1'));
+    });
+
+    test('the variables of the agent mode still reach the script', () async {
+      final runner = runnerOf(
+          scriptEnvironment: const {'SSH_AUTH_SOCK': '/tmp/agent.sock'});
+      final started = await jsonOf(runner,
+          {'operation': 'run', 'test-name': 't1', 'target': 'testnode002'});
+
+      final output = await outputOf(runner, started['session_id']);
+      expect(output, contains('TARGET=testnode002'));
+      expect(output, contains('SOCK=/tmp/agent.sock'));
+    });
+
+    for (final (what, targetArgs) in [
+      ('without a target', <String, dynamic>{}),
+      ('with a null target', <String, dynamic>{'target': null}),
+      ('with an empty target', <String, dynamic>{'target': ''}),
+    ]) {
+      test('$what the tool sets no TARGET', () async {
+        final runner = runnerOf();
+        final started = await jsonOf(
+            runner, {'operation': 'run', 'test-name': 't1', ...targetArgs});
+        expect(started['status'], 'started');
+        expect(started, containsPair('target', null));
+
+        final output = await outputOf(runner, started['session_id']);
+        expect(output, contains('ARGS=run t1'));
+        // Unless the developer's shell set it, the script does not see it.
+        if (Platform.environment['TARGET'] == null) {
+          expect(output, contains('TARGET=none'));
+        }
+      });
+    }
+
+    test('an invalid target is refused and creates no session', () async {
+      final runner = runnerOf();
+      // SessionManager is a singleton: compare the counts.
+      Future<int> total() async =>
+          (await jsonOf(runner, {'operation': 'list_sessions'}))['total'];
+
+      final before = await total();
+      for (final operation in ['run', 'reset']) {
+        final result = await runner.callback(args: {
+          'operation': operation,
+          'test-name': 't1',
+          'target': 'node;id',
+        });
+        expect(textOf(result), invalidTargetText);
+      }
+      expect(await total(), before);
+    });
+  }, testOn: 'mac-os || linux');
 }

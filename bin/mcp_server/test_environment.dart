@@ -4,11 +4,16 @@ import 'dart:io';
 import 'package:path/path.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'mcp_tool.dart';
+import 'utils/shared.dart';
+import 'utils/test_target.dart';
 
 /// Represents an active test environment session with cached output chunks
 class TestEnvironmentSession {
   final String id;
   final String operation;
+
+  /// The node passed to the script as `TARGET`, null when not given.
+  final String? target;
   final DateTime startedAt;
   final List<String> chunks = [];
   bool isComplete = false;
@@ -18,6 +23,7 @@ class TestEnvironmentSession {
   TestEnvironmentSession({
     required this.id,
     required this.operation,
+    this.target,
   }) : startedAt = DateTime.now();
 
   /// Starts collecting output from the stream
@@ -54,13 +60,14 @@ class TestEnvironmentSessionManager {
   int _sessionCounter = 0;
 
   /// Creates a new session and returns its ID
-  String createSession(String operation) {
+  String createSession(String operation, {String? target}) {
     _sessionCounter++;
     final id =
         'env_session_${_sessionCounter}_${DateTime.now().millisecondsSinceEpoch}';
     final session = TestEnvironmentSession(
       id: id,
       operation: operation,
+      target: target,
     );
     _sessions[id] = session;
     return id;
@@ -94,6 +101,14 @@ class TestEnvironmentSessionManager {
   }
 }
 
+/// The answer of the test-environment to a `target` for destroy. destroy
+/// takes no target and always uses the default node of
+/// `__test__/run-tests.sh`. A target is refused, not ignored: an ignored
+/// target would destroy the default node while the caller believes it
+/// destroyed another.
+const destroyTakesNoTargetText =
+    'destroy takes no target: it always uses the default node of run-tests.sh';
+
 class TestEnvironment extends McpTool {
   static const description =
       'Manage test environment for HA cluster testing. Create and destroy test clusters.';
@@ -117,6 +132,11 @@ cancel -- cancel a running session
         'list_sessions',
         'cancel',
       ],
+    },
+    'target': {
+      'type': 'string',
+      'description':
+          'node for create and status (optional). Passed to __test__/run-tests.sh as the TARGET environment variable; without it the script uses its own default. Not accepted for destroy, which always uses the default node. Letters, digits, "-" and "_" only, at most 63 characters.'
     },
     'session_id': {
       'type': 'string',
@@ -153,17 +173,30 @@ cancel -- cancel a running session
   @override
   Future<CallToolResult> callback({args, extra}) async {
     final operation = args!['operation'];
+    final targetArg = args['target'];
     final sessionId = args['session_id'];
     final chunkIndex = args['chunk_index'] ?? 0;
     final maxChunks = (args['max_chunks'] ?? 50).clamp(1, 200);
 
+    // The target is checked here, before _startOperation and so before the
+    // directory and script checks: a refused target creates no session and
+    // starts no script. null and '' mean no target.
+    final (:target, :error) = parseTestTarget(targetArg);
+
     switch (operation) {
       case 'create':
-        return _startOperation('create');
+        if (error != null) return callToolText(error);
+        return _startOperation('create', target);
       case 'destroy':
-        return _startOperation('destroy');
+        // Refused even when it is a valid node name: see
+        // destroyTakesNoTargetText.
+        if (targetArg != null && targetArg != '') {
+          return callToolText(destroyTakesNoTargetText);
+        }
+        return _startOperation('destroy', null);
       case 'status':
-        return _startOperation('status');
+        if (error != null) return callToolText(error);
+        return _startOperation('status', target);
       case 'get_output':
         return _getOutput(sessionId, chunkIndex, maxChunks);
       case 'list_sessions':
@@ -181,8 +214,12 @@ cancel -- cancel a running session
     }
   }
 
-  /// Starts a create or destroy operation and returns session info
-  CallToolResult _startOperation(String operation) {
+  /// Starts a create, destroy or status operation and returns session info
+  ///
+  /// [target] is the checked `target`, null when not given and always null
+  /// for destroy. It reaches the script only as the environment variable
+  /// `TARGET`, never in the command.
+  CallToolResult _startOperation(String operation, String? target) {
     if (!workingDir.existsSync()) {
       return CallToolResult.fromContent(
         content: [
@@ -204,14 +241,17 @@ cancel -- cancel a running session
     }
 
     // Create session and start collecting output
-    final sessionId = _sessionManager.createSession(operation);
+    final sessionId = _sessionManager.createSession(operation, target: target);
     final session = _sessionManager.getSession(sessionId)!;
 
-    // Build the command
+    // Build the command. The target goes into the environment of the
+    // script, never into the command. Without a target the tool does not
+    // set TARGET.
     final cmd = '__test__/run-tests.sh $operation';
 
     // Start the command
-    final outputStream = _streamCommand(workingDir, cmd);
+    final outputStream = _streamCommand(
+        workingDir, cmd, withTestTarget(scriptEnvironment, target));
 
     // Start collecting output in the background
     session.collectOutput(outputStream);
@@ -221,6 +261,7 @@ cancel -- cancel a running session
       'status': 'started',
       'session_id': sessionId,
       'operation': operation,
+      'target': target,
       'working_directory': workingDir.absolute.path,
       'message':
           'Operation started. Use get_output with session_id to retrieve output chunks.',
@@ -265,6 +306,7 @@ cancel -- cancel a running session
     final response = {
       'session_id': sessionId,
       'operation': session.operation,
+      'target': session.target,
       'is_complete': session.isComplete,
       'total_chunks': totalChunks,
       'chunk_index': startIndex,
@@ -300,6 +342,7 @@ cancel -- cancel a running session
         .map((s) => {
               'session_id': s.id,
               'operation': s.operation,
+              'target': s.target,
               'is_complete': s.isComplete,
               'chunks_collected': s.chunks.length,
               'started_at': s.startedAt.toIso8601String(),
@@ -348,9 +391,11 @@ cancel -- cancel a running session
     );
   }
 
-  /// Streams command output as it becomes available. [scriptEnvironment] is
-  /// added to the environment of this process for the command.
-  Stream<String> _streamCommand(Directory workingDir, String cmd) {
+  /// Streams command output as it becomes available. [environment] is added
+  /// to the environment of this process for the command: [scriptEnvironment]
+  /// and, when the caller gave a target, `TARGET` (see [withTestTarget]).
+  Stream<String> _streamCommand(
+      Directory workingDir, String cmd, Map<String, String> environment) {
     final controller = StreamController<String>();
 
     // Start the process asynchronously
@@ -358,7 +403,7 @@ cancel -- cancel a running session
       '/bin/sh',
       ['-c', cmd],
       workingDirectory: workingDir.path,
-      environment: scriptEnvironment,
+      environment: environment,
       runInShell: false,
     ).then((process) {
       // Track when both streams are done

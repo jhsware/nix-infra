@@ -56,6 +56,17 @@ class MockProvider implements InfrastructureProvider {
       Directory workingDir, String keyName) async {}
 }
 
+/// The answer of the test-environment to a target that is not a node name.
+/// Written out here, not taken from bin/mcp_server, so that a change of the
+/// text fails the tests.
+const invalidTargetText =
+    'Invalid target: use letters, digits, "-" and "_" (at most 63 characters)';
+
+/// The answer of the test-environment to a target for destroy. Written out
+/// here for the same reason.
+const destroyNoTargetText =
+    'destroy takes no target: it always uses the default node of run-tests.sh';
+
 void main() {
   group('TestEnvironment', () {
     late TestEnvironment testEnvironment;
@@ -452,5 +463,210 @@ void main() {
       final operations = schema['operation']['enum'] as List;
       expect(operations, isNot(contains('test')));
     });
+
+    test('input schema has a string target', () {
+      final schema = TestEnvironment.inputSchemaProperties;
+      expect(schema['target'], isNotNull);
+      expect(schema['target']['type'], 'string');
+    });
   });
+
+  group('TestEnvironment passes the target to run-tests.sh', () {
+    late Directory dir;
+
+    setUp(() async {
+      dir = Directory.systemTemp.createTempSync('nix_infra_test_environment_');
+      final script = File('${dir.path}/__test__/run-tests.sh')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('#!/bin/sh\n'
+            'echo "TARGET=\${TARGET:-none} SOCK=\${SSH_AUTH_SOCK:-none} '
+            'ARGS=\$*"\n');
+      await Process.run('chmod', ['+x', script.path]);
+    });
+
+    tearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+
+    String textOf(CallToolResult result) =>
+        (result.content.first as TextContent).text;
+
+    TestEnvironment environmentOf(
+            {Map<String, String> scriptEnvironment = const {}}) =>
+        TestEnvironment(
+          workingDir: dir,
+          sshKeyName: 'fake',
+          provider: MockProvider(),
+          scriptEnvironment: scriptEnvironment,
+        );
+
+    /// The JSON answer of [environment] to [args].
+    Future<dynamic> jsonOf(
+            TestEnvironment environment, Map<String, dynamic> args) async =>
+        jsonDecode(textOf(await environment.callback(args: args)));
+
+    /// Polls get_output of [environment] for [sessionId] until it is
+    /// complete and returns the output.
+    Future<String> outputOf(
+        TestEnvironment environment, String sessionId) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 20));
+      while (true) {
+        final response = await jsonOf(environment,
+            {'operation': 'get_output', 'session_id': sessionId});
+        if (response['is_complete'] == true) return response['output'];
+        if (DateTime.now().isAfter(deadline)) fail('no output: $response');
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    test('create: the script gets the target as TARGET', () async {
+      final environment = environmentOf();
+      final started = await jsonOf(
+          environment, {'operation': 'create', 'target': 'testnode002'});
+      expect(started['status'], 'started');
+      expect(started['target'], 'testnode002');
+      final String sessionId = started['session_id'];
+
+      final output = await outputOf(environment, sessionId);
+      expect(output, contains('TARGET=testnode002'));
+      // The target is not in the command: the script gets only the operation.
+      expect(output.trim(), endsWith('ARGS=create'));
+
+      final polled = await jsonOf(
+          environment, {'operation': 'get_output', 'session_id': sessionId});
+      expect(polled['target'], 'testnode002');
+
+      final list = await jsonOf(environment, {'operation': 'list_sessions'});
+      final session = (list['sessions'] as List)
+          .singleWhere((s) => s['session_id'] == sessionId);
+      expect(session['target'], 'testnode002');
+    });
+
+    test('status: the script gets the target as TARGET', () async {
+      final environment = environmentOf();
+      final started = await jsonOf(
+          environment, {'operation': 'status', 'target': 'testnode002'});
+      expect(started['status'], 'started');
+      expect(started['target'], 'testnode002');
+
+      final output = await outputOf(environment, started['session_id']);
+      expect(output, contains('TARGET=testnode002'));
+      expect(output.trim(), endsWith('ARGS=status'));
+    });
+
+    for (final (what, target) in [
+      ('"-" and "_"', 'node_1-a'),
+      ('63 characters', 'a' * 63),
+    ]) {
+      test('status with a valid target ($what) starts', () async {
+        final environment = environmentOf();
+        final started = await jsonOf(
+            environment, {'operation': 'status', 'target': target});
+        expect(started['target'], target);
+
+        final output = await outputOf(environment, started['session_id']);
+        expect(output, contains('TARGET=$target '));
+      });
+    }
+
+    test('the variables of the agent mode still reach the script', () async {
+      final environment = environmentOf(
+          scriptEnvironment: const {'SSH_AUTH_SOCK': '/tmp/agent.sock'});
+      final started = await jsonOf(
+          environment, {'operation': 'status', 'target': 'testnode002'});
+
+      final output = await outputOf(environment, started['session_id']);
+      expect(output, contains('TARGET=testnode002'));
+      expect(output, contains('SOCK=/tmp/agent.sock'));
+    });
+
+    for (final operation in ['create', 'status', 'destroy']) {
+      for (final (what, targetArgs) in [
+        ('without a target', <String, dynamic>{}),
+        ('with a null target', <String, dynamic>{'target': null}),
+        ('with an empty target', <String, dynamic>{'target': ''}),
+      ]) {
+        test('$operation $what: the tool sets no TARGET', () async {
+          final environment = environmentOf();
+          final started = await jsonOf(
+              environment, {'operation': operation, ...targetArgs});
+          expect(started['status'], 'started');
+          expect(started, containsPair('target', null));
+
+          final output = await outputOf(environment, started['session_id']);
+          expect(output.trim(), endsWith('ARGS=$operation'));
+          // Unless the developer's shell set it, the script does not see it.
+          if (Platform.environment['TARGET'] == null) {
+            expect(output, contains('TARGET=none'));
+          }
+        });
+      }
+    }
+
+    for (final (what, target) in <(String, Object)>[
+      ('a node name', 'testnode002'),
+      ('an invalid target', 'a b'),
+      ('a target that is not a string', 42),
+    ]) {
+      test('destroy refuses $what', () async {
+        final result = await environmentOf()
+            .callback(args: {'operation': 'destroy', 'target': target});
+        expect(textOf(result), destroyNoTargetText);
+      });
+    }
+
+    for (final operation in ['create', 'status']) {
+      for (final (what, target) in <(String, Object)>[
+        ('with shell metacharacters', 'node;ls -a ~'),
+        ('with a space', 'a b'),
+        ('with "/"', '../x'),
+        ('with a leading "-"', '-node'),
+        ('of 64 characters', 'a' * 64),
+        ('with a command substitution', r'$(id)'),
+        ('that is not a string', 42),
+      ]) {
+        test('$operation refuses a target $what', () async {
+          final result = await environmentOf()
+              .callback(args: {'operation': operation, 'target': target});
+          expect(textOf(result), invalidTargetText);
+        });
+      }
+    }
+
+    /// The refused calls: operation, target and the expected answer.
+    const refused = [
+      ('create', 'node;ls -a ~', invalidTargetText),
+      ('status', 'node;ls -a ~', invalidTargetText),
+      ('destroy', 'testnode002', destroyNoTargetText),
+    ];
+
+    test('a refused target creates no session', () async {
+      final environment = environmentOf();
+      // TestEnvironmentSessionManager is a singleton: compare the counts.
+      Future<int> total() async =>
+          (await jsonOf(environment, {'operation': 'list_sessions'}))['total'];
+
+      final before = await total();
+      for (final (operation, target, text) in refused) {
+        final result = await environment
+            .callback(args: {'operation': operation, 'target': target});
+        expect(textOf(result), text);
+      }
+      expect(await total(), before);
+    });
+
+    test('the target is checked before the folder and the script', () async {
+      // Neither the folder nor __test__/run-tests.sh exists here.
+      final environment = TestEnvironment(
+        workingDir: Directory('${dir.path}/missing'),
+        sshKeyName: 'fake',
+        provider: MockProvider(),
+      );
+      for (final (operation, target, text) in refused) {
+        final result = await environment
+            .callback(args: {'operation': operation, 'target': target});
+        expect(textOf(result), text);
+      }
+    });
+  }, testOn: 'mac-os || linux');
 }

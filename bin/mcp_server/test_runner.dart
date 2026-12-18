@@ -6,6 +6,7 @@ import 'package:process_run/shell.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'mcp_tool.dart';
 import 'utils/shared.dart';
+import 'utils/test_target.dart';
 
 /// Represents an active test session with cached output chunks
 class TestSession {
@@ -103,15 +104,6 @@ class SessionManager {
   }
 }
 
-/// The `target` values the test-runner accepts: node names. The value
-/// reaches the environment of a shell script (`TARGET` of
-/// `__test__/run-tests.sh`), so only node-name characters are allowed.
-final testRunnerTargetPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$');
-
-/// The answer of the test-runner to a `target` that is not a node name.
-const testRunnerInvalidTargetText =
-    'Invalid target: use letters, digits, "-" and "_" (at most 63 characters)';
-
 class TestRunner extends McpTool {
   static const description = 'Run tests on an existing test cluster.';
 
@@ -177,8 +169,8 @@ cancel -- cancel a running session
   Future<CallToolResult> callback({args, extra}) async {
     final operation = args!['operation'];
     final testName = args['test-name'];
-    // null and '' mean no target: the script uses its own default.
-    final target = args['target'] == '' ? null : args['target'];
+    // Checked in _startOperation (parseTestTarget), after the test name.
+    final targetArg = args['target'];
     final sessionId = args['session_id'];
     final chunkIndex = args['chunk_index'] ?? 0;
     final maxChunks = (args['max_chunks'] ?? 50).clamp(1, 200);
@@ -191,9 +183,9 @@ cancel -- cancel a running session
 
     switch (operation) {
       case 'run':
-        return _startOperation('run', testName, target);
+        return _startOperation('run', testName, targetArg);
       case 'reset':
-        return _startOperation('reset', testName, target);
+        return _startOperation('reset', testName, targetArg);
       case 'get_output':
         return _getOutput(sessionId, chunkIndex, maxChunks);
       case 'list_sessions':
@@ -230,14 +222,13 @@ cancel -- cancel a running session
       );
     }
 
-    if (targetArg != null &&
-        (targetArg is! String ||
-            !testRunnerTargetPattern.hasMatch(targetArg))) {
+    // null and '' mean no target: the script uses its own default.
+    final (:target, :error) = parseTestTarget(targetArg);
+    if (error != null) {
       return CallToolResult.fromContent(
-        content: [TextContent(text: testRunnerInvalidTargetText)],
+        content: [TextContent(text: error)],
       );
     }
-    final target = targetArg as String?;
 
     final directory = Directory(getAbsolutePath(workingDir, '__test__/$testName'));
     if (!directory.existsSync()) {
@@ -256,9 +247,7 @@ cancel -- cancel a running session
 
     // The target goes into the environment of the script, never into the
     // command. Without a target the tool does not set TARGET.
-    final environment = target == null
-        ? scriptEnvironment
-        : {...scriptEnvironment, 'TARGET': target};
+    final environment = withTestTarget(scriptEnvironment, target);
 
     // Start the appropriate command
     Stream<String> outputStream;

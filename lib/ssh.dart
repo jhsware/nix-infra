@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:nix_infra/action_script.dart';
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/local_process.dart';
@@ -612,30 +613,21 @@ Future<void> forwardLocalPort(SSHClient sshClient, ServerSocket serverSocket,
   }
 }
 
-final _envVarName = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
-
-/// The names of [envVars], entries `<name>=<value>` of `action --env-vars`,
-/// for a debug message. Never holds a value.
+/// Uploads `app_modules/<appModule>/action.sh` to [target], runs it with the
+/// arguments [cmd] and the variables [envVars] (each `<name>=<value>`), and
+/// returns its output and exit status.
 ///
-/// An entry without `=`, or with something else than a variable name before
-/// it, is shown as `(no name)` and not as it is: `--env-vars` is split at
-/// commas, so it can be the rest of a value that holds a comma.
-List<String> actionEnvVarNames(Iterable<String> envVars) => [
-      for (final envVar in envVars)
-        if (envVar.split('=') case [final name, _, ...]
-            when _envVarName.hasMatch(name))
-          name
-        else
-          '(no name)',
-    ];
-
-/// Uploads `app_modules/<appModule>/action.sh` to [target], runs it with
-/// [cmd] and [envVars], and returns its output and exit status.
+/// [cmd] is split into words as a shell does it, but nothing in it is
+/// expanded ([splitShellWords]). Placeholders in the values of [envVars] are
+/// replaced. The script and the variables are sent as files in a new folder
+/// that only the user of the connection can open.
 ///
 /// An action that fails does not throw: check [SshCommandResult.succeeded].
-/// The script is removed from [target] afterwards, also when it fails.
+/// The folder is removed from [target] afterwards, also when it fails.
+/// Throws before any node is contacted when [appModule], [cmd] or [envVars]
+/// cannot be used.
 ///
-/// [port] and [remoteScriptPath] are seams for the tests against a local
+/// [port] and [remoteParentDir] are seams for the tests against a local
 /// `sshd`; nix-infra always uses the defaults.
 Future<SshCommandResult> runActionScriptOverSsh(
   Directory workingDir,
@@ -647,8 +639,13 @@ Future<SshCommandResult> runActionScriptOverSsh(
   bool debug = false,
   bool overlayNetwork = true,
   int port = 22,
-  String remoteScriptPath = '/root/action.sh',
+  String remoteParentDir = '/root',
 }) async {
+  checkPathSegment(appModule, 'app module');
+  final variables = parseActionVariables(envVars);
+  final remoteDir = '$remoteParentDir/.nix-infra-action-${randomHex(8)}';
+  final runCommand = runActionCommand(remoteDir, splitShellWords(cmd));
+
   // Create list of variable substitutions
   final substitutions = Map.fromEntries(
       cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
@@ -668,24 +665,18 @@ Future<SshCommandResult> runActionScriptOverSsh(
           '-- overlayIp not found in etcd --';
 
   final script = File('${workingDir.path}/app_modules/$appModule/action.sh');
-
-  final enviromentVariables =
-      envVars.map((envVar) => substitute(envVar, nodeSubstitutions)).join('\n');
-  final envVarsToRemote = enviromentVariables.contains('=')
-      ? enviromentVariables
-          .split('\n')
-          .map((e) => '${e.split('=')[0]}="${e.split('=')[1]}"')
-          .join(' ')
-      : '';
-  // final envVarsToRemote = Map.fromEntries(enviromentVariables.split('\n').map((e) => MapEntry(e.split('=')[0], e.split('=')[1])));
+  final envFile = actionEnvFile([
+    for (final (:name, :value) in variables)
+      (name: name, value: substitute(value, nodeSubstitutions)),
+  ]);
 
   // Never print the values of the variables, [cmd] or the command line that
-  // is built from them, also not with [debug]: users pass secrets in both,
+  // is built from it, also not with [debug]: users pass secrets in both,
   // and the output ends up in terminals and CI logs.
   if (debug) {
     echoDebug(jsonEncode(nodeSubstitutions));
     echoDebug('Script: app_modules/$appModule/action.sh');
-    echoDebug('Variables: ${actionEnvVarNames(envVars).join(', ')}');
+    echoDebug('Variables: ${variables.map((v) => v.name).join(', ')}');
   }
 
   final SSHSocket connection =
@@ -694,19 +685,19 @@ Future<SshCommandResult> runActionScriptOverSsh(
       await getSshClient(workingDir, target, connection);
   SftpClient? sftp;
   try {
+    // The files exist with their mode before anything is written to them.
+    await runOrThrow(sshClient, createActionFolderCommand(remoteDir),
+        nodeName: target.name, step: 'Creating the folder for the action');
     sftp = await sshClient.sftp();
-    await sftpSend(sftp, script.path, remoteScriptPath);
+    await sftpWrite(sftp, envFile, '$remoteDir/env');
+    await sftpSend(sftp, script.path, '$remoteDir/action.sh');
 
-    return await runWithStatus(
-      sshClient,
-      // '$envVarsToRemote bash -s < /root/action.sh -- $cmd',
-      '$envVarsToRemote bash $remoteScriptPath $cmd',
-    );
+    return await runWithStatus(sshClient, runCommand);
   } finally {
     // Cleanup, also when the action failed or an error is thrown. An error
     // of the cleanup must not hide the result or that error.
     try {
-      await sshClient.run('rm $remoteScriptPath');
+      await sshClient.run(removeActionFolderCommand(remoteDir));
     } catch (_) {
       // Ignored, see above.
     }

@@ -98,7 +98,8 @@ void main() {
 
     group('runActionScriptOverSsh', () {
       /// Runs [script] as the action script of an app module.
-      Future<SshCommandResult> action(String script, String remotePath) {
+      Future<SshCommandResult> action(String script,
+          {String cmd = 'create', List<String> envVars = const ['NAME=value']}) {
         File(path.join(env.dir.path, 'app_modules', 'my-app', 'action.sh'))
           ..createSync(recursive: true)
           ..writeAsStringSync(script);
@@ -107,31 +108,77 @@ void main() {
           [node],
           target: node,
           appModule: 'my-app',
-          cmd: 'create',
-          envVars: ['NAME=value'],
+          cmd: cmd,
+          envVars: envVars,
           overlayNetwork: false,
           port: env.port,
-          remoteScriptPath: remotePath,
+          remoteParentDir: env.dir.path,
         );
       }
 
-      test('a script that succeeds: output, exit status 0, script removed',
-          () async {
-        final remotePath = path.join(env.dir.path, 'remote-ok.sh');
-        final result =
-            await action('echo "\$0 \$1 \$NAME"\n', remotePath);
-        expect(result.output, '$remotePath create value\n');
+      // No folder of an action is left on the node.
+      tearDown(() => expect(
+          env.dir.listSync().map((e) => path.basename(e.path)),
+          isNot(contains(startsWith('.nix-infra-action-')))));
+
+      test('a script that succeeds: output, exit status 0', () async {
+        final result = await action('echo "\$0 \$1 \$NAME"\n');
+        expect(
+            result.output,
+            matches('^${RegExp.escape(env.dir.path)}'
+                r'/\.nix-infra-action-[0-9a-f]{16}/action\.sh create value\n$'));
         expect(result.exitStatus, 0);
-        expect(File(remotePath).existsSync(), isFalse);
       });
 
-      test('a script that fails: output, exit status, script removed',
-          () async {
-        final remotePath = path.join(env.dir.path, 'remote-fail.sh');
-        final result = await action('echo "\$0"\nexit 2\n', remotePath);
-        expect(result.output, '$remotePath\n');
+      test('a script that fails: output, exit status', () async {
+        final result = await action('echo out\nexit 2\n');
+        expect(result.output, 'out\n');
         expect(result.exitStatus, 2);
-        expect(File(remotePath).existsSync(), isFalse);
+      });
+
+      test('no script: an error', () {
+        final script =
+            File(path.join(env.dir.path, 'app_modules', 'none', 'action.sh'));
+        expect(script.existsSync(), isFalse);
+        expect(
+            runActionScriptOverSsh(env.dir, [node],
+                target: node,
+                appModule: 'none',
+                cmd: '',
+                envVars: [],
+                overlayNetwork: false,
+                port: env.port,
+                remoteParentDir: env.dir.path),
+            throwsA(isA<FileSystemException>()));
+      });
+
+      test('values and arguments reach the script unchanged', () async {
+        const value = r'''a  b=c $HOME `id` $(id) "x" 'y' \ * ;#=''';
+        final result = await action(
+            r'''printf '[%s]\n' "$VALUE" "$EMPTY" "$ADDR" "$@"''',
+            cmd: r'''one 'two  words' $HOME;id "it's" ''',
+            envVars: [
+              'VALUE=$value', 'EMPTY=', ' ADDR=[%%local.ipv4%%]', '' //
+            ]);
+        expect(result.output.trimRight().split('\n'), [
+          '[$value]', '[]', '[127.0.0.1]', //
+          '[one]', '[two  words]', r'[$HOME;id]', "[it's]",
+        ]);
+        expect(result.exitStatus, 0);
+      });
+
+      test('the variables are not in a command line and not left in a file',
+          () async {
+        final result = await action(r'''
+dir=$(dirname "$0")
+ls -ld "$dir" | cut -c1-10
+[ -e "$dir/env" ] && echo env-file
+case "$(ps -axww -o args=)" in
+  *"$TOKEN"*) echo visible ;;
+  *action.sh*) echo hidden ;;
+esac
+''', envVars: ['TOKEN=v4riable-value']);
+        expect(result.output, 'drwx------\nhidden\n');
       });
     });
   }, skip: sshTestEnvSkip(SshdKeyFileTestEnv.tools));

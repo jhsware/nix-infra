@@ -535,12 +535,15 @@ class ActionCommand extends Command {
       ..addOption('target', mandatory: true)
       ..addOption('app-module', mandatory: true)
       ..addOption('cmd',
-          mandatory: true, help: 'Arguments for action.sh. Not for secrets')
+          mandatory: true,
+          help: 'Arguments for action.sh, split into words as in a shell. Not '
+              'for secrets')
       ..addOption('env-vars',
           mandatory: false,
-          help: 'Comma-separated environment variables for action.sh. Not for '
-              'secrets: other programs can see them (ps), and they stay in '
-              'the shell history')
+          help: 'Environment variables for action.sh: <name>=<value>, '
+              'separated by commas (a value cannot contain one). Not for '
+              'secrets: programs on this computer can see them (ps), and '
+              'they stay in the shell history')
       ..addOption('save-as-secret', mandatory: false)
       ..addFlag('batch',
           help: 'Run non-interactively using environment variables',

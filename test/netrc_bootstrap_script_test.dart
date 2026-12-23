@@ -74,6 +74,16 @@ void main() {
     expect(daemonRestarted(), isFalse);
   });
 
+  test('a name is not read by the shell', () {
+    const names = ['a b', "a'b", r'$(exit 7)', '`exit 7`', 'a;exit 7', 'a"b'];
+    for (final name in names) {
+      secret(name, 'machine $name');
+    }
+    final result = run(names);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    expect(netrc(), [for (final name in names) 'machine $name\n'].join());
+  });
+
   test('a secret that is not on the node is skipped', () {
     secret('two', 'machine two');
     final result = run(['missing', 'two']);

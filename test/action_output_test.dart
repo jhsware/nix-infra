@@ -61,23 +61,6 @@ Future<(Object?, String)> _capture(Future<Object?> Function() body) async {
 }
 
 void main() {
-  group('actionEnvVarNames', () {
-    test('gives the names only', () {
-      expect(actionEnvVarNames(['TOKEN=$_value', 'DB_HOST=10.0.0.5', '_a1=']),
-          ['TOKEN', 'DB_HOST', '_a1']);
-      expect(actionEnvVarNames([]), isEmpty);
-    });
-
-    test('a value with "=" is not shown', () {
-      expect(actionEnvVarNames(['TOKEN=abc=$_value==']), ['TOKEN']);
-    });
-
-    test('the rest of a value with a comma is not shown', () {
-      expect(actionEnvVarNames('PASS=abc,$_value,x y=z'.split(',')),
-          ['PASS', '(no name)', '(no name)']);
-    });
-  });
-
   group('runActionScriptOverSsh', () {
     late SshdKeyFileTestEnv env;
     late ClusterNode node;
@@ -112,7 +95,7 @@ void main() {
             debug: debug,
             overlayNetwork: false,
             port: env.port,
-            remoteScriptPath: path.join(env.dir.path, 'remote-action.sh'),
+            remoteParentDir: env.dir.path,
           ));
     }
 

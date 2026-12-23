@@ -100,6 +100,93 @@ Future<void> destroyNodes(
   await Future.wait(destroying);
 }
 
+/// The script that installs NixOS on [node] with nixos-infect, and reboots
+/// it when every step worked (not with [debug]).
+///
+/// [mutation] is the name of a script in the folder `mutations` of
+/// nixos-infect. [infectProvider] is the `PROVIDER` for nixos-infect.
+///
+/// The script stops before the reboot when a step fails. A failed node is
+/// not rebooted and stays reachable over SSH. Sentinels in the output:
+/// - `NIX_INFRA_FACT <node>`: boot facts (EFI/BIOS, disks, efibootmgr)
+/// - `NIX_INFRA_FAIL <node>`: a step failed, the node was not rebooted
+/// - `NIX_INFRA_OK <node>`: all checks passed, reboot follows
+String buildInstallScript(
+  ClusterNode node, {
+  required String nixVersion,
+  String? mutation,
+  String? infectProvider,
+  bool debug = false,
+}) {
+  final muteUnlessDebug = debug ? '' : '2>/dev/null';
+  final rebootCommand = debug
+      ? "echo 'When --debug is set you are required to reboot the server manually.'"
+      : 'reboot';
+  final script = mutation != null
+      ? 'refs/heads/ki-dev/mutations/$mutation'
+      : 'refs/heads/master/nixos-infect';
+  final url = shellQuote(
+      'https://raw.githubusercontent.com/jhsware/nixos-infect/$script',
+      what: 'mutation');
+  final infectEnv = [
+    if (infectProvider != null)
+      'PROVIDER=${shellQuote(infectProvider, what: 'provider')}',
+    'NO_DAEMON=true',
+    if (mutation == null) 'NO_REBOOT=true',
+    r'NIX_CHANNEL="$CHANNEL"',
+  ].join(' ');
+  final bash = mutation != null ? 'bash -s -- --apply' : 'bash -x';
+  final installCommand =
+      'curl -fsS $url | $infectEnv $bash $muteUnlessDebug';
+
+  return """#!/usr/bin/env bash
+set -euo pipefail
+
+NODE=${shellQuote(node.name, what: 'node name')}
+CHANNEL=${shellQuote('nixos-$nixVersion', what: 'NixOS version')}
+
+# Node boot facts, printed before muting so they are always visible
+if [ -d /sys/firmware/efi ]; then echo "NIX_INFRA_FACT \$NODE: boot_mode=EFI"; else echo "NIX_INFRA_FACT \$NODE: boot_mode=BIOS"; fi
+echo "NIX_INFRA_FACT \$NODE: disks=\$(lsblk -dno NAME,SIZE,TYPE 2>/dev/null | tr '\\n' ' ')"
+if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
+  efibootmgr 2>/dev/null | while IFS= read -r line; do
+    printf 'NIX_INFRA_FACT %s: efi %s\\n' "\$NODE" "\$line"
+  done || true
+fi
+
+echo "mute=on"
+$installCommand || { echo "NIX_INFRA_FAIL \$NODE: nixos-infect exited with an error"; exit 1; }
+
+# Make sure we use custom configuration on reboot
+cp -f /root/configuration.nix /etc/nixos/configuration.nix || { echo "NIX_INFRA_FAIL \$NODE: could not install configuration.nix"; exit 1; }
+
+test -x /nix/var/nix/profiles/system/bin/switch-to-configuration || { echo "NIX_INFRA_FAIL \$NODE: no NixOS system profile"; exit 1; }
+
+# Some picks from the nixos-infect script
+/nix/var/nix/profiles/system/sw/bin/nix-collect-garbage 2>/dev/null || true
+# NIXOS_INSTALL_BOOTLOADER=1 forces a full bootloader install on every run.
+# A retried install wipes the ESP, and without this flag install-grub skips
+# grub-install because its state file is unchanged, which leaves the ESP
+# without an EFI boot file.
+NIXOS_INSTALL_BOOTLOADER=1 /nix/var/nix/profiles/system/bin/switch-to-configuration boot || { echo "NIX_INFRA_FAIL \$NODE: bootloader install failed"; exit 1; }
+
+if [ -f /boot/grub/grub.cfg ]; then
+  grep -q NixOS /boot/grub/grub.cfg || { echo "NIX_INFRA_FAIL \$NODE: no NixOS entry in /boot/grub/grub.cfg"; exit 1; }
+else
+  echo "NIX_INFRA_FACT \$NODE: no /boot/grub/grub.cfg, menu check skipped"
+fi
+
+if [ -d /sys/firmware/efi ]; then
+  find /boot -maxdepth 4 -ipath '*/efi/boot/boot*.efi' 2>/dev/null | grep -q . || { echo "NIX_INFRA_FAIL \$NODE: no EFI boot file found under /boot"; exit 1; }
+fi
+
+echo "NIX_INFRA_OK \$NODE"
+# Give the sentinel time to flush over SSH before the connection drops
+sleep 2
+$rebootCommand
+""";
+}
+
 Future<void> installNixos(
   Directory workingDir,
   Iterable<ClusterNode> nodes, {
@@ -111,12 +198,6 @@ Future<void> installNixos(
 }) async {
   final progressBar = AsciiProgressBar();
 
-  final nixChannel = 'nixos-$nixVersion';
-  final muteUnlessDebug = debug ? "" : "2>/dev/null";
-  final rebootCommand = debug
-      ? "echo 'When --debug is set you are required to reboot the server manually.'"
-      : "reboot";
-
   // nixos-infect no longer autodetects the provider (upstream elitak#226),
   // so we set PROVIDER explicitly, per node. servers.yaml is the source of
   // truth: a node with `provider: hetzner` gets PROVIDER=hetznercloud, a
@@ -124,68 +205,12 @@ Future<void> installNixos(
   // (external callers) default to hetznercloud unless they come from the
   // self-hosting provider. On Hetzner this enables doNetConf=y, which
   // generates the networking.nix that our configuration.nix imports.
-  String infectEnv(ClusterNode node) {
-    if (node.cloudProvider == 'hetzner') return 'PROVIDER=hetznercloud ';
-    if (node.cloudProvider == null &&
-        (provider == null || provider is HetznerCloud)) {
-      return 'PROVIDER=hetznercloud ';
-    }
-    return '';
-  }
-
-  String makeInstallScript(ClusterNode node) {
-    final infectProvider = infectEnv(node);
-    final installCommand = mutation != null
-        ? "curl -fsS https://raw.githubusercontent.com/jhsware/nixos-infect/refs/heads/ki-dev/mutations/$mutation | ${infectProvider}NO_DAEMON=true NIX_CHANNEL=$nixChannel bash -s -- --apply $muteUnlessDebug"
-        : "curl -fsS https://raw.githubusercontent.com/jhsware/nixos-infect/refs/heads/master/nixos-infect | ${infectProvider}NO_DAEMON=true NO_REBOOT=true NIX_CHANNEL=$nixChannel bash -x $muteUnlessDebug";
-
-    // The script stops before the reboot when a step fails. A failed node is
-    // not rebooted and stays reachable over SSH. Sentinels in the output:
-    //   NIX_INFRA_FACT <node>: boot facts (EFI/BIOS, disks, efibootmgr)
-    //   NIX_INFRA_FAIL <node>: a step failed, the node was not rebooted
-    //   NIX_INFRA_OK <node>:   all checks passed, reboot follows
-    return """#!/usr/bin/env bash
-set -euo pipefail
-
-# Node boot facts, printed before muting so they are always visible
-if [ -d /sys/firmware/efi ]; then echo "NIX_INFRA_FACT ${node.name}: boot_mode=EFI"; else echo "NIX_INFRA_FACT ${node.name}: boot_mode=BIOS"; fi
-echo "NIX_INFRA_FACT ${node.name}: disks=\$(lsblk -dno NAME,SIZE,TYPE 2>/dev/null | tr '\\n' ' ')"
-if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
-  efibootmgr 2>/dev/null | sed "s/^/NIX_INFRA_FACT ${node.name}: efi /" || true
-fi
-
-echo "mute=on"
-$installCommand || { echo "NIX_INFRA_FAIL ${node.name}: nixos-infect exited with an error"; exit 1; }
-
-# Make sure we use custom configuration on reboot
-cp -f /root/configuration.nix /etc/nixos/configuration.nix || { echo "NIX_INFRA_FAIL ${node.name}: could not install configuration.nix"; exit 1; }
-
-test -x /nix/var/nix/profiles/system/bin/switch-to-configuration || { echo "NIX_INFRA_FAIL ${node.name}: no NixOS system profile"; exit 1; }
-
-# Some picks from the nixos-infect script
-/nix/var/nix/profiles/system/sw/bin/nix-collect-garbage 2>/dev/null || true
-# NIXOS_INSTALL_BOOTLOADER=1 forces a full bootloader install on every run.
-# A retried install wipes the ESP, and without this flag install-grub skips
-# grub-install because its state file is unchanged, which leaves the ESP
-# without an EFI boot file.
-NIXOS_INSTALL_BOOTLOADER=1 /nix/var/nix/profiles/system/bin/switch-to-configuration boot || { echo "NIX_INFRA_FAIL ${node.name}: bootloader install failed"; exit 1; }
-
-if [ -f /boot/grub/grub.cfg ]; then
-  grep -q NixOS /boot/grub/grub.cfg || { echo "NIX_INFRA_FAIL ${node.name}: no NixOS entry in /boot/grub/grub.cfg"; exit 1; }
-else
-  echo "NIX_INFRA_FACT ${node.name}: no /boot/grub/grub.cfg, menu check skipped"
-fi
-
-if [ -d /sys/firmware/efi ]; then
-  find /boot -maxdepth 4 -ipath '*/efi/boot/boot*.efi' 2>/dev/null | grep -q . || { echo "NIX_INFRA_FAIL ${node.name}: no EFI boot file found under /boot"; exit 1; }
-fi
-
-echo "NIX_INFRA_OK ${node.name}"
-# Give the sentinel time to flush over SSH before the connection drops
-sleep 2
-$rebootCommand
-""";
-  }
+  String? infectProvider(ClusterNode node) =>
+      node.cloudProvider == 'hetzner' ||
+              (node.cloudProvider == null &&
+                  (provider == null || provider is HetznerCloud))
+          ? 'hetznercloud'
+          : null;
 
   final failedNodes = <String>{};
 
@@ -195,7 +220,11 @@ $rebootCommand
 // begore GC:
 // NIXOS_CONFIG=/etc/nixos/configuration.nix nix-env --set -I nixpkgs=\$(realpath \$HOME/.nix-defexpr/channels/nixos) -f '<nixpkgs/nixos>' -p /nix/var/nix/profiles/system -A system;
 
-    final installScript = makeInstallScript(node);
+    final installScript = buildInstallScript(node,
+        nixVersion: nixVersion,
+        mutation: mutation,
+        infectProvider: infectProvider(node),
+        debug: debug);
     final authorizedKey = await publicKeyOf(workingDir, node);
 
     final SSHSocket connection = await waitAndGetSshConnection(node);

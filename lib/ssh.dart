@@ -251,7 +251,106 @@ String sshConnectErrorMessage(ClusterNode node, Object? error) {
   return '${_failedToConnect(node)}$reason${vpnRequiredHint(node)}';
 }
 
+/// The output and the exit status of a command that ran on a machine.
+class SshCommandResult {
+  const SshCommandResult(this.output, this.exitStatus);
+
+  /// What the command wrote to stdout and stderr, in the order it arrived.
+  final String output;
+
+  /// The exit status of the command. Null when the command was killed by a
+  /// signal, or the server sent no status; that counts as a failure.
+  final int? exitStatus;
+
+  /// Whether the command exited with status 0.
+  bool get succeeded => exitStatus == 0;
+
+  /// The exit status for a message: `exit 3`, or `no exit status`.
+  String get exitText =>
+      exitStatus == null ? 'no exit status' : 'exit $exitStatus';
+}
+
+/// Runs [cmd] on the open connection [sshClient] and returns its output and
+/// exit status. A command that fails does not throw; an SSH error does.
+Future<SshCommandResult> runWithStatus(SSHClient sshClient, String cmd) async {
+  final res = await sshClient.runWithResult(cmd);
+  return SshCommandResult(utf8.decode(res.output), res.exitCode);
+}
+
+/// Runs [cmd] on the open connection [sshClient] to the machine [nodeName],
+/// and throws an [Exception] that names [step], the machine, the exit status
+/// and the output when the command fails.
+Future<void> runOrThrow(SSHClient sshClient, String cmd,
+    {required String nodeName, required String step}) async {
+  final result = await runWithStatus(sshClient, cmd);
+  if (result.succeeded) return;
+  final output = result.output.trim();
+  throw Exception('$step failed on $nodeName (${result.exitText})'
+      '${output.isEmpty ? '' : ':\n$output'}');
+}
+
+/// Runs [run] for each of [nodes] in parallel and prints the output of each
+/// node ([echoFromNode]) when it is there.
+///
+/// Returns the nodes where the command failed, in the order of [nodes], each
+/// as `<name> (exit <n>)`; empty when it succeeded on every node.
+///
+/// Every node is waited for, so a failure does not cut off the output of the
+/// others. When [run] throws for a node (such as a node that cannot be
+/// reached), the first such error is rethrown at the end, after a line that
+/// names the nodes where the command failed.
+Future<List<String>> runOnNodes(Iterable<ClusterNode> nodes,
+    Future<SshCommandResult> Function(ClusterNode node) run) async {
+  final targets = nodes.toList();
+  final failures = List<String?>.filled(targets.length, null);
+  (Object, StackTrace)? firstError;
+
+  await Future.wait([
+    for (final (index, node) in targets.indexed)
+      () async {
+        try {
+          final result = await run(node);
+          echoFromNode(node.name, result.output);
+          if (!result.succeeded) {
+            failures[index] = '${node.name} (${result.exitText})';
+          }
+        } catch (error, stackTrace) {
+          firstError ??= (error, stackTrace);
+        }
+      }(),
+  ]);
+
+  final failed = failures.nonNulls.toList();
+  if (firstError case (final error, final stackTrace)) {
+    if (failed.isNotEmpty) {
+      echo('ERROR! Command failed on: ${failed.join(', ')}');
+    }
+    Error.throwWithStackTrace(error, stackTrace);
+  }
+  return failed;
+}
+
 /// Runs [cmd] on [node] over SSH and returns its output.
+///
+/// The exit status is not reported: a command that fails returns its output
+/// like one that succeeds. Use [runCommandOverSshWithStatus] when a failure
+/// matters. (There, a null exit status means that the command was killed by
+/// a signal or the server sent no status, which counts as a failure.)
+///
+/// Identities, errors, [connectTimeout] and [port] are as in
+/// [runCommandOverSshWithStatus].
+Future<String> runCommandOverSsh(
+        Directory workingDir, ClusterNode node, String cmd,
+        {Duration? connectTimeout, int port = 22}) async =>
+    (await runCommandOverSshWithStatus(workingDir, node, cmd,
+            connectTimeout: connectTimeout, port: port))
+        .output;
+
+/// Runs [cmd] on [node] over SSH and returns its output and exit status.
+///
+/// A command that fails does not throw: check [SshCommandResult.succeeded].
+/// A null [SshCommandResult.exitStatus] means that the command was killed by
+/// a signal, or that the server sent no status; it counts as a failure.
 ///
 /// The identities of [node] are resolved first ([identitiesOf]): a machine
 /// whose key is not available is not contacted. Every error is thrown as an
@@ -261,7 +360,7 @@ String sshConnectErrorMessage(ClusterNode node, Object? error) {
 /// and the login, each of them (the MCP tools pass `--ssh-timeout`), and
 /// each request to the ssh-agent. [port] is a seam for the tests against a
 /// local `sshd`; nix-infra always uses 22.
-Future<String> runCommandOverSsh(
+Future<SshCommandResult> runCommandOverSshWithStatus(
     Directory workingDir, ClusterNode node, String cmd,
     {Duration? connectTimeout, int port = 22}) async {
   SSHSocket? socket;
@@ -287,9 +386,9 @@ Future<String> runCommandOverSsh(
       authTimeout: connectTimeout,
     );
 
-    final res = await sshClient.run(cmd);
+    final res = await runWithStatus(sshClient, cmd);
     await closeSshQuietly(sshClient);
-    return utf8.decode(res);
+    return res;
   } catch (e) {
     socket?.destroy();
     await closeSshQuietly(sshClient);
@@ -385,7 +484,15 @@ Future<void> forwardLocalPort(SSHClient sshClient, ServerSocket serverSocket,
   }
 }
 
-Future<String> runActionScriptOverSsh(
+/// Uploads `app_modules/<appModule>/action.sh` to [target], runs it with
+/// [cmd] and [envVars], and returns its output and exit status.
+///
+/// An action that fails does not throw: check [SshCommandResult.succeeded].
+/// The script is removed from [target] afterwards, also when it fails.
+///
+/// [port] and [remoteScriptPath] are seams for the tests against a local
+/// `sshd`; nix-infra always uses the defaults.
+Future<SshCommandResult> runActionScriptOverSsh(
   Directory workingDir,
   Iterable<ClusterNode> cluster, {
   required ClusterNode target,
@@ -394,6 +501,8 @@ Future<String> runActionScriptOverSsh(
   required Iterable<String> envVars,
   bool debug = false,
   bool overlayNetwork = true,
+  int port = 22,
+  String remoteScriptPath = '/root/action.sh',
 }) async {
   // Create list of variable substitutions
   final substitutions = Map.fromEntries(
@@ -427,29 +536,36 @@ Future<String> runActionScriptOverSsh(
   if (debug) {
     echoDebug(jsonEncode(nodeSubstitutions));
     echoDebug("env-vars: $envVarsToRemote");
-    echoDebug("Command to run: /root/action.sh $cmd");
+    echoDebug("Command to run: $remoteScriptPath $cmd");
   }
   // Don't print this on debug. There is a risk that user passes secrets that are left in the logs
   // print('$envVarsToRemote bash /root/action.sh $cmd');
 
-  final SSHSocket connection = await waitAndGetSshConnection(target);
+  final SSHSocket connection =
+      await waitAndGetSshConnection(target, port: port);
   final SSHClient sshClient =
       await getSshClient(workingDir, target, connection);
-  final sftp = await sshClient.sftp();
+  SftpClient? sftp;
+  try {
+    sftp = await sshClient.sftp();
+    await sftpSend(sftp, script.path, remoteScriptPath);
 
-  await sftpSend(sftp, script.path, '/root/action.sh');
-
-  echoDebug('$envVarsToRemote bash /root/action.sh $cmd');
-  final res = await sshClient.run(
-    // '$envVarsToRemote bash -s < /root/action.sh -- $cmd',
-    '$envVarsToRemote bash /root/action.sh $cmd',
-  );
-
-  // Cleanup
-  await sshClient.run('rm /root/action.sh');
-
-  await closeSshQuietly(sshClient, sftp: sftp);
-  return utf8.decode(res);
+    echoDebug('$envVarsToRemote bash $remoteScriptPath $cmd');
+    return await runWithStatus(
+      sshClient,
+      // '$envVarsToRemote bash -s < /root/action.sh -- $cmd',
+      '$envVarsToRemote bash $remoteScriptPath $cmd',
+    );
+  } finally {
+    // Cleanup, also when the action failed or an error is thrown. An error
+    // of the cleanup must not hide the result or that error.
+    try {
+      await sshClient.run('rm $remoteScriptPath');
+    } catch (_) {
+      // Ignored, see above.
+    }
+    await closeSshQuietly(sshClient, sftp: sftp);
+  }
 }
 
 Future<void> clearKnownHosts(Iterable<ClusterNode> nodes) async {
@@ -486,8 +602,12 @@ Future<void> waitForSsh(Iterable<ClusterNode> nodes) async {
   print(''); // Add a newline
 }
 
+/// A TCP connection to the SSH port of [node], tried again until it answers.
+///
+/// [port] is a seam for the tests against a local `sshd`; nix-infra always
+/// uses 22.
 Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
-    {int maxTries = 20, Duration? totalBudget}) async {
+    {int maxTries = 20, Duration? totalBudget, int port = 22}) async {
   Object? lastError;
 
   if (totalBudget != null) {
@@ -500,7 +620,7 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
     try {
       final socket = await SSHSocket.connect(
         node.ipAddr,
-        22,
+        port,
         timeout: sshTimeoutDuration,
       );
       print(''); // Add a newline

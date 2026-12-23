@@ -51,6 +51,14 @@ void checkSshKeyMap(String keyMapPath) {
   }
 }
 
+/// Ends the command with exit code 1 when the remote command failed on a
+/// node. [failed] is the result of [runOnNodes].
+void _exitIfFailed(List<String> failed) {
+  if (failed.isEmpty) return;
+  echo('ERROR! Command failed on: ${failed.join(', ')}');
+  exit(1);
+}
+
 class ProvisionCommand extends Command {
   @override
   final name = 'provision';
@@ -220,11 +228,10 @@ class GCCommand extends Command {
         'This clears the rollback history. Are you sure you want to garbage collect?',
         batch);
 
-    await Future.wait(nodes.map((node) async {
-      final message =
-          await runCommandOverSsh(workingDir, node, 'nix-collect-garbage -d');
-      echoFromNode(node.name, message);
-    }));
+    _exitIfFailed(await runOnNodes(
+        nodes,
+        (node) => runCommandOverSshWithStatus(
+            workingDir, node, 'nix-collect-garbage -d')));
   }
 }
 
@@ -348,11 +355,10 @@ class RollbackCommand extends Command {
       exit(2);
     }
 
-    await Future.wait(nodes.map((node) async {
-      final message = await runCommandOverSsh(
-          workingDir, node, 'nixos-rebuild switch --rollback');
-      echoFromNode(node.name, message);
-    }));
+    _exitIfFailed(await runOnNodes(
+        nodes,
+        (node) => runCommandOverSshWithStatus(
+            workingDir, node, 'nixos-rebuild switch --rollback')));
   }
 }
 
@@ -506,10 +512,8 @@ class CmdCommand extends Command {
     }
     final cmd = argResults?.rest.join(' ') ?? 'uptime';
 
-    await Future.wait(nodes.map((node) async {
-      final inp = await runCommandOverSsh(workingDir, node, cmd);
-      echoFromNode(node.name, inp);
-    }));
+    _exitIfFailed(await runOnNodes(nodes,
+        (node) => runCommandOverSshWithStatus(workingDir, node, cmd)));
   }
 }
 
@@ -561,19 +565,18 @@ class ActionCommand extends Command {
     }
 
     if (secretNamespace == null) {
-      await Future.wait(nodes.map((node) async {
-        final message = await runActionScriptOverSsh(
-          workingDir,
-          cluster,
-          target: node,
-          appModule: appModule,
-          cmd: cmd,
-          envVars: envVars,
-          debug: debug,
-          overlayNetwork: overlayNetwork,
-        );
-        echoFromNode(node.name, message);
-      }));
+      _exitIfFailed(await runOnNodes(
+          nodes,
+          (node) => runActionScriptOverSsh(
+                workingDir,
+                cluster,
+                target: node,
+                appModule: appModule,
+                cmd: cmd,
+                envVars: envVars,
+                debug: debug,
+                overlayNetwork: overlayNetwork,
+              )));
     } else {
       if (nodes.length > 1) {
         echo('ERROR! Cannot save multiple secrets at once');
@@ -588,7 +591,7 @@ class ActionCommand extends Command {
         exit(2);
       }
       final node = nodes.first;
-      final secret = await runActionScriptOverSsh(
+      final result = await runActionScriptOverSsh(
         workingDir,
         cluster,
         target: node,
@@ -597,8 +600,15 @@ class ActionCommand extends Command {
         envVars: envVars,
         overlayNetwork: overlayNetwork,
       );
+      // The output is not printed: it may hold (a part of) the secret.
+      if (!result.succeeded) {
+        echo('ERROR! The action failed on ${node.name} (${result.exitText}); '
+            'nothing was saved.');
+        exit(1);
+      }
       try {
-        await saveSecret(workingDir, secretsPwd, secretNamespace, secret);
+        await saveSecret(
+            workingDir, secretsPwd, secretNamespace, result.output);
       } on SecretExists {
         echo(existsMessage);
         exit(2);

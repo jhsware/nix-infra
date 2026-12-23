@@ -72,6 +72,7 @@ Treat the following as public API — avoid breaking changes, and note any chang
 - `ClusterNode` (`lib/types.dart`) — notably `name`, `ipAddr`, `username`, `sshKeyPath` (`ssh_key` of `servers.yaml`), `keySource` (key file, agent key, or not available), and `getEffectiveSshKeyPath`
 - `SelfHosting` servers.yaml parsing (`lib/providers/self_hosting.dart`)
 - `loadEnv(envFileName, workingDir, {processEnvironment})` and `envWithProcessPrecedence` (`lib/helpers.dart`) — see [Configuration and `.env`](./docs/ARCHITECTURE.md#configuration-and-env)
+- `hostKeyMode` and `HostKeyException` (`lib/known_hosts.dart`) — every SSH connection checks the host key against `known_hosts` in the project folder. The default `HostKeyMode.record` records the key of a new machine and prints a line on stderr (`hostKeySink`); set `hostKeyMode = HostKeyMode.strict` before the first connection to refuse machines without a recorded key and never write the file. A refused connection throws a `HostKeyException` (see [Host keys](./docs/ARCHITECTURE.md#host-keys))
 
 ## Building From Source
 

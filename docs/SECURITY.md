@@ -19,7 +19,7 @@ This is appropriate for small-to-medium self-hosted infrastructure. If you need 
 
 All communication between the operator's workstation and managed nodes uses SSH. There is no unencrypted management traffic.
 
-**SSH connections** are established using the [dartssh2](https://pub.dev/packages/dartssh2) library (4.1), with a key file or with a key of an `ssh-agent` (see [Keys from an ssh-agent](#keys-from-an-ssh-agent)). All remote commands, file transfers (SFTP), and port forwarding use SSH tunnels. dartssh2 4.1 no longer offers SHA-1 key exchange, the `ssh-rsa` host key signature and CBC ciphers; an old SSH server that offers only these refuses the connection, and the error names the failed handshake (for example `No matching key exchange algorithm`).
+**SSH connections** are established using the [dartssh2](https://pub.dev/packages/dartssh2) library (4.5) and, for `provision`, `registry` and the deployment of secrets, the program `ssh`, with a key file or with a key of an `ssh-agent` (see [Keys from an ssh-agent](#keys-from-an-ssh-agent)). Both check the host key of the machine before the login (see [Host Keys](#host-keys)). All remote commands, file transfers (SFTP), and port forwarding use SSH tunnels. dartssh2 no longer offers SHA-1 key exchange, the `ssh-rsa` host key signature and CBC ciphers; an old SSH server that offers only these refuses the connection, and the error names the failed handshake (for example `No matching key exchange algorithm`).
 
 **WireGuard** encrypts the overlay network between nodes. The Flanneld overlay network uses WireGuard tunnels, so inter-node traffic (including etcd replication and service mesh communication) is encrypted in transit even on shared networks.
 
@@ -122,10 +122,10 @@ ssh-keygen -t rsa -b 2048 -C <email> -f ssh/<key-name>
 Key details:
 
 - Keys are stored in the project's `ssh/` directory
-- RSA is used instead of Ed25519 due to dartssh2 library compatibility requirements (the dartssh library has limited support for newer key types and MAC algorithms)
+- `init` and `ssh-key create` make RSA keys. An Ed25519 key of an `ssh-agent` works too
 - For Hetzner Cloud, public keys are registered with the cloud provider API
 - For self-hosted servers, keys must be manually deployed
-- `StrictHostKeyChecking=no` is used for SSH connections (nodes are frequently reprovisioned with new host keys)
+- The keys of the machines are checked at every connection, see [Host Keys](#host-keys)
 
 ### Keys from an ssh-agent
 
@@ -144,11 +144,49 @@ With a key map (`SSH_KEY_MAP_PATH`, see [SSH keys](./ARCHITECTURE.md#ssh-keys)) 
 |---|---|
 | A process of the same UNIX user can use the agent while it runs. | The socket is a file of that user. The key cannot be copied out, but it can be asked to sign. |
 | Whoever may use the key of a machine is root on it. | nix-infra logs in as root. The MCP tools allow less (see [MCP Server Safety](#mcp-server-safety)), but they do not protect the key from a process that can use the agent. Which machines a caller reaches is decided by the keys in its agent. |
-| The machine at the other end is not checked. | No host key check (see [StrictHostKeyChecking Disabled](#stricthostkeychecking-disabled)). An attacker in the network path cannot learn the key and cannot use the signature for another connection, but nix-infra would talk to the wrong machine and could send it files and secrets. |
+| The first connection to a machine is not checked. | The host key is recorded then, and checked afterwards (see [Host Keys](#host-keys)). An attacker in the network path at that moment cannot learn the key and cannot use the signature for another connection, but nix-infra would talk to the wrong machine and could send it files and secrets. |
 | A key file of the classic way is as readable as before. | Unchanged. |
 | A file tool of an agent session of sysops can read the key map and learn the path of the socket. | sysops sets no deny rules for the file tools. The key map holds fingerprints only, and a file tool cannot connect to a socket. |
 
 Tested with the `ssh-agent` of OpenSSH and RSA 2048 and Ed25519 keys; RSA signs with `rsa-sha2-512`. A request to the agent waits at most 30 seconds in the CLI, and at most `--ssh-timeout` in the MCP servers. Certificates, hardware tokens and keys that ask for a confirmation (`ssh-add -c`) are not tested.
+
+## Host Keys
+
+A host key shows that a machine is the one that nix-infra reached before. nix-infra records the host keys in the file `known_hosts` in the project folder, in the format of OpenSSH, by the address of the machine, and checks them at every connection before the login. Your own `~/.ssh/known_hosts` is neither read nor written.
+
+| | CLI | MCP servers |
+|---|---|---|
+| No key is recorded for the machine | records the key and prints its fingerprint | refuse with `No host key is recorded for <name>. Run: nix-infra ssh-key record-host --target=<name>`, and do not contact the machine |
+| The recorded key | connects | connect |
+| Another key | stops before the login; the error shows both fingerprints | the same |
+
+`nix-infra-machine-mcp` and `nix-infra-cluster-mcp` never write the file, and no option changes that.
+
+**The first connection is not checked.** Record the key and compare it:
+
+```bash
+nix-infra ssh-key record-host --target="web-1 web-2"
+```
+
+It prints the type and the fingerprint of each key and does not log in. Then open the console of the provider (or sit at the machine), so that you do not go through the same network path, and run this for the type that was printed:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+The two `SHA256:...` texts must be the same. If they are not, run `forget-host` for the machine and do not deploy to it.
+
+**Commit `known_hosts`.** It holds public keys and addresses, and no secret. With the file in version control, another computer, a CI job and the MCP servers check the same keys, and a change of a key is seen in the diff. `.known_hosts.lock` is an empty file that keeps two commands from writing at the same time: add it to `.gitignore`.
+
+**When a key has changed**, either the machine was reinstalled, or someone answers in its place. Compare the offered fingerprint as above. If the machine was reinstalled, forget the old key; the next connection of the CLI records the new one:
+
+```bash
+nix-infra ssh-key forget-host --target=web-1
+```
+
+nix-infra forgets a key itself in two cases only: `provision` for a server that it has just created (the cloud provider may give it the address of an old one), and `destroy` for a server that it destroyed. The key of a machine in `servers.yaml` stays, also when `provision` installs NixOS on it.
+
+A line of `known_hosts` that cannot be read stops every connection of the project with an error that names the line: correct or remove it.
 
 ## MCP Server Safety
 
@@ -280,10 +318,10 @@ The files key is either typed interactively, set as an environment variable, or 
 
 
 ### dartssh Library Constraints
-The dartssh2 Dart library limits SSH algorithm choices. RSA 2048-bit keys are used instead of Ed25519, and some MAC algorithms may not be available. This is a trade-off of using a pure-Dart SSH implementation.
+The dartssh2 Dart library limits SSH algorithm choices, and some MAC algorithms may not be available. This is a trade-off of using a pure-Dart SSH implementation.
 
-### StrictHostKeyChecking Disabled
-SSH connections use `StrictHostKeyChecking=no` because nodes are frequently reprovisioned and get new host keys. This means nix-infra does not verify the host key on connection, which in theory allows MITM attacks on the management channel. In practice, this is mitigated by operating on known IP addresses from trusted networks.
+### The First Connection to a Machine Is Not Checked
+The CLI records the host key that a machine shows at the first connection. Someone who is in the network path at that moment can put their own key there, and receives what nix-infra sends. For a new server this includes the whole of `provision`. Compare the fingerprint (see [Host Keys](#host-keys)) before you deploy secrets.
 
 ## Room for Improvement
 
@@ -295,7 +333,8 @@ The following improvements are planned or under consideration:
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
 - **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
 - **MCP reads by descriptor** — Let `cat` and `tail` of `remote-command` check the file they have opened instead of its path, which closes the gap between the check and the read
-- **Ed25519 key support** — Migrate to Ed25519 keys when dartssh2 support matures
+- **Ed25519 keys** — Let `init` and `ssh-key create` make Ed25519 keys instead of RSA 2048
+- **Host keys set at creation** — Give a new cloud server its host key when it is created, so that the first connection can be checked too
 
 ## Operational Security Recommendations
 

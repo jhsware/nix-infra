@@ -45,7 +45,9 @@ nix-infra
 ├── ssh-key                 # SSH key management
 │   ├── create              # Create a new SSH key pair
 │   ├── add                 # Register a public key at the cloud provider
-│   └── remove              # Remove SSH key from cloud provider
+│   ├── remove              # Remove SSH key from cloud provider
+│   ├── record-host         # Record the host key of machines in known_hosts
+│   └── forget-host         # Forget the recorded host key of machines
 ├── registry                # Container registry management
 │   ├── push                # Push container image to registry
 │   └── create-cache-key    # Create nix store cache signing key
@@ -137,6 +139,17 @@ With a key map, `SSH_KEY` is optional for the commands that only connect (`cmd`,
 | Another error of the agent (no answer in time, an answer that breaks the protocol) | `The SSH agent of this session failed for the key of machine "<name>" (<fingerprint>): <what went wrong>` |
 | The machine does not accept the agent key | `Machine "<name>" does not accept its key (<fingerprint>).` |
 | The key file is missing, cannot be read, has a passphrase, or is not a private key | `The SSH key file of machine "<name>" does not exist.`, `... cannot be read.`, `... has a passphrase; nix-infra cannot use it.`, `... is not a private key that nix-infra can read.` |
+
+### Host keys
+
+The host keys of the machines are in `<project>/known_hosts` (`lib/known_hosts.dart`), by address, in the format of OpenSSH. What the user sees, and how to compare a fingerprint, is in [Security — Host Keys](./SECURITY.md#host-keys).
+
+- **One file for both clients.** dartssh2 checks the key in `_newSshClient` (`lib/ssh.dart`), the only place that creates an `SSHClient`. `sshCommand` gives `ssh` the options `UserKnownHostsFile=<project>/known_hosts`, `GlobalKnownHostsFile=/dev/null`, `HashKnownHosts=no`, `UpdateHostKeys=no` and `StrictHostKeyChecking=accept-new`, or `yes` in strict mode.
+- **The mode** is the variable `hostKeyMode` of the process: `HostKeyMode.record` (the default, the CLI) or `HostKeyMode.strict` (set at the start of the two MCP servers). In strict mode a machine without a recorded key is not contacted.
+- **Several key types.** The types that are recorded for a machine are asked for first, then Ed25519, ECDSA and RSA. So Ed25519 is recorded when the machine has it, and a key that one client recorded is accepted by the other. A machine that offers only another type than the recorded one counts as changed.
+- **Errors** are a `HostKeyException`: `HostKeyMismatchException`, `HostKeyUnknownException`, or `KnownHostsFileException` for a file or a line that cannot be read.
+- **Writing.** The file is replaced in one step, under a lock (`.known_hosts.lock`), so parallel connections to new machines lose no entry. `ssh` adds its line without this lock; in `provision`, dartssh2 has recorded the key of each machine before `ssh` runs.
+- **Forgetting.** `provision` forgets the key of an address only for the servers that `createNodes()` returned, and `destroy` after the provider destroyed the server.
 
 ### Remote commands and exit codes
 
@@ -436,6 +449,8 @@ The tools of the infrastructure MCPs that run a command on a node (`remote-comma
 So the infrastructure MCPs are not read-only: `file-upload` writes files, below `/root/uploads` on the node or the folder given at the start with `--upload-root=<absolute path>`. `file-upload` and `configuration-files` take local paths inside the project folder only, and refuse files that hold keys or passwords (`ssh/`, `secrets/`, `ca/`, `servers.yaml`, env files, key files). `configuration-files` reaches only the folders with the configuration (`app_modules/`, `modules/`, `node_types/`, `nodes/`, `cli/`, `__test__/`, and the files `configuration.nix` and `flake.nix`). See [File Upload](./SECURITY.md#file-upload).
 
 The MCP servers take their SSH keys as the CLI does (see [SSH keys](#ssh-keys)): `SSH_KEY` and its key files, or a key map (`SSH_KEY_MAP_PATH`; then `SSH_KEY` is not required). A key map that cannot be read, or does not follow its schema, stops the start with `ERROR! SSH_KEY_MAP_PATH: <what is wrong>` on stderr; without `SSH_KEY` and without a key map the start stops with `ERROR! env-var SSH_KEY is missing`. `nix-infra-machine-mcp` and `nix-infra-cluster-mcp` take `--ssh-timeout=<seconds>` (default 10). It bounds the TCP connect, the SSH handshake and the login of each connection of a tool, each of them, and each request to the `ssh-agent`; it applies to every tool that connects, `etcd` and `file-upload` included. The CLI sets no timeout on the handshake and the login, and a request to the agent waits at most 30 seconds there. The tool `file-upload` takes local paths inside the project folder only (see [File Upload](./SECURITY.md#file-upload)).
+
+`nix-infra-machine-mcp` and `nix-infra-cluster-mcp` connect only to machines whose host key is recorded in `known_hosts` of the project, and never write that file: run `nix-infra ssh-key record-host --target=<names>` first (see [Host keys](#host-keys)).
 
 The dev MCP tools `test-runner` and `test-environment` take an optional `target`: `test-runner` for `run` and `reset`, `test-environment` for `create` and `status`. It is passed to `__test__/run-tests.sh` as the environment variable `TARGET`, never on the command line. Only letters, digits, `-` and `_` are accepted (at most 63 characters, the first a letter or digit); other values are refused, and no script is started. Without a target the tool does not set `TARGET` and the default of the script applies. `destroy` of `test-environment` takes no target. It refuses one, also a valid one, with `destroy takes no target: it always uses the default node of run-tests.sh`, and starts no script. So `destroy` always tears down the default node of the script. The responses of these operations, `get_output` and `list_sessions` show the target (null without one). A project's `run-tests.sh` must read the variable, for example `TARGET="${TARGET:-testnode001}"` instead of a fixed `TARGET=testnode001`.
 

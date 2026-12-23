@@ -221,6 +221,14 @@ services.openssh.settings.Macs = [
 
 This is typically included in the base `configuration.nix` template, but if you encounter SSH connection issues, verify these settings are present.
 
+### Host Keys
+
+nix-infra records the host key of each server in `known_hosts` in the project folder, by its address, and refuses a server that shows another key later (see [Security — Host Keys](./SECURITY.md#host-keys)). Commit the file: it holds no secret.
+
+- **Hetzner Cloud:** `provision` forgets an old key of the address of a server that it has just created, and `destroy` forgets the key of a server that it destroyed. The first connection of `provision` records the new key and prints its fingerprint. That connection is not checked, so compare the fingerprint in the console of Hetzner.
+- **Self-hosted servers:** the key stays when `provision` installs NixOS on a server in `servers.yaml`. After you reinstalled a server yourself, or gave its address to another one, run `nix-infra ssh-key forget-host --target=<name>`.
+- **A server that you add to `servers.yaml`:** run `nix-infra ssh-key record-host --target=<name>`, and compare the fingerprint. The MCP servers do not connect before that.
+
 ## Mixed Environments and Migration
 
 You can migrate between providers or use multiple providers simultaneously:

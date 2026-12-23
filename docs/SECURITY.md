@@ -37,7 +37,7 @@ Key properties:
 - File permissions are set to mode `400` (owner read-only)
 - The `secrets/` directory is set to mode `700`
 
-**Files made before 0.18.0-beta are not encrypted.** Earlier versions ran `openssl enc -pbkdf2 -a` without a cipher, which only encodes the value as base64. nix-infra still reads these files and prints a warning; convert them with `nix-infra secrets migrate` and rotate the values if the folder was ever committed, copied or shared. See [Migrating existing secrets](./SECRETS.md#migrating-existing-secrets).
+**Files made before 0.18.0-beta are not encrypted.** Earlier versions ran `openssl enc -pbkdf2 -a` without a cipher, which only encodes the value as base64. nix-infra still reads these files, and OpenSSL files (which have no protection against changes), and prints a warning; a coming release will refuse both formats unless a flag allows them. Convert them with `nix-infra secrets migrate`, and rotate the values if the folder was ever committed, copied or shared. See [Migrating existing secrets](./SECRETS.md#migrating-existing-secrets).
 
 **The `secrets/` directory must stay ignored in git.** The project templates have `secrets/*` in `.gitignore`. Secret files are not meant for version control: legacy files are readable by anyone, and v2 files are only as strong as the key.
 

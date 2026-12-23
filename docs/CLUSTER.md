@@ -154,15 +154,16 @@ nix-infra cluster init-node \
 
 This:
 
-1. Generates TLS certificates for each worker node (client certificates only, no peer certs needed)
-2. Deploys certificates to the node
-3. Deploys the cluster node configuration with etcd endpoints pointing to the control nodes
-4. Deploys application configurations from `app_modules/`
-5. Runs `nixos-rebuild switch`
-6. Triggers confd to update HAProxy configuration
-7. Registers the node with etcd (stores node metadata and service group information)
+1. Reads the node configurations (`nodes/<name>.nix`) and decrypts the secrets they refer to, on your computer. A secret that is missing or cannot be read stops the command here, before anything is changed
+2. Generates TLS certificates for each worker node (client certificates only, no peer certs needed)
+3. Deploys certificates to the node
+4. Deploys the cluster node configuration with etcd endpoints pointing to the control nodes
+5. Deploys application configurations from `app_modules/`, with the secrets
+6. Runs `nixos-rebuild switch`, and then removes the secrets that the node no longer uses
+7. Triggers confd to update HAProxy configuration
+8. Registers the node with etcd (stores node metadata and service group information)
 
-When `nixos-rebuild` fails on any node, the command stops after step 5 and exits with code 1: no node of the call is registered with etcd. Fix the error and run the command again.
+When `nixos-rebuild` fails on any node, the command stops after step 6 and exits with code 1: no node of the call is registered with etcd. Fix the error and run the command again.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -179,7 +180,7 @@ nix-infra cluster deploy-apps \
   --target "worker-1 worker-2"
 ```
 
-Deploys or updates application configurations on target nodes. In cluster mode, secrets are deployed using overlay network IPs and variable substitutions include overlay addresses. Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` (with `--rebuild`) fails on any node (see [Exit Codes](#exit-codes)).
+Deploys or updates application configurations on target nodes. In cluster mode, secrets are deployed using overlay network IPs and variable substitutions include overlay addresses. Without `--rebuild`, the secrets that a node no longer uses stay on it, and the command lists them; with `--rebuild` they are removed after the rebuild (see [SECRETS.md](./SECRETS.md#unused-secrets)). Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` (with `--rebuild`) fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|

@@ -380,7 +380,7 @@ systemd --> application : decrypt
 2. **Deployment** — During deploy, secrets are decrypted locally, sent over SSH, and re-encrypted on the target using `systemd-creds encrypt` into `/root/secrets/`.
 3. **Runtime** — systemd services decrypt secrets at startup using `systemd-creds`.
 
-`deploy-apps` reads and checks all secrets locally before it changes a node, and as its last step on each node `removeUnusedSecretsOnNode()` removes the secrets that the node configuration no longer refers to. See [SECRETS.md](./SECRETS.md) "Deployment Flow".
+`deploy-apps` and `cluster init-node` read and check all secrets locally before they change a node (`prepareAppDeployments()`). The secrets that the node configuration no longer refers to are removed from a node only after `nixos-rebuild` succeeded there (`rebuildAndRemoveUnusedSecrets()`, `lib/secret_cleanup.dart`). See [SECRETS.md](./SECRETS.md) "Deployment Flow".
 
 ## Certificate Authority
 

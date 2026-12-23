@@ -419,15 +419,20 @@ Future<void> rebuildNixos(Directory workingDir,
   await Future.wait(rebuild);
 }
 
+/// Runs `nixos-rebuild switch` on all [nodes] in parallel and prints the
+/// output of each node.
+///
+/// When every node has finished, throws one [Exception] that names each node
+/// where `nixos-rebuild` failed and its exit status.
 // Convert this to update nodes
 Future<void> nixosRebuild(
     Directory workingDir, Iterable<ClusterNode> nodes) async {
-  final rebuilders = nodes.map((node) async {
-    final output = await runCommandOverSsh(
-        workingDir, node, 'nixos-rebuild switch --fast --impure');
-    echoFromNode(node.name, output);
-  });
-
-  await Future.wait(rebuilders);
+  final failed = await runOnNodes(
+      nodes,
+      (node) => runCommandOverSshWithStatus(
+          workingDir, node, 'nixos-rebuild switch --fast --impure'));
+  if (failed.isNotEmpty) {
+    throw Exception('nixos-rebuild failed on ${failed.join(', ')}');
+  }
 }
 

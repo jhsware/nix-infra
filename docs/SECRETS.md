@@ -425,8 +425,6 @@ Since `configuration.nix` (deployed during init) already imports `./modules/defa
 
 #### 2. Create the netrc files
 
-#### 2. Create the netrc files
-
 ```
 machine api.github.com
 login x-access-token
@@ -491,9 +489,8 @@ During deployment, nix-infra will:
 
 - **Encryption at rest** — Secret files written by this version are `nix-infra-secret/v2` files: AES-256-GCM with the header as authenticated data (see [Encryption](#encryption)). Files written by earlier versions are base64 only until you run `nix-infra secrets migrate`
 - **Encryption in transit** — Secrets are transmitted over SSH
-- **Encryption at runtime** — Secrets are encrypted on the target with systemd-creds and only decrypted by the owning systemd service
-
-- **File permissions** — All secret files are mode `0400` (owner read-only), the `secrets/` directory is mode `0700`
+- **Encryption on the node** — Secrets are encrypted on the target with systemd-creds, with a key of that machine. A service gets the plain value when it starts, and root on the node can always decrypt it. The combined netrc file is in plain text in `/run/keys`, readable by root only
+- **File permissions** — All secret files are mode `0400` (owner read-only). When nix-infra creates the `secrets/` directory, it gets mode `0700`; the mode of a directory that exists is not changed
 - **Atomic writes** — A secret file is written to a temporary file, read back and checked, then renamed into place; the value is never written to disk in plaintext
 - **Not in version control** — Keep `secrets/` ignored in git (the project templates have `secrets/*` in `.gitignore`)
 - **Garbage collection** — Unused secrets are removed from a node after a successful `nixos-rebuild` (see [Unused secrets](#unused-secrets))

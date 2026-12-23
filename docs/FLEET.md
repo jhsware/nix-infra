@@ -50,11 +50,9 @@ my-fleet/
 │   │   └── action.sh      # Action script for operational tasks
 │   └── another-app/
 │       └── default.nix
-└── nodes/                 # Per-node configuration overrides
-    ├── web-1/
-    │   └── apps.nix       # Which app_modules this node runs
-    └── db-1/
-        └── apps.nix
+└── nodes/                 # Configuration of each node: which app_modules it runs
+    ├── web-1.nix
+    └── db-1.nix
 ```
 
 ## Getting Started
@@ -101,7 +99,7 @@ During the install each node prints `NIX_INFRA_FACT` lines with its boot facts (
 | `--batch` | No | List the existing machines and continue without asking, see below |
 | `--reinstall` | No | Also install over a machine that runs NixOS already, see below |
 
-*Required for cloud providers; ignored for self-hosted servers.
+*A self-hosted server does not use the value, but the command stops without the option.
 
 The scripts that install NixOS are pinned: each node checks their SHA-256 before it runs them. The NixOS release itself is not: the install takes its newest state. See [Security — Install Scripts](./SECURITY.md#install-scripts).
 
@@ -129,16 +127,16 @@ To provision a machine that runs NixOS again, do not start with `--reinstall`. n
 ```bash
 nix-infra fleet init-machine \
   --target "web-1" \
-  --node-module web-server \
+  --node-module node_types/web-server.nix \
   --nixos-version 24.11
 ```
 
-This deploys the machine configuration and application modules, then rebuilds NixOS. It performs three steps internally: deploy the machine configuration (`deployMachine`), deploy application configurations (`deployAppsOnNode`), and trigger a `nixos-rebuild switch`. It exits with code 1 when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
+This deploys the base configuration (`configuration.nix`, `flake.nix`, the node type and `modules/`) and runs `nixos-rebuild switch`. It does not deploy apps or secrets: that is step 4. It exits with code 1 when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `--target` | Yes | Space-separated list of target nodes |
-| `--node-module` | Yes | Node type from `node_types/` directory |
+| `--node-module` | Yes | File of the node type, relative to the project folder |
 | `--nixos-version` | Yes | NixOS version |
 
 ### Step 4: Deploy Applications
@@ -148,7 +146,7 @@ nix-infra fleet deploy-apps \
   --target "web-1 web-2"
 ```
 
-Deploys or updates application configurations on target nodes. Each node's `nodes/<name>/apps.nix` determines which `app_modules/` are deployed. nix-infra first prepares every target locally (node configuration, secret names, secrets), so an invalid secret name or a secret that cannot be read stops the command before any node is changed. See [SECRETS.md](./SECRETS.md) "Deployment Flow". Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
+Deploys or updates application configurations on target nodes. All of `app_modules/` is copied to each node; `nodes/<name>.nix` determines which of them the node runs. nix-infra first prepares every target locally (node configuration, secret names, secrets), so an invalid secret name or a secret that cannot be read stops the command before any node is changed. See [SECRETS.md](./SECRETS.md) "Deployment Flow". Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -163,7 +161,7 @@ Deploys or updates application configurations on target nodes. Each node's `node
 ```bash
 nix-infra fleet update \
   --target "web-1" \
-  --node-module web-server \
+  --node-module node_types/web-server.nix \
   --nixos-version 24.11 \
   --rebuild
 ```
@@ -173,8 +171,8 @@ Updates the base machine configuration. Use this when you've changed a node modu
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `--target` | Yes | Target nodes |
-| `--node-module` | Yes | Node type from `node_types/` |
-| `--nixos-version` | Yes | NixOS version |
+| `--node-module` | Yes | File of the node type, relative to the project folder |
+| `--nixos-version` | No | Force a NixOS version. Without it, each node keeps the version it runs |
 | `--rebuild` | No | Run `nixos-rebuild` after update (default: `true`) |
 
 ### Destroy Machines
@@ -270,6 +268,8 @@ nix-infra fleet port-forward \
 
 Forwards a remote port to your local machine over SSH. Useful for accessing services that aren't exposed publicly.
 
+**Known problem:** the command needs an overlay address, which a machine outside a cluster does not have. It stops with `Target node <name> has no mesh-ip`. Until this is solved, use `ssh` itself: `ssh -i ssh/<SSH_KEY> -o UserKnownHostsFile=known_hosts -L 8080:127.0.0.1:80 root@<address>`.
+
 ### Run Action Scripts
 
 ```bash
@@ -327,11 +327,10 @@ Uploads files or directories to target nodes via SFTP. Supports uploading entire
 | TLS certificates | No | Yes (PKI for etcd) |
 | Certificate authority | Not needed | Required |
 | Init command | `init --no-cert-auth` | `init` (creates CA) |
-| Node addressing | Direct IP | Overlay IPs |
+| Traffic between services | On the addresses of the machines | On overlay IPs |
 | Variable substitution | `[%%<node>.ipv4%%]` | `[%%<node>.overlayIp%%]` also available |
-| Secrets deployment | Via SSH, no overlay | Via SSH over overlay network |
 
-In fleet mode, the `overlayNetwork` flag is set to `false` internally, which means secrets deployment uses direct IP addresses rather than overlay IPs, and overlay-specific variable substitutions are not available.
+In both modes nix-infra reaches a machine, and sends its secrets, over SSH on the main address of the machine, never over the overlay network.
 
 ## Global Options
 

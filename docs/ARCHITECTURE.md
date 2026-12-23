@@ -39,22 +39,30 @@ nix-infra
 │   ├── port-forward        # Forward a port from a node
 │   ├── action              # Run a remote action script
 │   ├── upload              # Upload files to nodes
-│   └── etcd                # Query etcd control plane
+│   ├── certs               # Certificates of the nodes: list, renew
+│   └── etcd                # Query the etcd control plane, same subcommands as below
 ├── secrets                 # Secrets management
-│   └── store               # Store a secret (from --secret, --secret-file, or stdin)
+│   ├── store               # Store a secret (from stdin, --secret-file or --secret)
+│   ├── read                # Show the value of a secret
+│   ├── list                # List the secrets and their file format
+│   ├── new-key             # Make a files key for SECRETS_PASS
+│   └── migrate             # Convert old secret files, or change the files key
 ├── ssh-key                 # SSH key management
 │   ├── create              # Create a new SSH key pair
 │   ├── add                 # Register a public key at the cloud provider
 │   ├── remove              # Remove SSH key from cloud provider
 │   ├── record-host         # Record the host key of machines in known_hosts
 │   └── forget-host         # Forget the recorded host key of machines
-├── registry                # Container registry management
-│   ├── push                # Push container image to registry
-│   └── create-cache-key    # Create nix store cache signing key
-└── etcd                    # Direct etcd operations
-    ├── get                 # Get a value from etcd
-    ├── put                 # Put a value in etcd
-    └── del                 # Delete a key from etcd
+├── registry                # Container registry management (--target: the registry node)
+│   ├── publish-image       # Load an image file into the registry
+│   └── list-images         # List the images in the registry
+└── etcd                    # Query the etcd control plane (--target: a control node)
+    ├── ctl                 # Run an etcdctl command
+    ├── nodes               # List the nodes
+    ├── services            # List the services
+    ├── backends            # List the backends
+    ├── frontends           # List the frontends
+    └── network             # List the overlay network
 ```
 
 Common options shared across command groups:
@@ -80,7 +88,7 @@ Which file is read:
 
 `nix-infra-machine-mcp` and `nix-infra-cluster-mcp` take `--env=<path>` with the same rules; the working dir is their `--project-dir`, and a missing file stops the start with `ERROR! The --env file does not exist: <path>` on stderr and exit code 2. `nix-infra-dev-mcp` has no `--env` and reads the default file.
 
-Every command, the MCP servers, `init` and `cert` follow these rules. They are implemented once, in `envWithProcessPrecedence` / `loadEnv` in `lib/helpers.dart`. Before 0.18.0-beta, `.env` won over the environment. A wrapper script that sources `.env` before it calls nix-infra replaces exported values first; see [Wrapper scripts](./SECRETS.md#wrapper-scripts).
+Every command and the MCP servers follow these rules. They are implemented once, in `envWithProcessPrecedence` / `loadEnv` in `lib/helpers.dart`. Before 0.18.0-beta, `.env` won over the environment. A wrapper script that sources `.env` before it calls nix-infra replaces exported values first; see [Wrapper scripts](./SECRETS.md#wrapper-scripts).
 
 ### SSH keys
 
@@ -236,8 +244,8 @@ direction LR
 nix-infra delivers NixOS configuration files to each node via SFTP. The deployment uploads a standard set of files:
 
 - `configuration.nix` — Base system configuration
-- `flake.nix` — Nix flake definition (pinned nixpkgs version)
-- `cluster_node.nix` or `control_node.nix` — Node type definition
+- `flake.nix` — Nix flake definition. In the templates it names a NixOS release, not one state of nixpkgs. nix-infra sends no `flake.lock`: each node writes its own `/etc/nixos/flake.lock` at its first build, and `upgrade-nixos` updates it. So two nodes of the same release can run different package versions
+- `cluster_node.nix` or `control_node.nix` — Node type definition, from the file of `--node-module` or `node_types/control_node.nix`
 - `modules/` — Shared NixOS modules
 - `app_modules/` — Application-specific modules (recursive upload)
 - `nodes/<node_name>.nix` — Per-node app configuration
@@ -350,7 +358,6 @@ This allows services to communicate using stable overlay IPs regardless of the u
 Secrets flow through three stages:
 
 ```mermaid
-```mermaid
 stateDiagram
 direction LR
 
@@ -376,9 +383,9 @@ cli_deploy --> systemd
 systemd --> application : decrypt
 ```
 
-1. **Storage** — Secrets are encrypted locally using OpenSSL (`openssl enc -pbkdf2`) with a password and stored in the `secrets/` directory.
+1. **Storage** — Secrets are encrypted in the nix-infra process with AES-256-GCM and stored in the `secrets/` directory as `nix-infra-secret/v2` files. The key comes from `SECRETS_PASS`. Older formats are still read, with a warning (see [SECRETS.md](./SECRETS.md#encryption)).
 2. **Deployment** — During deploy, secrets are decrypted locally, sent over SSH, and re-encrypted on the target using `systemd-creds encrypt` into `/root/secrets/`.
-3. **Runtime** — systemd services decrypt secrets at startup using `systemd-creds`.
+3. **Runtime** — The NixOS modules of your project decide how a service gets a secret, for example with `LoadCredentialEncrypted=`, where systemd decrypts it when the service starts.
 
 `deploy-apps` and `cluster init-node` read and check all secrets locally before they change a node (`prepareAppDeployments()`). The secrets that the node configuration no longer refers to are removed from a node only after `nixos-rebuild` succeeded there (`rebuildAndRemoveUnusedSecrets()`, `lib/secret_cleanup.dart`). See [SECRETS.md](./SECRETS.md) "Deployment Flow".
 
@@ -410,7 +417,9 @@ registry --> worker : img/pkg
 registry --> ingress : img/pkg
 ```
 
-Nodes can also use a nix store cache with trusted public keys for distributing packages, managed via the `registry create-cache-key` command.
+`registry publish-image` loads an image file into the registry, and `registry list-images` shows what is there. The registry has no login: whoever is on the overlay network can replace an image.
+
+Nodes can also trust the signing keys of a Nix store cache. Store each public key as a secret whose name starts with `nix-store.trusted-public-keys`; nix-infra puts them where `[%%nix-store.trusted-public-keys%%]` stands in the node type of a cluster node or in a node configuration. No command of nix-infra makes such a key.
 
 ## Service Topology (Cluster Mode)
 

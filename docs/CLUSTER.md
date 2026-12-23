@@ -4,11 +4,11 @@ Cluster mode sets up a high-availability infrastructure with an encrypted overla
 
 ## What a Cluster Provides
 
-- **Encrypted overlay network** — Flanneld with WireGuard encryption provides a private network between all nodes, regardless of their physical location
+- **Encrypted overlay network** — Flanneld with WireGuard encryption provides a private network between the cluster nodes (not the control nodes), regardless of their physical location
 - **Service discovery** — etcd stores service registrations so nodes can find each other dynamically
-- **Automatic load balancing** — confd watches etcd and reconfigures HAProxy to route traffic to healthy backends
+- **Automatic load balancing** — confd watches etcd and reconfigures HAProxy to route traffic to the registered backends
 - **Mutual TLS** — All etcd communication uses certificates from a local certificate authority
-- **Ingress routing** — Control nodes run HAProxy as the ingress layer, forwarding external traffic to services on the overlay network
+- **Ingress routing** — Nginx on an ingress node takes the traffic from outside and forwards it to services on the overlay network
 
 ## Prerequisites
 
@@ -40,20 +40,16 @@ my-cluster/
 │       └── csr/           # Certificate signing requests
 ├── secrets/               # Encrypted secrets
 ├── node_types/            # Node module definitions
-│   ├── ctrl-node.nix      # Control plane configuration
-│   └── worker-node.nix    # Worker node configuration
+│   ├── control_node.nix   # Control plane configuration (this name is fixed)
+│   └── cluster_node.nix   # Configuration of the other nodes
 ├── modules/               # Shared NixOS modules
 ├── app_modules/           # Application configurations
 │   └── my-service/
 │       ├── default.nix    # App NixOS module
 │       └── action.sh      # Operational action script
-└── nodes/                 # Per-node configuration overrides
-    ├── ctrl-1/
-    │   └── apps.nix
-    ├── worker-1/
-    │   └── apps.nix
-    └── worker-2/
-        └── apps.nix
+└── nodes/                 # Configuration of each cluster node: which app_modules it runs
+    ├── worker-1.nix
+    └── worker-2.nix
 ```
 
 ## Getting Started
@@ -115,7 +111,7 @@ During the install each node prints `NIX_INFRA_FACT` lines with its boot facts (
 | `--batch` | No | List the existing machines and continue without asking |
 | `--reinstall` | No | Also install over a machine that runs NixOS already |
 
-*Required for cloud providers; ignored for self-hosted servers.
+*A self-hosted server does not use the value, but the command stops without the option.
 
 When a machine with one of the names exists already, `provision` lists it with the system it runs, and asks before it installs NixOS over it. A machine that runs NixOS already stops the command, also with `--batch`, unless `--reinstall` is given; so leave the nodes of a running cluster out of `--node-names`. See the Fleet Guide, [Existing machines](./FLEET.md#existing-machines), for the rules and for the safe way to install a node again.
 
@@ -134,7 +130,7 @@ This is a multi-step process that:
 
 1. Generates TLS and peer certificates for each control node. Certificates that exist are used again; the command stops when one has expired or is for another address (see [Certificates](#a-node-that-was-created-again))
 2. Deploys certificates to `/root/certs/` on each node
-3. Deploys the control node configuration (etcd, Flanneld, confd, HAProxy)
+3. Deploys the control node configuration, `node_types/control_node.nix` (etcd)
 4. Runs `nixos-rebuild switch` to apply the configuration
 
 The `--cluster-uuid` is a unique identifier for the etcd cluster. Use a consistent value across all control nodes in the same cluster.
@@ -151,7 +147,7 @@ The `--cluster-uuid` is a unique identifier for the etcd cluster. Use a consiste
 nix-infra cluster init-node \
   --target "worker-1 worker-2" \
   --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3" \
-  --node-module worker-node \
+  --node-module node_types/cluster_node.nix \
   --service-group "web database" \
   --nixos-version 24.11
 ```
@@ -173,8 +169,8 @@ When `nixos-rebuild` fails on any node, the command stops after step 6 and exits
 |-----------|----------|-------------|
 | `--target` | Yes | Space-separated list of worker node names |
 | `--ctrl-nodes` | No | Control node names (defaults to `CTRL_NODES` env var) |
-| `--node-module` | Yes | Node type from `node_types/` |
-| `--service-group` | No | Space-separated service groups this node belongs to |
+| `--node-module` | Yes | File of the node type, relative to the project folder |
+| `--service-group` | Yes | Space-separated service groups this node belongs to |
 | `--nixos-version` | Yes | NixOS version |
 
 ### Step 5: Deploy Applications
@@ -184,7 +180,7 @@ nix-infra cluster deploy-apps \
   --target "worker-1 worker-2"
 ```
 
-Deploys or updates application configurations on target nodes. In cluster mode, secrets are deployed using overlay network IPs and variable substitutions include overlay addresses. Without `--rebuild`, the secrets that a node no longer uses stay on it, and the command lists them; with `--rebuild` they are removed after the rebuild (see [SECRETS.md](./SECRETS.md#unused-secrets)). Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` (with `--rebuild`) fails on any node (see [Exit Codes](#exit-codes)).
+Deploys or updates application configurations on target nodes. The placeholders for overlay addresses (`[%%<node>.overlayIp%%]`) are replaced in node configurations and in secrets; the files themselves go to the main address of the node over SSH. Without `--rebuild`, the secrets that a node no longer uses stay on it, and the command lists them; with `--rebuild` they are removed after the rebuild (see [SECRETS.md](./SECRETS.md#unused-secrets)). Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` (with `--rebuild`) fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -212,7 +208,7 @@ Updates the control plane configuration without regenerating certificates.
 nix-infra cluster update-node \
   --target "worker-1" \
   --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3" \
-  --node-module worker-node \
+  --node-module node_types/cluster_node.nix \
   --nixos-version 24.11 \
   --rebuild
 ```
@@ -231,7 +227,7 @@ For cloud-provisioned nodes, this unregisters the node from etcd and destroys th
 
 The command lists the name, address and provider of each node, and asks. `--batch` prints the list and does not ask. When one of the names in `--target` or `--ctrl-nodes` does not exist, the command stops before it changes anything.
 
-A node that cannot be unregistered from etcd, for example because it does not answer, gives a warning. A cloud server is destroyed anyway; for a self-hosted server the command exits with code 1. Check with `cluster etcd nodes` whether the node is still registered.
+A node that does not answer gives a warning that it was not unregistered from etcd. A cloud server is destroyed anyway; for a self-hosted server the command exits with code 1. The command does not notice when `etcdctl` itself fails on the node, so check with `cluster etcd nodes` whether the node is still registered.
 
 ### Upgrade NixOS
 
@@ -279,7 +275,7 @@ Runs `nix-collect-garbage -d` to free disk space. **Warning:** This clears rollb
 nix-infra cluster ssh --target "worker-1"
 
 # Run a command on multiple nodes
-nix-infra cluster cmd --target "worker-1 worker-2" -- systemctl status etcd
+nix-infra cluster cmd --target "worker-1 worker-2" -- systemctl status confd
 ```
 
 `cmd` sends the command to the shell of the node as you typed it, so quote what your own shell must not read: `-- 'df -h | grep /dev'`. It exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
@@ -503,7 +499,7 @@ The cluster can host a private container registry for distributing OCI images.
 
 ```bash
 nix-infra registry publish-image \
-  --target "ctrl-1" \
+  --target "registry-1" \
   --file ./result \
   --image-name my-app \
   --image-tag v1.2.3
@@ -522,7 +518,7 @@ Uploads a container image to the registry running on the target node.
 ### List Images
 
 ```bash
-nix-infra registry list-images --target "ctrl-1"
+nix-infra registry list-images --target "registry-1"
 ```
 
 Lists all images available in the registry.
@@ -533,19 +529,21 @@ Traffic flows through the cluster in layers:
 
 ```mermaid
 graph TD
-    Internet[Internet] --> LB[Control Nodes<br/>HAProxy Ingress]
-    LB --> |Overlay Network| W1[Worker 1<br/>Service A]
-    LB --> |Overlay Network| W2[Worker 2<br/>Service A]
-    LB --> |Overlay Network| W3[Worker 3<br/>Service B]
+    Internet[Internet] --> IN[Ingress Node<br/>Nginx + local HAProxy]
+    IN --> |Overlay Network| W1[Worker 1<br/>Service A]
+    IN --> |Overlay Network| W2[Worker 2<br/>Service A]
+    IN --> |Overlay Network| W3[Worker 3<br/>Service B]
     
     W1 --> |Overlay Network| DB[Worker 4<br/>Database]
     W2 --> |Overlay Network| DB
     W3 --> |Overlay Network| DB
 ```
 
-1. **Ingress layer** — Control nodes run HAProxy, which is the only layer exposed to the internet. HAProxy terminates external connections and forwards traffic to backends on the overlay network.
-2. **Service layer** — Worker nodes run application services. They register with etcd so HAProxy knows where to route traffic. Services communicate with each other over overlay IPs.
-3. **Data layer** — Database and storage services run on the overlay network, accessible only from other cluster nodes.
+1. **Ingress layer** — Nginx on an ingress node takes the connections from the internet. An ingress node is a cluster node with Nginx in its `nodes/<name>.nix`.
+2. **Service layer** — Worker nodes run application services. They register with etcd so that the other nodes know where to route traffic. Every cluster node has its own HAProxy, which listens on `127.0.0.1` only: a program connects to it, and it forwards the traffic over the overlay network to a node with the service.
+3. **Data layer** — Database and storage services are reached over the overlay network, from the other cluster nodes only.
+
+The control nodes run only etcd and are not on the overlay network. This describes the `nix-infra-ha-cluster` template; see [Security — Network Security](./SECURITY.md#network-security) for the open ports.
 
 confd continuously watches etcd and regenerates HAProxy configuration, so adding or removing a worker node automatically updates routing.
 

@@ -10,7 +10,7 @@ This means:
 
 - The local project directory contains sensitive material (CA keys, encrypted secrets, SSH keys)
 - The files key (`SECRETS_PASS`) unlocks all encrypted secrets
-- All remote operations are performed as root over SSH
+- All remote operations need root over SSH. Another `username` for a machine in `servers.yaml` does not change that (see the [field reference](./PROVIDERS.md#field-reference))
 - There is no multi-user access control — a single operator (or CI pipeline) manages the fleet
 
 This is appropriate for small-to-medium self-hosted infrastructure. If you need multi-tenant access control, audit logging, or role-based permissions, you'll need additional tooling on top of nix-infra. The MCP servers write a line for each tool call (see [Call Log](#call-log)); the CLI keeps no record.
@@ -35,7 +35,7 @@ Key properties:
 - A wrong key or a modified file makes decryption fail; a damaged secret stops the deployment of the node instead of being skipped
 - Files are written atomically (temporary file, read back and checked, rename); the value is never written to disk in plaintext
 - File permissions are set to mode `400` (owner read-only)
-- The `secrets/` directory is set to mode `700`
+- nix-infra creates the `secrets/` directory with mode `700`. It does not change the mode of a directory that exists, for example one from a project template: run `chmod 700 secrets` there
 
 **Files made before 0.18.0-beta are not encrypted.** Earlier versions ran `openssl enc -pbkdf2 -a` without a cipher, which only encodes the value as base64. nix-infra still reads these files, and OpenSSL files (which have no protection against changes), and prints a warning; a coming release will refuse both formats unless a flag allows them. Convert them with `nix-infra secrets migrate`, and rotate the values if the folder was ever committed, copied or shared. See [Migrating existing secrets](./SECRETS.md#migrating-existing-secrets).
 
@@ -47,22 +47,17 @@ The files key (`SECRETS_PASS`) is typed interactively at each command invocation
 
 When deploying secrets to nodes, the decrypted secret value is **piped via stdin** through an SSH tunnel. This is a deliberate design choice — during deployment a secret never appears in command-line arguments, where it could be visible via `ps` on either the local or remote machine.
 
-This is not true for a value that you put on the command line yourself: `secrets store --secret=<value>`, `action --env-vars` and `action --cmd` are visible via `ps` (for `action --cmd` also on the node) and stay in your shell history. Use `--secret-file` or stdin to store a secret, and let `action.sh` read a deployed secret: see [Storing Secrets](./SECRETS.md#storing-secrets) and [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
-
 ```
 stdin → SSH tunnel → systemd-creds encrypt - /root/secrets/<name>
 ```
 
+This is not true for a value that you put on the command line yourself: `secrets store --secret=<value>`, `action --env-vars` and `action --cmd` are visible via `ps` (for `action --cmd` also on the node) and stay in your shell history. Use `--secret-file` or stdin to store a secret, and let `action.sh` read a deployed secret: see [Storing Secrets](./SECRETS.md#storing-secrets) and [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
 
 ## Secrets at Runtime
 
-Secrets are encrypted on the remote node using `systemd-creds encrypt`. This ties the encrypted secret to the specific machine's TPM or machine ID, so the encrypted file is only decryptable on that node.
+Secrets are encrypted on the remote node using `systemd-creds encrypt` and stored in `/root/secrets/`. The key is a secret of the host on its disk, together with the TPM of the machine when it has one, so a copied file cannot be decrypted on another machine. Root on the node can decrypt all of them.
 
-Encrypted secrets are stored in `/root/secrets/` on each node.
-
-**Current gap:** While `systemd-creds encrypt` is correctly implemented, the generated NixOS service configurations do not yet use `LoadCredentialEncrypted=` directives. This means services access secrets through other mechanisms rather than the full systemd credential pipeline. See `lib/analysis/SYSTEMD_CREDENTIALS_ANALYSIS.md` for the detailed analysis.
-
-
+**How a service gets a secret** is decided by the NixOS modules of your project; nix-infra makes no service configuration. Use `LoadCredentialEncrypted=`: systemd then decrypts the secret for that service only (the [netrc module](./SECRETS.md#setup) is an example). A module that hands a secret on as an environment variable or an argument of a program, as the container module of the cluster template does with `podman run -e`, shows it to more processes. See `lib/analysis/SYSTEMD_CREDENTIALS_ANALYSIS.md` for the background.
 
 ## Certificate Authority (PKI)
 
@@ -427,13 +422,20 @@ There is no built-in mechanism for rotating secret values. To rotate a secret, s
 ### No Certificate Revocation
 `nix-infra cluster certs renew` gives a node a new key and new certificates (see the Cluster Guide, [Certificates](./CLUSTER.md#certificates)), but the old certificate stays valid until its own end date, up to 5 years. Whoever has its key can use it as long as they can reach etcd. This also holds for the certificate of a node that was destroyed. Keep the etcd ports closed for everyone but the nodes: the cluster template opens them to everyone (see [etcd](#etcd)).
 
+### Every Node Can Change etcd
+etcd has no users and no roles, so one compromised node can change the service routing and the overlay network of the whole cluster. The keys of etcd itself are readable for every user of a control node (see [etcd](#etcd)). A cluster firewall, roles in etcd and a list of allowed peers are studied in the [analysis of the cluster PKI, etcd and the firewall](./analysis/2026-12-23-cluster-pki-and-etcd.md); none of them is there yet.
+
+### The Registry Has No Login
+Whoever is on the overlay network can replace an image in the registry (see [Overlay Network](#overlay-network)).
+
+### Names Are Escaped, Not Restricted
+nix-infra holds the name of a machine, a secret or an image to no fixed set of characters. It refuses only control characters, and what cannot be a file name where the name becomes one. Every other value is quoted or escaped for the place where it goes: a command, a Nix file, an entry in etcd (see [Values in commands](./ARCHITECTURE.md#remote-commands-and-exit-codes)). A script or template of your own that uses such a name must do the same. The confd template of the cluster template does not: it copies the values from etcd as they are.
+
 ### No Virtual TPM on Hetzner Cloud
-Hetzner Cloud does not provide virtual TPM, so `systemd-creds encrypt` falls back to machine-ID-based encryption rather than hardware-backed encryption. This means the encrypted secrets on a node are only as secure as the machine ID.
+Hetzner Cloud does not provide a virtual TPM, so `systemd-creds encrypt` uses only the host secret of the node, a file on its disk (`/var/lib/systemd/credential.secret`). Whoever has a copy of the disk, for example a snapshot, has that file too and can decrypt the secrets.
 
 ### SECRETS_PASS Exposure Risk
 The files key is either typed interactively, set as an environment variable, or read from `.env`. If set as an environment variable, it may appear in shell history, process listings, or CI logs. Use care with how you provide this value. `.env` is a plaintext file, and a stale key there is used whenever the environment has no `SECRETS_PASS`.
-
-
 
 ### dartssh Library Constraints
 The dartssh2 Dart library limits SSH algorithm choices, and some MAC algorithms may not be available. This is a trade-off of using a pure-Dart SSH implementation.
@@ -445,12 +447,14 @@ The CLI records the host key that a machine shows at the first connection. Someo
 
 The following improvements are planned or under consideration:
 
+- **Refusal of old secret formats** — Stop at files made before 0.18.0-beta and at OpenSSL files, unless a flag allows them. Today they give a warning (see [Secrets at Rest](#secrets-at-rest))
 - **AppArmor profiles** — Restrict service capabilities with mandatory access control
 - **Config folder encryption** — Encrypt the project directory at rest, independent of OS-level encryption
 - **Secret rotation** — Automated rotation for secrets
 - **Certificate revocation** — A way to lock out the certificate of a node before its end date
+- **Limits for etcd** — Closed ports, and rights for each node instead of full control for all
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
-- **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
+- **LoadCredentialEncrypted in the templates** — Let every service of the project templates read its secrets with `LoadCredentialEncrypted=`
 - **MCP reads by descriptor** — Let `cat` and `tail` of `remote-command` check the file they have opened instead of its path, which closes the gap between the check and the read
 - **Host keys set at creation** — Give a new cloud server its host key when it is created, so that the first connection can be checked too
 

@@ -17,7 +17,7 @@ Create a private PaaS on Hetzner Cloud or your own servers in minutes. Leverage 
 
 - **Fleet mode** — manage standalone NixOS machines or groups of independent servers
 - **Cluster mode** — HA clusters with etcd, encrypted overlay network (Flanneld + WireGuard), and service mesh (HAProxy + confd)
-- **Secrets management** — encrypted secrets with OpenSSL pbkdf2, three input methods (inline, file, stdin), systemd-creds runtime decryption
+- **Secrets management** — secrets encrypted with AES-256-GCM on your computer, three input methods (stdin, file, inline), systemd-creds on the node
 - **Provider abstraction** — Hetzner Cloud and self-hosted servers (including VMware via nixos-infect mutations), with automatic detection
 - **Container registry** — private OCI image distribution
 - **MCP servers** — experimental AI-assisted infrastructure management via Claude or other MCP-compatible assistants

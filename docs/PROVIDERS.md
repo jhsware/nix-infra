@@ -75,7 +75,7 @@ servers:
     ip: 192.168.1.10
     ssh_key: ./ssh/web-server-key
     description: Primary web server       # Optional
-    username: admin                        # Optional, defaults to 'root'
+    username: root                         # Optional, defaults to 'root' (see below)
     metadata:                              # Optional, for your own use
       location: rack-1
       environment: production
@@ -97,7 +97,7 @@ servers:
 | `ip` | Yes* | IP address or host name of the server (a cluster needs an IP address for its certificates). Required unless `provider` is set. |
 | `ssh_key` | Yes | Path to SSH private key (relative to working directory or absolute). Its public key is `<ssh_key>.pub`, else derived from the private key. An entry of the key map (`SSH_KEY_MAP_PATH`, by name or `default`; see [SSH keys](./ARCHITECTURE.md#ssh-keys)) wins over `ssh_key`: the server is then reached with the key of the `ssh-agent` that the entry names, or not at all (an `unavailable` entry), and the file is not read. The field is still required. |
 | `description` | No | Human-readable server description |
-| `username` | No | SSH username (defaults to `root`) |
+| `username` | No | Login name of the SSH connections that nix-infra makes itself (defaults to `root`). Leave it out: another name does not work for every command. The commands need root on the server and do not use `sudo`, and `provision`, `registry`, the deployment of secrets and the certificates of a cluster always log in as `root`. |
 | `metadata` | No | Key-value pairs for your own organisation |
 | `provider` | No* | Cloud provider name for dynamic IP resolution (e.g., `hetzner`). Mutually exclusive with `ip`. |
 
@@ -177,10 +177,13 @@ curl -fsSL "https://raw.githubusercontent.com/jhsware/nixos-infect/$commit/mutat
 nix-infra fleet provision \
   --node-names="vmware-server-1" \
   --nixos-version=24.11 \
+  --machine-type=none --location=none \
   --mutation=nixos-infect-vmware \
   --infect-commit=$commit \
   --infect-sha256=<SHA-256>
 ```
+
+A self-hosted server does not use the values of `--machine-type` and `--location`, but `provision` stops without the two options.
 
 ### How Mutations Work
 

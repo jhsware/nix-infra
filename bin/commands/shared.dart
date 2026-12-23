@@ -3,10 +3,12 @@ import 'package:args/command_runner.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/nixos_infect.dart';
 import 'package:nix_infra/nixos_upgrade.dart';
 import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/provision_plan.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_key_map.dart';
@@ -65,11 +67,21 @@ class ProvisionCommand extends Command {
   @override
   final name = 'provision';
   @override
-  final description = 'Provision new cluster nodes';
+  final description = 'Create servers and install NixOS on them, or install '
+      'it over existing machines';
 
   ProvisionCommand() {
     argParser
-      ..addFlag('batch', defaultsTo: false)
+      ..addFlag('batch',
+          defaultsTo: false,
+          help: 'List the existing machines that are installed over, but do '
+              'not ask')
+      ..addFlag('reinstall',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Also install over a machine that runs NixOS already. '
+              'nixos-infect is not made for this: rather rebuild the server '
+              'with Ubuntu at the provider first')
       ..addOption('node-names', mandatory: true)
       ..addOption('nixos-version')
       ..addOption('machine-type')
@@ -101,6 +113,73 @@ class ProvisionCommand extends Command {
     }
   }
 
+  /// The system of each of [nodes]. With [allowUnknown] a machine that cannot
+  /// be read has an unknown system, else that is an error. A host key that is
+  /// refused always is.
+  static Future<List<(ClusterNode, NodeSystem)>> _systemsOf(
+          Directory workingDir, List<ClusterNode> nodes,
+          {required bool allowUnknown}) =>
+      Future.wait(nodes.map((node) async {
+        try {
+          return (node, await readNodeSystem(workingDir, node));
+        } on HostKeyException {
+          rethrow;
+        } on Exception catch (e) {
+          if (!allowUnknown) rethrow;
+          return (
+            node,
+            NodeSystem.unknown('$e'.replaceFirst('Exception: ', ''))
+          );
+        }
+      }));
+
+  /// Lists [existing], the machines that NixOS is installed over, and asks.
+  /// Throws when one of them must not be installed over ([provisionRefusal]).
+  ///
+  /// Returns the names of the machines that run NixOS now (`--reinstall`).
+  Future<Set<String>> _confirmExisting(Directory workingDir,
+      List<ClusterNode> existing, InfrastructureProvider provider) async {
+    if (existing.isEmpty) return {};
+    final bool batch = argResults!['batch'];
+    final bool reinstall = argResults!['reinstall'];
+    void check(List<(ClusterNode, NodeSystem)> systems) {
+      final refusal =
+          provisionRefusal(systems, reinstall: reinstall, batch: batch);
+      if (refusal != null) throw Exception(refusal);
+    }
+
+    var systems = await _systemsOf(workingDir, existing, allowUnknown: true);
+    check(systems);
+
+    if (systems.any((s) => s.$2.kind == SystemKind.nixos)) {
+      echo('WARNING! $reinstallAdvice');
+    }
+    echo('NixOS will be installed over these existing machines:');
+    areYouSure(
+        'Are you sure you want to replace the system of these machines?', batch,
+        affected: [
+          for (final (node, system) in systems)
+            '${describeNode(node, provider)}: ${system.label}',
+        ]);
+
+    // A machine that did not answer is checked before anything is created: it
+    // can run NixOS too.
+    final unread = [
+      for (final (node, system) in systems)
+        if (system.kind == SystemKind.unknown) node,
+    ];
+    if (unread.isNotEmpty) {
+      await waitForSsh(unread);
+      final now = await _systemsOf(workingDir, unread, allowUnknown: false);
+      check(now);
+      systems = [...systems, ...now];
+    }
+    return {
+      for (final (node, system) in systems)
+        if (system.kind == SystemKind.nixos) node.name,
+    };
+  }
+
   @override
   void run() async {
     // First, so that a typing error does not leave a server behind.
@@ -114,7 +193,8 @@ class ProvisionCommand extends Command {
         (parent?.argResults?['debug'] == true);
     final sshKeyName =
         resolveSshKeyName(parent?.argResults, env, requireName: true);
-    final List<String> nodeNames = argResults!['node-names'].split(' ');
+    final nodeNames =
+        splitNames(argResults!['node-names'], what: '--node-names');
     final String location = argResults!['location'];
     final String machineType = argResults!['machine-type'];
     final String? placementGroup = argResults!['placement-group'];
@@ -122,50 +202,82 @@ class ProvisionCommand extends Command {
 
     final provider = await getProvider(workingDir, env, sshKeyName);
 
-    final createdNodeNames = await createNodes(workingDir, nodeNames,
-        provider: provider,
-        sshKeyName: sshKeyName,
-        location: location,
-        machineType: machineType,
-        placementGroup: placementGroup);
+    // Where servers cannot be created, a name that is not found is an error.
+    final existing = provider.supportsCreateServer
+        ? [
+            for (final node in await provider.getServers())
+              if (nodeNames.contains(node.name)) node,
+          ]
+        : (await provider.getServers(only: nodeNames)).toList();
+    final toCreate = nodeNames
+        .where((name) => !existing.any((node) => node.name == name))
+        .toList();
+    if (toCreate.isNotEmpty) {
+      echo('These servers will be created at ${provider.providerName}: '
+          '${toCreate.join(', ')}');
+    }
+    final ranNixos = await _confirmExisting(workingDir, existing, provider);
 
-    Iterable<ClusterNode> provisioningServers;
-    if (provider.supportsCreateServer) {
-      provisioningServers = await provider.getServers(only: createdNodeNames);
+    // The machines that this run installs, also in the retries below.
+    var targets = existing;
+    if (toCreate.isNotEmpty) {
+      final createdNodeNames = await createNodes(workingDir, toCreate,
+          provider: provider,
+          sshKeyName: sshKeyName,
+          location: location,
+          machineType: machineType,
+          placementGroup: placementGroup);
+      final created =
+          (await provider.getServers(only: createdNodeNames)).toList();
 
-      // Only new servers: an address can have the key of an earlier one.
-      await forgetOldHostKeys(workingDir, provisioningServers);
+      // Only new servers: an address can have the key of an earlier one. An
+      // existing machine keeps its recorded host key.
+      await forgetOldHostKeys(workingDir, created);
 
       await waitForServers(
         workingDir,
-        provisioningServers,
+        created,
         provider: provider,
       );
-    } else {
-      // Machines of servers.yaml keep their recorded host key.
-      provisioningServers = await provider.getServers(only: nodeNames);
+      targets = [...created, ...existing];
     }
 
-    await waitForSsh(provisioningServers);
+    await waitForSsh(targets);
 
     echo('Converting to NixOS... $nixOsVersion');
     echo('Using $infect');
+
     // Throws when a downloaded script is not the expected one: the retries
     // below would download the same file.
-    await installNixos(
-      workingDir,
-      provisioningServers,
-      nixVersion: nixOsVersion,
-      sshKeyName: sshKeyName,
-      debug: debug,
-      infect: infect,
-      provider: provider,
-    );
+    Future<Set<String>> install(List<ClusterNode> nodes) => installNixos(
+          workingDir,
+          nodes,
+          nixVersion: nixOsVersion,
+          sshKeyName: sshKeyName,
+          debug: debug,
+          infect: infect,
+          provider: provider,
+        );
+
+    var failedInstalls = await install(targets);
     echo('Done!');
 
     // Early return because we need to manually reboot customised installs for now
     if (infect.mutation != null) {
       return;
+    }
+
+    // A machine that ran NixOS before still does when the install failed.
+    Future<List<ClusterNode>> notInstalled() async {
+      final withoutNixos =
+          await getServersWithoutNixos(workingDir, targets, debug: true);
+      return [
+        for (final node in targets)
+          if (withoutNixos.contains(node) ||
+              ranNixos.contains(node.name) &&
+                  failedInstalls.contains(node.name))
+            node,
+      ];
     }
 
     // In debug mode the install script does not reboot the node, so the
@@ -185,12 +297,10 @@ class ProvisionCommand extends Command {
       stdout.write('Reboot the nodes manually now, then press Enter to run '
           'the conversion check (Ctrl+C to skip): ');
       stdin.readLineSync();
-      await waitForSsh(provisioningServers);
-      final notConverted = await getServersWithoutNixos(
-          workingDir, provisioningServers,
-          debug: true);
+      await waitForSsh(targets);
+      final notConverted = await notInstalled();
       if (notConverted.isNotEmpty) {
-        echo('ERROR! Some nodes are still running the old OS: '
+        echo('ERROR! NixOS was not installed on: '
             '${notConverted.map((n) => n.name).join(', ')}');
         exit(2);
       }
@@ -198,28 +308,17 @@ class ProvisionCommand extends Command {
       return;
     }
 
-    final allServers = await provider.getServers(only: nodeNames);
     int triesLeft = 3;
-    List<ClusterNode> failedConversions =
-        await getServersWithoutNixos(workingDir, allServers, debug: true);
+    var failedConversions = await notInstalled();
     while (triesLeft-- > 0 && failedConversions.isNotEmpty) {
-      echo('WARN! Some nodes are still running Ubuntu, retrying...');
-      await installNixos(
-        workingDir,
-        failedConversions,
-        nixVersion: nixOsVersion,
-        sshKeyName: sshKeyName,
-        debug: debug,
-        infect: infect,
-        provider: provider,
-      );
-      failedConversions = await getServersWithoutNixos(
-          workingDir, provisioningServers,
-          debug: true);
+      echo('WARN! NixOS was not installed on some nodes, retrying...');
+      failedInstalls = await install(failedConversions);
+      failedConversions = await notInstalled();
     }
 
     if (failedConversions.isNotEmpty) {
-      echo('ERROR! Some nodes are still running Ubuntu');
+      echo('ERROR! NixOS was not installed on: '
+          '${failedConversions.map((n) => n.name).join(', ')}');
       exit(2);
     }
   }

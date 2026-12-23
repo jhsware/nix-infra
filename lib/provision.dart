@@ -224,10 +224,11 @@ $rebootCommand
 
 /// Installs NixOS on [nodes] with the script [infect], and reboots them.
 ///
-/// Prints an error for a node where the install fails. When a script that
-/// was downloaded on a node is not the expected one, throws an
-/// [InfectHashException] after the other nodes are finished: do not retry.
-Future<void> installNixos(
+/// Prints an error for a node where the install fails, and returns the names
+/// of these nodes. When a script that was downloaded on a node is not the
+/// expected one, throws an [InfectHashException] after the other nodes are
+/// finished: do not retry.
+Future<Set<String>> installNixos(
   Directory workingDir,
   Iterable<ClusterNode> nodes, {
   required String nixVersion,
@@ -363,6 +364,7 @@ Future<void> installNixos(
   }
   if (okNodes.isNotEmpty) await _rebuildAfterReboot(workingDir, okNodes);
   if (wrongHashNodes.isNotEmpty) throw InfectHashException(wrongHashNodes);
+  return failedNodes;
 }
 
 /// Waits until [nodes] are back from the reboot into NixOS, and applies the

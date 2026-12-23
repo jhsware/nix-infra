@@ -265,12 +265,6 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
   ),
   (
     'lib/helpers.dart',
-    'getServersWithoutNixos',
-    r"runCommandOverSsh(workingDir, node, 'uname -v')",
-    _fixed,
-  ),
-  (
-    'lib/helpers.dart',
     'getOverlayMeshIps',
     r'sshClient.runWithResult(command)',
     'overlaySubnetsCommand: etcdctlCommand quotes each argument',
@@ -333,6 +327,12 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
     'lib/provision.dart',
     'nixosRebuild',
     r'runCommandOverSshWithStatus(workingDir, node, nixosRebuildCommand())',
+    _fixed,
+  ),
+  (
+    'lib/provision_plan.dart',
+    'readNodeSystem',
+    r'runCommandOverSshWithStatus(workingDir, node, readOsReleaseCommand)',
     _fixed,
   ),
   (

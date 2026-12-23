@@ -9,6 +9,7 @@ import 'package:ansi_escapes/ansi_escapes.dart';
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/nix_comments.dart';
+import 'package:nix_infra/provision_plan.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -357,21 +358,23 @@ void printBar(int val) {
   }
 }
 
+/// Those of [nodes] that do not run NixOS, by their `/etc/os-release`.
+///
+/// Throws when a node cannot be reached. [debug] prints the system of each.
 Future<List<ClusterNode>> getServersWithoutNixos(
     Directory workingDir, Iterable<ClusterNode> nodes,
     {bool debug = false}) async {
-  List<ClusterNode> nodesWithUbuntu = [];
+  final withoutNixos = <ClusterNode>[];
   await Future.wait(nodes.map((node) async {
-    final res = await runCommandOverSsh(workingDir, node, 'uname -v');
-    if (res.contains('Ubuntu')) {
-      nodesWithUbuntu.add(node);
-      if (debug) echoDebug('- ${node.name}: Ubuntu');
-    } else {
-      if (debug) echoDebug('+ ${node.name}: NixOS');
+    final system = await readNodeSystem(workingDir, node);
+    final isNixos = system.kind == SystemKind.nixos;
+    if (!isNixos) withoutNixos.add(node);
+    if (debug) {
+      echoDebug('${isNixos ? '+' : '-'} ${node.name}: ${system.label}');
     }
   }));
 
-  return nodesWithUbuntu;
+  return withoutNixos;
 }
 
 class AsciiProgressBar {

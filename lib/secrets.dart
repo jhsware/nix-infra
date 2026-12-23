@@ -64,7 +64,7 @@ void Function(String message) secretWarningSink = stderrLog;
 
 bool _legacyWarningShown = false;
 
-/// Lets the next legacy base64 read print the warning again (for tests).
+/// Lets the next read of a legacy file print the warning again (for tests).
 void resetLegacySecretWarning() {
   _legacyWarningShown = false;
 }
@@ -479,7 +479,7 @@ List<String> formatSecretListRows(List<SecretListRow> rows) {
 }
 
 /// Reads and decrypts `secrets/<name>` (v2, legacy OpenSSL or legacy
-/// base64).
+/// base64). The first file of a legacy format prints a warning.
 ///
 /// Throws [SecretNotFound] when the file does not exist, and passes through
 /// [SecretDecryptFailed], [SecretKeyMismatch] and [SecretFormatUnknown].
@@ -498,7 +498,7 @@ Future<String> readSecret(
   }
 
   final result = await decryptSecret(bytes, key: secretsPassword);
-  if (result.format == SecretFileFormat.legacyBase64) {
+  if (result.format != SecretFileFormat.v2) {
     _warnLegacySecrets(secretsDir);
   }
 
@@ -509,30 +509,40 @@ Future<String> readSecret(
   return const LineSplitter().convert(result.plaintext).join('\n');
 }
 
-/// Prints one warning per process that lists the legacy base64 (not
-/// encrypted) files in [secretsDir]. Only names are printed, no values.
+/// Prints one warning per process that lists the files in [secretsDir] of
+/// each old format. Only names are printed, no values.
 void _warnLegacySecrets(Directory secretsDir) {
   if (_legacyWarningShown) return;
   _legacyWarningShown = true;
 
-  final names = <String>[];
+  final names = <SecretFileFormat, List<String>>{};
   for (final entry in secretsDir.listSync()) {
     if (entry is! File) continue;
     final name = entry.uri.pathSegments.last;
     if (name.startsWith('.')) continue;
     try {
-      if (detectSecretFormat(entry.readAsBytesSync()) ==
-          SecretFileFormat.legacyBase64) {
-        names.add(name);
-      }
+      final format = detectSecretFormat(entry.readAsBytesSync());
+      names.putIfAbsent(format, () => []).add(name);
     } on FileSystemException {
       // Not readable: not listed.
     }
   }
-  names.sort();
-  secretWarningSink(
-      'WARNING! These secret files are not encrypted, run `nix-infra secrets migrate`: '
-      '${names.join(', ')}');
+
+  String? warning(SecretFileFormat format, String problem) {
+    final files = names[format];
+    if (files == null) return null;
+    files.sort();
+    return 'WARNING! These secret files $problem: '
+        '${files.map(quoteForMessage).join(', ')}. '
+        'A coming release will refuse this format. '
+        'Run: nix-infra secrets migrate';
+  }
+
+  secretWarningSink([
+    warning(SecretFileFormat.legacyBase64, 'are not encrypted (base64 only)'),
+    warning(SecretFileFormat.opensslSalted,
+        'have no protection against changes (OpenSSL)'),
+  ].nonNulls.join('\n'));
 }
 
 /// Loads a secret for deployment to [nodeName].

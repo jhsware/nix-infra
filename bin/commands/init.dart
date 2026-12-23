@@ -42,8 +42,7 @@ class InitCommand extends Command {
     }
 
     // Load environment variables (a non-empty process variable wins over .env)
-    final env = envWithProcessPrecedence(
-        File(argResults!['env'] ?? '${workingDir.path}/.env'));
+    final env = await loadEnv(argResults!['env'], workingDir);
 
     final batch = argResults!['batch'] as bool;
 

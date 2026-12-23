@@ -346,8 +346,17 @@ DotEnv envWithProcessPrecedence(File? envFile,
   return env;
 }
 
-/// Loads the configuration from [envFileName] (default `.env`, resolved
-/// relative to [workingDir]) and the process environment.
+/// Loads the configuration from an env file and the process environment.
+///
+/// The env file is:
+/// - `<workingDir>/.env` when [envFileName] is null. It is optional: when it
+///   does not exist, the result is the process environment only.
+/// - [envFileName] when it is an absolute path.
+/// - [envFileName] resolved against [workingDir] (not the current folder)
+///   when it is a relative path.
+///
+/// A file that was named must exist: throws an [Exception] with the resolved
+/// path when it does not. Pass null, not `'.env'`, for the optional default.
 ///
 /// A non-empty variable in the process environment wins over the same name
 /// in the file; an empty one does not hide a file value. See
@@ -355,8 +364,12 @@ DotEnv envWithProcessPrecedence(File? envFile,
 /// [Platform.environment] and exists for tests and library callers.
 Future<DotEnv> loadEnv(String? envFileName, Directory workingDir,
     {Map<String, String>? processEnvironment}) async {
-  envFileName ??= '.env';
-  final envFile = File(path.normalize('${workingDir.path}/$envFileName'));
+  // path.join drops workingDir when envFileName is absolute.
+  final envFile = File(
+      path.normalize(path.join(workingDir.path, envFileName ?? '.env')));
+  if (envFileName != null && !envFile.existsSync()) {
+    throw Exception('The --env file does not exist: ${envFile.path}');
+  }
   return envWithProcessPrecedence(envFile,
       processEnvironment: processEnvironment);
 }

@@ -151,5 +151,52 @@ void main() {
       expect(env['A'], '1');
       expect(env['SSH_KEY'], isNull);
     });
+
+    test('reads an absolute path outside the working dir', () async {
+      final other =
+          Directory.systemTemp.createTempSync('nix_infra_load_env_other_');
+      addTearDown(() => other.deleteSync(recursive: true));
+      final file = File('${other.path}/other.env')
+        ..writeAsStringSync('SSH_KEY=other-key\n');
+      writeEnv('SSH_KEY=default-key\n');
+      final env =
+          await loadEnv(file.path, dir, processEnvironment: const {});
+      expect(env['SSH_KEY'], 'other-key');
+    });
+
+    test('reads an absolute path inside the working dir', () async {
+      writeEnv('SSH_KEY=project-key\n');
+      final env =
+          await loadEnv('${dir.path}/.env', dir, processEnvironment: const {});
+      expect(env['SSH_KEY'], 'project-key');
+    });
+
+    test('normalizes an absolute path', () async {
+      writeEnv('SSH_KEY=project-key\n');
+      final env = await loadEnv('${dir.path}/missing/../.env', dir,
+          processEnvironment: const {});
+      expect(env['SSH_KEY'], 'project-key');
+    });
+
+    /// Expects that `loadEnv(name)` throws and names [resolvedPath].
+    Future<void> expectMissing(String name, String resolvedPath) =>
+        expectLater(
+            loadEnv(name, dir, processEnvironment: {'SSH_KEY': 'k'}),
+            throwsA(isA<Exception>().having((e) => '$e', 'message',
+                'Exception: The --env file does not exist: $resolvedPath')));
+
+    test('a given relative name that does not exist throws', () async {
+      writeEnv('SSH_KEY=default-key\n');
+      await expectMissing('missing.env', '${dir.path}/missing.env');
+    });
+
+    test('a given absolute path that does not exist throws', () async {
+      writeEnv('SSH_KEY=default-key\n');
+      await expectMissing('${dir.path}/sub/.env', '${dir.path}/sub/.env');
+    });
+
+    test('a given .env that does not exist throws too', () async {
+      await expectMissing('.env', '${dir.path}/.env');
+    });
   });
 }

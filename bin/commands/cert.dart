@@ -43,8 +43,7 @@ class CertCommand extends Command {
     // Load environment variables (a non-empty process variable wins over .env).
     // The commented-out implementation below reads env.
     // ignore: unused_local_variable
-    final env = envWithProcessPrecedence(
-        File(argResults!['env'] ?? '${workingDir.path}/.env'));
+    final env = await loadEnv(argResults!['env'], workingDir);
 
     // final batch = argResults!['batch'] as bool;
     // final target = argResults!['target'] as String;

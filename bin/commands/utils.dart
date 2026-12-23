@@ -130,6 +130,10 @@ bool isNewSecretsPassword(Directory workingDir) =>
         row.secretFormat == SecretFileFormat.v2 ||
         row.secretFormat == SecretFileFormat.opensslSalted);
 
+/// Whether [env] gives the files key, so [getSecretsPassword] does not ask.
+bool hasSecretsPassword(DotEnv env) =>
+    ['SECRETS_PASS', 'SECRETS_PWD'].any((name) => env[name]?.isNotEmpty ?? false);
+
 /// The files key: `SECRETS_PASS` of [env], else `SECRETS_PWD` (deprecated),
 /// else asked for. With [isNew] (see [isNewSecretsPassword]) it is asked for
 /// twice.

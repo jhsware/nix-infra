@@ -247,6 +247,25 @@ class StoreCommand extends Command {
     final String? secretFilePath = argResults!['secret-file'];
     final String secretName = argResults!['name'];
 
+    // The args parser does not take `--secret=<value>` as an option when the
+    // value has a line break: it becomes an argument, and the secret would be
+    // read from stdin instead. Do not print the argument, it holds the value.
+    if (argResults!.rest.isNotEmpty) {
+      echo('ERROR! Unexpected argument. A secret with several lines cannot be '
+          'given with --secret=<value>: use --secret-file or pipe it via stdin.');
+      exit(2);
+    }
+
+    // stdin holds the secret, so the files key cannot be asked for there.
+    if (secretOption == null &&
+        secretFilePath == null &&
+        !stdin.hasTerminal &&
+        !hasSecretsPassword(env)) {
+      echo('ERROR! With the secret on stdin, the files key cannot be asked '
+          'for: set SECRETS_PASS in the environment or in .env.');
+      exit(2);
+    }
+
     // Resolve secret value from --secret, --secret-file, or stdin
     final String secret = await resolveSecret(
       secretOption: secretOption,
@@ -328,12 +347,18 @@ Future<String> resolveSecret({
 
   // Try reading from stdin (for piped input)
   if (!stdin.hasTerminal) {
-    final input = await stdin.transform(const SystemEncoding().decoder).join();
+    final String input;
+    try {
+      input = await stdin.transform(const SystemEncoding().decoder).join();
+    } on FormatException {
+      echo('ERROR! The secret on stdin is not UTF-8 text');
+      exit(2);
+    }
     if (input.isNotEmpty) {
       return input;
     }
   }
 
-  echo('ERROR! No secret provided. Use --secret, --secret-file, or pipe via stdin');
+  echo('ERROR! No secret provided. Use --secret-file, pipe via stdin, or --secret');
   exit(2);
 }

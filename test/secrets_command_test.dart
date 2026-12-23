@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/secrets.dart';
@@ -82,5 +83,120 @@ void main() {
       expect(lines[1], startsWith('login '));
       expect(lines[2], startsWith('password '));
     });
+  });
+
+  // Through the real CLI (backlog item b758c7b8).
+  group('secrets store and read, from a pipe', () {
+    const timeout = Timeout(Duration(minutes: 2));
+    late Directory dir;
+    late String key;
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('nix_infra_secrets_stdin_');
+      key = generateFilesKey();
+    });
+
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    /// Runs `nix-infra secrets -d <dir> <args>` with [input] on stdin.
+    /// Returns the exit code, the bytes of stdout, and stderr.
+    Future<(int, List<int>, String)> run(List<String> args,
+        {List<int> input = const [], bool withKey = true}) async {
+      final process = await Process.start(
+        Platform.resolvedExecutable,
+        ['bin/nix_infra.dart', 'secrets', '-d', dir.path, ...args],
+        environment: {
+          for (final name in const ['PATH', 'HOME', 'PUB_CACHE', 'TMPDIR'])
+            if (Platform.environment[name] != null)
+              name: Platform.environment[name]!,
+          if (withKey) 'SECRETS_PASS': key,
+        },
+        includeParentEnvironment: false,
+      );
+      final out = process.stdout.expand((bytes) => bytes).toList();
+      final err = process.stderr.transform(utf8.decoder).join();
+      process.stdin.add(input);
+      try {
+        await process.stdin.close();
+      } on IOException {
+        // The command ended without reading stdin.
+      }
+      return (await process.exitCode, await out, await err);
+    }
+
+    /// The value in the secret file [name], as it was stored.
+    Future<String> storedValue(String name) async => (await decryptSecret(
+            File('${dir.path}/secrets/$name').readAsBytesSync(),
+            key: key))
+        .plaintext;
+
+    const pem = '-----BEGIN PRIVATE KEY-----\n'
+        'MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+/==\n'
+        '-----END PRIVATE KEY-----';
+    final values = {
+      'one line': r'p=a"s$s `w` \n',
+      'one line with a line break at the end': 'value\n',
+      'a netrc': 'machine api.github.com\n'
+          'login x-access-token\n'
+          'password ghp_000000000000000000000000000000000000\n',
+      'a PEM text': pem,
+      'a PEM text with a line break at the end': '$pem\n',
+      'blank lines and indentation': '\n  a\n\n\tb  \n\n',
+      'non-ASCII text': 'lösenord: åäö € 🔑\nラ',
+      // More than a pipe buffer, with characters of 2 to 4 bytes that fall on
+      // the border of two reads.
+      '100 KiB': [for (var i = 0; i < 4500; i++) '$i åäö€🔑 0123'].join('\n'),
+    };
+
+    for (final MapEntry(key: name, :value) in values.entries) {
+      test('$name arrives unchanged', () async {
+        final bytes = utf8.encode(value);
+        if (name == '100 KiB') expect(bytes.length, greaterThan(100 * 1024));
+        final (exitCode, out, err) =
+            await run(['store', '--name=x'], input: bytes);
+        expect(exitCode, 0, reason: '${utf8.decode(out)}$err');
+        expect(utf8.encode(await storedValue('x')), bytes);
+
+        // Every read leaves out one line break at the end (see readSecret).
+        final expected =
+            value.endsWith('\n') ? value.substring(0, value.length - 1) : value;
+        expect(await readSecret(dir, key, 'x'), expected);
+        final (readExit, readOut, readErr) =
+            await run(['read', '--batch', '--name=x']);
+        expect(readExit, 0, reason: readErr);
+        expect(readOut, utf8.encode(expected));
+      }, timeout: timeout);
+    }
+
+    test('bytes that are not UTF-8 are refused', () async {
+      final (exitCode, out, _) = await run(['store', '--name=x'],
+          input: [0x73, 0x33, 0x63, 0xff, 0xfe]);
+      expect(exitCode, 2);
+      expect(utf8.decode(out), contains('not UTF-8 text'));
+      expect(Directory('${dir.path}/secrets').existsSync(), isFalse);
+    }, timeout: timeout);
+
+    // The args parser does not take `--secret=<value>` with a line break as
+    // an option: the value became an argument that was ignored.
+    test('--secret= with several lines is refused, without the value',
+        () async {
+      final (exitCode, out, err) = await run(
+          ['store', '--name=x', '--secret=s3cret-1\ns3cret-2'],
+          input: utf8.encode('something else'));
+      final output = '${utf8.decode(out)}$err';
+      expect(exitCode, 2, reason: output);
+      expect(output, contains('--secret-file'));
+      expect(output, isNot(contains('s3cret')));
+      expect(Directory('${dir.path}/secrets').existsSync(), isFalse);
+    }, timeout: timeout);
+
+    test('the value on stdin and no files key: says what to do', () async {
+      final (exitCode, out, err) = await run(['store', '--name=x'],
+          input: utf8.encode('s3cret'), withKey: false);
+      final output = '${utf8.decode(out)}$err';
+      expect(exitCode, 2, reason: output);
+      expect(output, contains('SECRETS_PASS'));
+      expect(output, isNot(contains('s3cret')));
+    }, timeout: timeout);
   });
 }

@@ -20,6 +20,7 @@ nix-infra is a command-line tool for building a private PaaS on Hetzner Cloud or
 - [SSH keys from an ssh-agent](./design/ssh_agent_keys.md) — design of the agent mode and the key map (implemented)
 - [SSH key resolution and keys held by a caller](./analysis/2026-11-17-ssh-key-resolution-external-identities.md) — analysis, 2026-11-17; the variable for one key file that it proposed was removed again (see its status line)
 - [MCP servers: SSH keys from a key map](./analysis/2026-11-17-mcp-ssh-key-config.md) — analysis, 2026-11-17; superseded by the design
+- [Security Architecture Document](./analysis/2026-12-22-security-architecture.md) — analysis, 2026-12-22; assets, trust boundaries, the controls of each subsystem checked against the code, findings and suggested actions
 
 ## Getting Started
 

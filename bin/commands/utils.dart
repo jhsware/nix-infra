@@ -231,14 +231,42 @@ ArgResults? ancestorArgsWithOption(Command command, String name) {
   return declaredBy;
 }
 
+/// The names in the option [option] of [args], which are separated by
+/// spaces, each once. Throws an [Exception] when there is none.
+List<String> namesOfOption(ArgResults args, String option) {
+  final names = (args[option] as String)
+      .split(' ')
+      .where((name) => name.isNotEmpty)
+      .toSet()
+      .toList();
+  if (names.isEmpty) throw Exception('--$option has no names');
+  return names;
+}
 
-void areYouSure(String txt, bool batch) {
-  // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
+/// Prints [affected], one per line, and asks [txt]. Every answer other than
+/// `y` or `yes` ends the program with exit code 1.
+///
+/// [affected] names what the command changes. The caller prints a heading
+/// for it first. With [batch] it is printed too, but nothing is asked.
+///
+/// Throws an [Exception] that names `--batch` when stdin is not a terminal:
+/// then nobody can answer.
+void areYouSure(String txt, bool batch, {List<String> affected = const []}) {
+  for (final item in affected) {
+    echo('  $item');
+  }
   if (batch) return;
 
+  if (!stdin.hasTerminal) {
+    throw Exception('This command asks for a confirmation, but there is no '
+        'terminal to answer in. Nothing was changed. Pass --batch to run it '
+        'without the question.\nThe question was: $txt');
+  }
+
+  // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
   stdout.write('$txt [y/n] ');
-  final inp = stdin.readLineSync();
-  if (inp != 'y') {
+  final answer = stdin.readLineSync()?.trim();
+  if (answer != 'y' && answer != 'yes') {
     echo('Aborted');
     exit(1);
   }

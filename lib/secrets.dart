@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -11,7 +10,6 @@ import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:process_run/shell.dart';
 
 // Secrets are stored in [project]/secrets/<name> (see lib/secret_codec.dart
 // for the file formats), encrypted with the files key (SECRETS_PASS).
@@ -568,6 +566,8 @@ Future<String?> loadSecretForDeploy(
   }
 }
 
+/// Encrypts [secret] on [node] into `/root/secrets/<secretName>`. The value
+/// goes to `systemd-creds` on stdin, never on a command line.
 Future<void> deploySecretOnRemote(
   Directory workingDir,
   String secretName,
@@ -576,31 +576,25 @@ Future<void> deploySecretOnRemote(
   required SSHClient sshClient,
   bool debug = false,
 }) async {
-  await withSshCommand(workingDir, node, (sshCmd) async {
-    final controller = StreamController<List<int>>();
-
-    final shell = Shell(
-      runInShell: true,
-      verbose: debug,
-      stdin: controller.stream,
-    );
-
-    controller.add(utf8.encode(secret));
-    controller.close();
-
-    try {
-      await shell
-          .run('$sshCmd "systemd-creds encrypt - /root/secrets/$secretName"');
-    } on ShellException catch (e) {
-      // The text of the ShellException is the ssh command line: name the
-      // step and the node instead. stderr does not hold the value.
-      final result = e.result;
-      final reason = result == null ? e.message : 'exit ${result.exitCode}';
-      final errors = '${result?.stderr ?? ''}'.trim();
-      throw Exception('Encrypting the secret "$secretName" failed on '
-          '${node.name} ($reason)${errors.isEmpty ? '' : ':\n$errors'}');
-    }
-  });
+  _checkSecretName(secretName);
+  final remotePath =
+      shellQuote('/root/secrets/$secretName', what: 'secret name');
+  final errors = StringBuffer();
+  final exitCode = await runSsh(
+    workingDir,
+    node,
+    'systemd-creds encrypt - $remotePath',
+    stdin: Stream.value(utf8.encode(secret)),
+    onStdout: debug ? stdout.write : null,
+    onStderr: errors.write,
+  );
+  if (debug) stderr.write(errors);
+  if (exitCode != 0) {
+    // stderr does not hold the value.
+    final text = '$errors'.trim();
+    throw Exception('Encrypting the secret "$secretName" failed on '
+        '${node.name} (exit $exitCode)${text.isEmpty ? '' : ':\n$text'}');
+  }
 }
 
 /// Reads and decrypts the secrets in [secretNames] for deployment to

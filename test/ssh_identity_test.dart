@@ -11,6 +11,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:nix_infra/escape.dart' show UnsafeValueException;
 import 'package:nix_infra/ssh_agent.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -118,19 +119,42 @@ void main() {
           'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAfake me@x');
     });
 
-    test('sshCommand: the string of before, and no temporary file', () async {
+    test('sshCommand: the options of before, and no temporary file', () async {
       final before = sshCommandTempDirs();
       final ssh = await sshCommand(dir, machine());
-      expect(ssh.command,
-          'ssh -i "${dir.path}/ssh/test-key" -o StrictHostKeyChecking=no '
-          'root@192.0.2.1');
+      expect(ssh.program, 'ssh');
+      expect(ssh.arguments, [
+        '-i', '${dir.path}/ssh/test-key', //
+        '-o', 'StrictHostKeyChecking=no',
+        'root@192.0.2.1',
+      ]);
       expect(ssh.publicKeyFile, isNull);
       expect(sshCommandTempDirs(), before);
       await ssh.dispose();
+    });
 
-      final other = await sshCommand(dir, machine(sshKeyPath: '/opt/keys/k'));
-      expect(other.command,
-          'ssh -i "/opt/keys/k" -o StrictHostKeyChecking=no root@192.0.2.1');
+    test('sshCommand: a key path is one argument, as it is', () async {
+      const keyPath = r'''/opt/my "keys"/it's $HOME/$(id)/k''';
+      final ssh = await sshCommand(dir, machine(sshKeyPath: keyPath));
+      expect(ssh.arguments.take(2), ['-i', keyPath]);
+    });
+
+    for (final keyPath in ['/opt/50%/k', r'/opt/${HOME}/k']) {
+      test('sshCommand: $keyPath, which ssh would expand, is refused',
+          () async {
+        await expectLater(
+            sshCommand(dir, machine(sshKeyPath: keyPath)),
+            throwsA(isA<UnsafeValueException>().having((e) => e.toString(),
+                'toString()', isNot(contains(keyPath)))));
+      });
+    }
+
+    test('run refuses an empty command and one that ssh reads as an option',
+        () async {
+      final ssh = await sshCommand(dir, machine());
+      for (final command in ['', '-V']) {
+        await expectLater(ssh.run(command), throwsArgumentError);
+      }
     });
 
     final sshKeygen = findSshTool('ssh-keygen');
@@ -222,12 +246,15 @@ void main() {
       final ssh = await sshCommand(dir, agentMachine());
       try {
         final file = ssh.publicKeyFile!;
-        expect(
-            ssh.command,
-            'ssh -o "IdentityAgent=${agent.socketPath}" -o IdentitiesOnly=yes '
-            '-o ForwardAgent=no -i "$file" -o StrictHostKeyChecking=no '
-            'root@192.0.2.1');
-        expect(ssh.command.split(' '), isNot(contains('-A')));
+        expect(ssh.program, 'ssh');
+        expect(ssh.arguments, [
+          '-o', 'IdentityAgent=${agent.socketPath}', //
+          '-o', 'IdentitiesOnly=yes',
+          '-o', 'ForwardAgent=no',
+          '-i', file,
+          '-o', 'StrictHostKeyChecking=no',
+          'root@192.0.2.1',
+        ]);
         expect(File(file).readAsStringSync(),
             'ssh-ed25519 ${base64.encode(key)}\n');
         expect(File(file).statSync().mode & 0x1ff, 0x180, reason: 'mode 600');
@@ -239,11 +266,28 @@ void main() {
       expect(Directory(path.dirname(ssh.publicKeyFile!)).existsSync(), isFalse);
     });
 
+    // ssh reads the value as a line of its config file. That it finds the
+    // socket is tested in ssh_agent_mode_login_test.dart.
+    for (final (name, quoted) in [
+      ('a b', '"<dir>/a b"'),
+      (r'''a'"\''', r'''"<dir>/a'\"\\"'''),
+      ('a%h', '<dir>/a%%h'),
+    ]) {
+      test('sshCommand: the agent socket $name, quoted for ssh', () async {
+        Link(path.join(dir.path, name)).createSync(agent.socketPath);
+        final ssh = await sshCommand(
+            dir, agentMachine(socket: path.join(dir.path, name)));
+        addTearDown(ssh.dispose);
+        expect(ssh.arguments[1],
+            'IdentityAgent=${quoted.replaceFirst('<dir>', dir.path)}');
+      });
+    }
+
     test('withSshCommand: the file exists during the command, not after',
         () async {
       String? file;
-      final result = await withSshCommand(dir, agentMachine(), (command) async {
-        file = RegExp(r'-i "([^"]+)"').firstMatch(command)!.group(1);
+      final result = await withSshCommand(dir, agentMachine(), (ssh) async {
+        file = ssh.publicKeyFile;
         expect(File(file!).existsSync(), isTrue);
         return 'ran';
       });
@@ -254,8 +298,8 @@ void main() {
     test('withSshCommand: the file is deleted after an error too', () async {
       String? file;
       await expectLater(
-          withSshCommand(dir, agentMachine(), (command) async {
-            file = RegExp(r'-i "([^"]+)"').firstMatch(command)!.group(1);
+          withSshCommand(dir, agentMachine(), (ssh) async {
+            file = ssh.publicKeyFile;
             throw StateError('the command failed');
           }),
           throwsA(isA<StateError>()));

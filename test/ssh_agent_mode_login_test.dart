@@ -147,41 +147,56 @@ servers:
     });
 
     final ssh = findSshTool('ssh');
-    test('ssh with the command line of sshCommand logs in with that key',
-        () async {
-      final node = await listed({
-        'version': 1,
-        'default': {'agent_key': fp('ed25519')},
-      });
-      final mark = env.sshdLogMark;
-      String? keyFile;
+    // The second socket has a path as the one of 1Password, with a blank.
+    for (final socketName in ['the agent socket', null]) {
+      test(
+          'ssh with the command line of sshCommand logs in with that key'
+          '${socketName == null ? '' : ' (socket "$socketName")'}', () async {
+        final String? socket;
+        if (socketName == null) {
+          socket = null;
+        } else {
+          socket = path.join(project.path, socketName);
+          Link(socket).createSync(env.agentSocket);
+        }
+        final node = await listed({
+          'version': 1,
+          'default': {'agent_key': fp('ed25519')},
+        }, socket: socket);
+        final mark = env.sshdLogMark;
+        String? keyFile;
 
-      final result = await withSshCommand(project, node, (command) {
-        keyFile = RegExp(r'-i "([^"]+)"').firstMatch(command)!.group(1);
-        // The test user, the port of the test sshd and no ssh config of the
-        // developer; the options of nix-infra are kept as they are. A user
-        // given with -o before root@<ip> wins over it.
-        final testCommand = command.replaceFirst(
-            'ssh ',
-            '$ssh -F /dev/null -o User=${env.user} -p ${env.port} '
-                '-o BatchMode=yes -o UserKnownHostsFile=/dev/null ');
-        return Process.run('/bin/sh', ['-c', '$testCommand "echo ok"'],
-            environment: {'PATH': Platform.environment['PATH'] ?? ''},
-            includeParentEnvironment: false);
-      });
+        final result = await withSshCommand(project, node, (command) {
+          keyFile = command.publicKeyFile;
+          // The test user, the port of the test sshd and no ssh config of the
+          // developer; the options of nix-infra are kept as they are. A user
+          // given with -o before root@<ip> wins over it.
+          return Process.run(
+              ssh!,
+              [
+                '-F', '/dev/null', '-o', 'User=${env.user}', //
+                '-p', '${env.port}',
+                '-o', 'BatchMode=yes', '-o', 'UserKnownHostsFile=/dev/null',
+                ...command.arguments,
+                'echo ok',
+              ],
+              environment: {'PATH': Platform.environment['PATH'] ?? ''},
+              includeParentEnvironment: false);
+        });
 
-      expect(result.exitCode, 0, reason: '${result.stderr}');
-      expect('${result.stdout}', contains(RegExp(r'^ok$', multiLine: true)));
-      expect(File(keyFile!).existsSync(), isFalse,
-          reason: 'the public key file is deleted after the command');
-      final accepted = await env.waitForSshdLog(
-          (l) => l.contains('Accepted publickey'),
-          from: mark);
-      expect(accepted, contains(fp('ed25519')));
-      final offered = offeredKeys(mark);
-      expect(names(offered, 'rsa'), isFalse,
-          reason: 'only the key of the map is offered:\n$offered');
-    }, skip: ssh == null ? 'ssh not on PATH' : false);
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        expect('${result.stdout}', contains(RegExp(r'^ok$', multiLine: true)));
+        expect(File(keyFile!).existsSync(), isFalse,
+            reason: 'the public key file is deleted after the command');
+        final accepted = await env.waitForSshdLog(
+            (l) => l.contains('Accepted publickey'),
+            from: mark);
+        expect(accepted, contains(fp('ed25519')));
+        final offered = offeredKeys(mark);
+        expect(names(offered, 'rsa'), isFalse,
+            reason: 'only the key of the map is offered:\n$offered');
+      }, skip: ssh == null ? 'ssh not on PATH' : false);
+    }
 
     test(
         'a fingerprint that the agent does not hold: the text of §7, and no '

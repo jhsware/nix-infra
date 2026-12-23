@@ -1,15 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'package:dartssh2/dartssh2.dart';
 
 import 'package:nix_infra/providers/providers.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
 import 'package:nix_infra/types.dart';
-import 'package:process_run/shell.dart';
 
 /// Create nodes using the provided infrastructure provider.
 ///
@@ -224,9 +223,7 @@ $rebootCommand
 
     try {
       bool mute = false;
-      final controller = StreamController<List<int>>();
-      controller.stream.listen((inp) {
-        final str = utf8.decode(inp);
+      void onStdout(String str) {
         nodeOutput.write(str);
         // stdout.write('+');
         // return;
@@ -257,33 +254,18 @@ $rebootCommand
         } else {
           stdout.write(str);
         }
-      }, onError: (inp) {
-        final str = utf8.decode(inp);
-        if (str.contains('closed by remote host')) {
-          // This is fine, happens on reboot
-          progressBarId['current'] =
-              progressBar.update(progressBarId['current'], '!');
-        } else {
-          stderr.write(str);
-        }
-        stderr.write(str);
-      }, onDone: () {
-        progressBarId['current'] =
-            progressBar.update(progressBarId['current'], '!');
-      });
-      final shell = Shell(stdout: controller.sink, verbose: debug);
-      // Probably better to do this outside for all commands
-      // await shell.run('ssh-add "${workingDir.path}/ssh/$sshKeyName"');
-      await withSshCommand(
-          workingDir,
-          node,
-          (sshCmd) =>
-              shell.run('$sshCmd "bash -s " < /root/install.sh'));
+      }
+
+      // The shell of the node reads the script file. The exit status is not
+      // checked: the reboot ends the connection, and the sentinels in the
+      // output tell whether the install worked.
+      await runSsh(workingDir, node, 'bash -s < /root/install.sh',
+          onStdout: onStdout, onStderr: debug ? stderr.write : null);
       // Running in two part to allow nix-env to be provided by the profile script
-    } on ShellException catch (_) {
-      // We will get a shell exception when connection terminates
     } on NodeKeyException catch (err) {
       // The key of the node is not available: say why.
+      echo('ERROR! $err');
+    } on UnsafeValueException catch (err) {
       echo('ERROR! $err');
     } catch (err) {
       if (debug) echoDebug(err.toString());
@@ -314,13 +296,9 @@ $rebootCommand
 
   final rebuildWaiters = okNodes.map((node) async {
     try {
-      final controller = StreamController<List<int>>();
-      final shell = Shell(stdout: controller.sink);
-      await withSshCommand(
-          workingDir,
-          node,
-          (sshCmd) => shell
-              .run('$sshCmd "nixos-rebuild switch --fast 2>/dev/null"'));
+      await runSsh(
+          workingDir, node, 'nixos-rebuild switch --fast 2>/dev/null',
+          onStderr: stderr.write);
     } catch (_) {}
   });
 
@@ -331,29 +309,9 @@ Future<void> rebootToNixos(Directory workingDir,
     ClusterConfiguration clusterConf, Iterable<ClusterNode> nodes) async {
   final bootToNixos = nodes.map((node) async {
     // debug(node.name);
-    final controller = StreamController<List<int>>();
-    controller.stream.listen((inp) {
-      final str = utf8.decode(inp);
-      stdout.write(str);
-    }, onError: (inp) {
-      // final str = utf8.decode(inp);
-      // stderr.write(str);
-      stderr.write('-');
-    }, onDone: () {
-      stdout.write('!');
-    });
-
-    final shell = Shell(stdout: controller.sink);
-    await withSshCommand(workingDir, node, (sshCmd) async {
-      final script = '$sshCmd "reboot 2>/dev/null"';
-      try {
-        await shell.run("""
-          $script
-        """);
-      } on ShellException catch (_) {
-        // We will get a shell exception
-      }
-    });
+    // The exit status is not checked: the reboot ends the connection.
+    await runSsh(workingDir, node, 'reboot 2>/dev/null',
+        onStdout: stdout.write, onStderr: stderr.write);
   });
 
   await Future.wait(bootToNixos);
@@ -393,30 +351,9 @@ Future<void> rebuildNixos(Directory workingDir,
   final rebuild = nodes.map((node) async {
     // debug(node.name);
     // For debugging: nixos-rebuild switch --fast  --show-trace --option eval-cache false
-
-    final controller = StreamController<List<int>>();
-    controller.stream.listen((inp) {
-      final str = utf8.decode(inp);
-      stdout.write(str);
-    }, onError: (inp) {
-      final str = utf8.decode(inp);
-      stderr.write(str);
-      // stderr.write('-');
-    }, onDone: () {
-      stdout.write('!');
-    });
-
-    final shell = Shell(stdout: controller.sink);
-    await withSshCommand(workingDir, node, (sshCmd) async {
-      final script = '$sshCmd "nixos-rebuild switch --fast"'; // 2>/dev/null
-      try {
-        await shell.run("""
-          $script
-        """);
-      } on ShellException catch (_) {
-        // We will get a shell exception
-      }
-    });
+    // The exit status is not checked: the connection can end.
+    await runSsh(workingDir, node, 'nixos-rebuild switch --fast',
+        onStdout: stdout.write, onStderr: stderr.write);
   });
 
   await Future.wait(rebuild);

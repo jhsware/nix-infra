@@ -13,6 +13,7 @@ import 'dart:io';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh.dart';
+import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
@@ -62,6 +63,29 @@ void main() {
           port: env.port, connectTimeout: _timeout);
       expect(output.trim(), 'ok');
     });
+
+    final ssh = findSshTool('ssh');
+    test('ssh logs in with a key path with blanks, quotes and \$', () async {
+      final key = File(path.join(env.dir.path, r'''my "key's" $HOME''', 'k 1'))
+        ..createSync(recursive: true);
+      // ssh refuses a key file that others can read.
+      expect(Process.runSync('chmod', ['600', key.path]).exitCode, 0);
+      key.writeAsStringSync(
+          File(env.keyFile('test-key')).readAsStringSync());
+
+      final command =
+          await sshCommand(env.dir, machine('x', sshKeyPath: key.path));
+      // The options of nix-infra, for the user and the port of the test sshd
+      // and with no key or config of the developer.
+      final result = await Process.run(ssh!, [
+        '-F', '/dev/null', '-o', 'User=${env.user}', '-p', '${env.port}', //
+        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'IdentityAgent=none', '-o', 'UserKnownHostsFile=/dev/null',
+        ...command.arguments, 'echo ok',
+      ]);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect('${result.stdout}'.trim(), 'ok');
+    }, skip: ssh == null ? 'ssh not on PATH' : false);
 
     test('an SFTP upload with sftpMkDirRecursive and sftpSend', () async {
       final local = File(path.join(env.dir.path, 'hello.txt'))

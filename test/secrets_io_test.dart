@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:nix_infra/cluster_node.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:process_run/shell.dart';
@@ -406,18 +405,6 @@ void main() {
       final (value, printed) = await load(key, 'ok');
       expect(value, 'v');
       expect(printed, isEmpty);
-    });
-  });
-
-  group('buildNetrcDecryptCommands', () {
-    test('writes a line break after each decrypted entry', () {
-      final cmds = buildNetrcDecryptCommands(['github-netrc', 'gitlab-netrc']);
-      expect(
-          cmds.split('\n'),
-          equals([
-            "systemd-creds decrypt '/root/secrets/github-netrc' - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc",
-            "systemd-creds decrypt '/root/secrets/gitlab-netrc' - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc",
-          ]));
     });
   });
 }

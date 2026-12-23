@@ -135,15 +135,10 @@ void main() {
         ]);
       });
 
-      test('in the commands for secrets', () {
+      // The netrc secrets: in netrc_bootstrap_script_test.dart.
+      test('in the command that encrypts a secret', () {
         expect(calls(encryptSecretCommand(value), ['systemd-creds']), [
           ['systemd-creds', 'encrypt', '-', '/root/secrets/$value']
-        ]);
-        final decrypt = buildNetrcDecryptCommands([value, 'other'])
-            .replaceAll('/run/keys/combined-netrc', '/dev/stdout');
-        expect(calls(decrypt, ['systemd-creds']), [
-          ['systemd-creds', 'decrypt', '/root/secrets/$value', '-'],
-          ['systemd-creds', 'decrypt', '/root/secrets/other', '-'],
         ]);
       });
 

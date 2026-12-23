@@ -39,62 +39,50 @@ String trustedKeysExpression(Iterable<String> trustedKeys) {
   return '[ ${keys.join(' ')} ]';
 }
 
-/// Scan a file for [%%secrets.netrc/<name>%%] patterns and return the names.
+/// The shell commands of [buildNetrcBootstrapScript] that append the netrc
+/// secret [name], decrypted, to the file `$tmp`. They end the script when the
+/// secret cannot be decrypted, and name it.
 ///
-/// Reads the file locally and runs substitute() with empty substitutions
-/// just to extract the netrc secret names. This is used by deployMachine()
-/// which needs to know about netrc secrets without deploying the file.
-/// In a `.nix` file the placeholders in comments are not counted.
-List<String> scanForNetrcSecrets(String filePath) {
-  final file = File(filePath);
-  if (!file.existsSync()) return [];
-
-  final contents = file.readAsStringSync();
-  final expectedNetrcSecrets = <String>[];
-  substitute(contents, {},
-      expectedNetrcSecrets: expectedNetrcSecrets,
-      isNix: filePath.endsWith('.nix'));
-  return expectedNetrcSecrets;
-}
-
-/// The shell commands that decrypt each netrc secret in /root/secrets and
-/// append it to /run/keys/combined-netrc.
+/// A secret that is not on the node is skipped: the deployment has already
+/// printed a warning for it and continues without it.
 ///
 /// The deployed values have no final line break (readSecret returns the
 /// value as process_run `outText` did), so a line break is written after
 /// each entry. Otherwise two entries would join on one line. Blank lines
 /// are allowed in netrc.
-String buildNetrcDecryptCommands(List<String> netrcSecretNames) =>
-    netrcSecretNames
-        .map((name) =>
-            'systemd-creds decrypt ${_remoteSecretPath(name)} -'
-            ' >> /run/keys/combined-netrc'
-            ' && echo >> /run/keys/combined-netrc')
-        .join('\n');
-
-/// The path of the secret [name] on a node, as one word of the shell.
-String _remoteSecretPath(String name) =>
-    shellQuote('/root/secrets/$name', what: 'secret name');
+String _appendNetrcCommands(String name) {
+  final file = shellQuote('$remoteSecretsFolder/$name', what: 'secret name');
+  final error = shellQuote(
+      'The netrc secret ${quoteForMessage(name)} could not be decrypted');
+  return '''
+    if [ -e $file ]; then
+      systemd-creds decrypt $file - >> "\$tmp" || {
+        printf '%s\\n' $error >&2
+        exit 1
+      }
+      echo >> "\$tmp"
+    fi''';
+}
 
 /// The shell script of [bootstrapNetrcOnRemote] for [netrcSecretNames].
 ///
-/// It stops with a non-zero exit status at the first step that fails. A
-/// secret that is not in /root/secrets is skipped: the deployment has
-/// already printed a warning for it and continues without it.
+/// It stops with a non-zero exit status at the first step that fails. The
+/// netrc file is complete and has mode 0400 when it gets its name, so the
+/// file that was there before stays when a secret cannot be decrypted.
 String buildNetrcBootstrapScript(List<String> netrcSecretNames) {
-  // `set -e` does not stop at a failure before the `&&` of the decrypt
-  // commands, so each of them has its own `|| exit 1`.
-  final decryptCmds = netrcSecretNames.map((name) => '''
-    if [ -e ${_remoteSecretPath(name)} ]; then
-      ${buildNetrcDecryptCommands([name])} || exit 1
-    fi''').join('\n');
   return '''
-    set -e
+    set -eu
+    umask_before=\$(umask)
+    umask 077
     mkdir -p /run/keys
-    rm -f /run/keys/combined-netrc
-    touch /run/keys/combined-netrc
-$decryptCmds
-    chmod 0400 /run/keys/combined-netrc
+    tmp=\$(mktemp /run/keys/.combined-netrc.XXXXXX)
+    trap 'rm -f "\$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+${netrcSecretNames.map(_appendNetrcCommands).join('\n')}
+    chmod 0400 "\$tmp"
+    mv -f "\$tmp" /run/keys/combined-netrc
+    # Every user must be able to read nix.conf, which is written below.
+    umask "\$umask_before"
 
     # Ensure nix.conf has the netrc-file setting.
     # On first deploy, the NixOS config hasn't been applied yet so
@@ -126,8 +114,8 @@ $decryptCmds
 ///
 /// This must be called AFTER the secrets have been deployed to
 /// /root/secrets/ (via [deploySecretsOnNode]). Throws an [Exception] that
-/// names the node when a step of the script fails
-/// ([buildNetrcBootstrapScript]).
+/// names the node, and the secret that cannot be decrypted, when a step of
+/// the script fails ([buildNetrcBootstrapScript]).
 Future<void> bootstrapNetrcOnRemote(
   SSHClient sshClient,
   String nodeName,

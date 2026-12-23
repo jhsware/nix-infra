@@ -5,9 +5,11 @@ import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh_key_map.dart' show kSshKeyMapPathEnv;
+import 'package:nix_infra/types.dart';
 
 /// Asks for [label] and shows what is typed. Not for a secret: use
 /// [readPassword].
@@ -231,17 +233,20 @@ ArgResults? ancestorArgsWithOption(Command command, String name) {
   return declaredBy;
 }
 
-/// The names in the option [option] of [args], which are separated by
-/// spaces, each once. Throws an [Exception] when there is none.
-List<String> namesOfOption(ArgResults args, String option) {
-  final names = (args[option] as String)
-      .split(' ')
-      .where((name) => name.isNotEmpty)
-      .toSet()
-      .toList();
-  if (names.isEmpty) throw Exception('--$option has no names');
-  return names;
+/// The names in [value], which are separated by spaces, each once. Throws an
+/// [Exception] that names [what], the option, when there is none.
+List<String> splitNames(String? value, {required String what}) {
+  final names = {
+    for (final name in (value ?? '').split(' '))
+      if (name.isNotEmpty) name,
+  };
+  if (names.isEmpty) throw Exception('No names in $what');
+  return names.toList();
 }
+
+/// [node] for the list of a question: its name, address and provider.
+String describeNode(ClusterNode node, InfrastructureProvider provider) =>
+    '${node.name} (${node.ipAddr}, ${provider.providerName})';
 
 /// Prints [affected], one per line, and asks [txt]. Every answer other than
 /// `y` or `yes` ends the program with exit code 1.

@@ -401,6 +401,24 @@ class HetznerCloud implements InfrastructureProvider {
     }
   }
 
+  /// The advice of [_checkSameKey] when a key is to be removed.
+  static const _notRemoved = 'It was not removed. To remove it anyway, use '
+      'the Hetzner Cloud Console.';
+
+  /// The SHA-256 fingerprint of the key [keyName] at Hetzner, which
+  /// [removeSshKeyFromCloudProvider] would remove, or null when there is no
+  /// key of that name.
+  ///
+  /// Throws an [Exception] when it is another key than the one of this
+  /// project: that key is never removed.
+  Future<String?> fingerprintOfKeyToRemove(
+      Directory workingDir, String keyName) async {
+    final sshKey = await _findSshKey(keyName);
+    if (sshKey == null) return null;
+    await _checkSameKey(workingDir, keyName, sshKey, advice: _notRemoved);
+    return parsePublicKeyLine(sshKey['public_key'])!.fingerprint;
+  }
+
   /// Removes the key [keyName] at Hetzner.
   ///
   /// Throws an [Exception], and removes nothing, when it is another key than
@@ -411,9 +429,7 @@ class HetznerCloud implements InfrastructureProvider {
     final sshKey = await _findSshKey(keyName);
 
     if (sshKey != null) {
-      await _checkSameKey(workingDir, keyName, sshKey,
-          advice: 'It was not removed. To remove it anyway, use the Hetzner '
-              'Cloud Console.');
+      await _checkSameKey(workingDir, keyName, sshKey, advice: _notRemoved);
       final url = Uri.https(hetznerApiHost, '/v1/ssh_keys/${sshKey['id']}');
       final response = await _client.delete(
         url,

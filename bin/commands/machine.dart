@@ -150,7 +150,8 @@ class DestroyCommand extends Command {
   final description = 'Destroy machine';
 
   DestroyCommand() {
-    argParser.addFlag('batch', defaultsTo: false);
+    argParser.addFlag('batch',
+        defaultsTo: false, help: 'List the machines, but do not ask');
     argParser.addOption('target', mandatory: true);
   }
 
@@ -162,12 +163,13 @@ class DestroyCommand extends Command {
 
     final bool batch = argResults!['batch'];
     final sshKeyName = resolveSshKeyName(parent?.argResults, env);
-    final List<String> targets = argResults!['target'].split(' ');
-
-    areYouSure('Are you sure you want to destroy these nodes?', batch);
+    final targets = splitNames(argResults!['target'], what: '--target');
 
     final provider = await getProvider(workingDir, env, sshKeyName);
-    
+
+    // Throws when one of the names is not found.
+    final nodes = await provider.getServers(only: targets);
+
     // Check if provider supports destroying servers
     if (!provider.supportsDestroyServer) {
       echo('WARNING: The ${provider.providerName} provider does not support destroying servers.');
@@ -175,8 +177,9 @@ class DestroyCommand extends Command {
       return;
     }
 
-    // Allow passing multiple node names
-    final nodes = await provider.getServers(only: targets);
+    echo('These machines will be destroyed, with all their data:');
+    areYouSure('Are you sure you want to destroy these machines?', batch,
+        affected: [for (final node in nodes) describeNode(node, provider)]);
 
     await destroyNodes(
       workingDir,

@@ -3,9 +3,11 @@ import 'dart:io';
 import 'package:args/command_runner.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/known_hosts.dart';
+import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import './shared.dart';
+import './utils.dart';
 
 
 class SshKeyCommand extends Command {
@@ -95,12 +97,13 @@ class RemoveSshKeyCommand extends Command {
   @override
   final name = 'remove';
   @override
-  final description = 'Add an SSH public key to cloud provider';
+  final description = 'Remove an SSH public key from the cloud provider';
 
   RemoveSshKeyCommand() {
     argParser
       ..addOption('name', help: 'SSH key name')
-      ..addFlag('batch', defaultsTo: false);
+      ..addFlag('batch',
+          defaultsTo: false, help: 'Show the key, but do not ask');
   }
 
   @override
@@ -108,9 +111,25 @@ class RemoveSshKeyCommand extends Command {
     final workingDir = await getWorkingDirectory(parent?.argResults!['working-dir']);
     final env = await loadEnv(parent?.argResults!['env'], workingDir);
 
-    final String sshKeyName = argResults!['name'];
+    final bool batch = argResults!['batch'];
+    final String? sshKeyName = argResults!['name'];
+    if (sshKeyName == null || sshKeyName.isEmpty) {
+      throw Exception('ssh-key remove needs --name=<key name>: the name of '
+          'the key at the cloud provider.');
+    }
 
     final provider = await getProvider(workingDir, env, sshKeyName);
+
+    // Another provider removes nothing, and says so.
+    if (provider is HetznerCloud) {
+      final fingerprint =
+          await provider.fingerprintOfKeyToRemove(workingDir, sshKeyName);
+      if (fingerprint != null) {
+        echo('This SSH key will be removed from ${provider.providerName}:');
+        areYouSure('Are you sure you want to remove this SSH key?', batch,
+            affected: ['$sshKeyName $fingerprint']);
+      }
+    }
     await provider.removeSshKeyFromCloudProvider(workingDir, sshKeyName);
   }
 }

@@ -222,7 +222,10 @@ cat >> "$FAKE_SSH_LOG/input"
       expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
 
       final options = '<-i><${project.path}/ssh/key>'
-          '<-o><StrictHostKeyChecking=no><root@192.0.2.1>';
+          '<-o><UserKnownHostsFile="${project.path}/known_hosts">'
+          '<-o><GlobalKnownHostsFile=/dev/null><-o><HashKnownHosts=no>'
+          '<-o><UpdateHostKeys=no><-o><StrictHostKeyChecking=accept-new>'
+          '<root@192.0.2.1>';
       expect(File(path.join(log.path, 'args')).readAsLinesSync(), [
         '$options<podman load>',
         '$options<${pushImageCommand('0123456789ab', registryIp: '127.0.0.1', name: 'my app', tag: r'$(id)')}>',

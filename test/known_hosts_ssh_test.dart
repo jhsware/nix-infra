@@ -164,6 +164,158 @@ void main() {
       expect(printed, hasLength(1));
     });
 
+    final ssh = findSshTool('ssh');
+    group('the program ssh', () {
+      late Directory project;
+
+      setUp(() {
+        // A project folder that must be quoted for ssh. Not with `%`, which
+        // sshCommand refuses in the path of a key file.
+        project = Directory('${env.dir.path}/my "own" project\'s');
+        if (project.existsSync()) project.deleteSync(recursive: true);
+        project.createSync();
+        Link('${project.path}/ssh').createSync('${env.dir.path}/ssh');
+
+        // The user and the port of the test sshd, and no key or config of the
+        // developer. HostKeyAlias: the address without the port, as for a
+        // machine with port 22.
+        final wrapper = File('${env.dir.path}/bin/ssh')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('#!/bin/sh\n'
+              'exec "$ssh" -F /dev/null -o User="${env.user}" '
+              '-p ${env.port} -o HostKeyAlias=127.0.0.1 -o BatchMode=yes '
+              '-o IdentitiesOnly=yes -o IdentityAgent=none "\$@"\n');
+        expect(Process.runSync('chmod', ['755', wrapper.path]).exitCode, 0);
+      });
+
+      File file() => File('${project.path}/known_hosts');
+
+      Future<Map<String, dynamic>> bySsh(
+          {HostKeyMode mode = HostKeyMode.record,
+          String command = 'echo ok'}) async {
+        final result = await Process.run(
+          Platform.resolvedExecutable,
+          [
+            'run', '--verbosity=error', 'test/support/run_ssh.dart', //
+            project.path, mode.name, command,
+          ],
+          environment: {
+            for (final name in const ['HOME', 'PUB_CACHE', 'TMPDIR'])
+              if (Platform.environment[name] != null)
+                name: Platform.environment[name]!,
+            'PATH': '${env.dir.path}/bin:${Platform.environment['PATH']}',
+          },
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return jsonDecode('${result.stdout}') as Map<String, dynamic>;
+      }
+
+      String bareLine(String type) => '127.0.0.1 ${hostKey(type)}\n';
+
+      test('the first connection records the key, the second passes', () async {
+        await env.restart();
+        final first = await bySsh();
+        expect(first['error'], isNull);
+        expect(first['output'], 'ok\n');
+        expect(file().readAsStringSync(), bareLine('ed25519'));
+        expect((first['printed'] as List).single,
+            contains(fingerprint('ed25519')));
+
+        final second = await bySsh(mode: HostKeyMode.strict);
+        expect(second, {
+          'status': 0,
+          'output': 'ok\n',
+          'errors': '',
+          'printed': <String>[],
+          'error': null,
+        });
+      });
+
+      test('a changed key stops ssh before the login', () async {
+        await env.restart();
+        await bySsh();
+        final old = fingerprint('ed25519');
+        final before = file().readAsStringSync();
+        await env.restart(newKeys: true, logLevel: 'DEBUG1');
+        for (final mode in HostKeyMode.values) {
+          final result = await bySsh(mode: mode);
+          expect(
+              result['error'],
+              allOf(
+                  startsWith('HostKeyMismatchException: The host key of local '
+                      '(127.0.0.1)'),
+                  contains(old),
+                  contains(fingerprint('ed25519')),
+                  contains('ssh-ed25519'),
+                  contains('forget-host')));
+          expect(result['errors'], isEmpty);
+          expect(result['output'], isEmpty);
+        }
+        expect(file().readAsStringSync(), before);
+        expect(env.sshdLog, contains('Connection from'));
+        expect(env.sshdLog, isNot(contains('userauth-request')));
+      });
+
+      test('strict: an unknown machine is refused without a connection',
+          () async {
+        await env.restart(logLevel: 'DEBUG1');
+        // The connection that waited for the start of sshd is logged first.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final connections =
+            'Connection from'.allMatches(env.sshdLog).length;
+        final result = await bySsh(mode: HostKeyMode.strict);
+        expect(result['error'], startsWith('HostKeyUnknownException: '));
+        expect('Connection from'.allMatches(env.sshdLog).length, connections);
+        expect(file().existsSync(), isFalse);
+      });
+
+      test('a warning that the remote command prints is passed on', () async {
+        await env.restart();
+        final frame = '@' * 60;
+        final result = await bySsh(
+            command: "printf '%s\\nREMOTE HOST IDENTIFICATION HAS CHANGED' "
+                "'$frame' >&2; exit 255");
+        expect(result['error'], isNull);
+        expect(result['status'], 255);
+        expect(result['errors'],
+            contains('$frame\nREMOTE HOST IDENTIFICATION HAS CHANGED'));
+      });
+
+      for (final type in ['rsa', 'ecdsa', 'ed25519']) {
+        test('a $type key that dartssh2 recorded, of a server with several',
+            () async {
+          await env.restart(hostKeys: [type]);
+          await runCommandOverSsh(project, node, 'echo ok',
+              port: env.port, connectTimeout: _timeout);
+          expect(file().readAsStringSync(), line(type));
+          file().writeAsStringSync(file()
+              .readAsStringSync()
+              .replaceFirst('[127.0.0.1]:${env.port}', '127.0.0.1'));
+
+          await env.restart(hostKeys: ['ed25519', 'ecdsa', 'rsa']);
+          final result = await bySsh(mode: HostKeyMode.strict);
+          expect(result['error'], isNull);
+          expect(result['output'], 'ok\n');
+        });
+
+        test('a $type key that ssh recorded, with dartssh2', () async {
+          await env.restart(hostKeys: [type]);
+          await bySsh();
+          expect(file().readAsStringSync(), bareLine(type));
+
+          await env.restart(hostKeys: ['ed25519', 'ecdsa', 'rsa']);
+          hostKeyMode = HostKeyMode.strict;
+          expect(
+              await runCommandOverSsh(project, node, 'echo ok',
+                  port: env.port, connectTimeout: _timeout),
+              'ok\n');
+        });
+      }
+    },
+        skip: ssh == null ? 'ssh not on PATH' : false,
+        timeout: const Timeout(Duration(minutes: 2)));
+
     test('fetchHostKey reads the key without a login or a line', () async {
       await env.restart(logLevel: 'DEBUG1');
       final Uint8List key =

@@ -56,7 +56,10 @@ void main() {
     expect(exitCode, 0, reason: output);
     expect(
         File(path.join(dir.path, 'args')).readAsStringSync(),
-        '<-i></project/ssh/test-key><-o><StrictHostKeyChecking=no>'
+        '<-i></project/ssh/test-key>'
+        '<-o><UserKnownHostsFile=/project/known_hosts>'
+        '<-o><GlobalKnownHostsFile=/dev/null><-o><HashKnownHosts=no>'
+        '<-o><UpdateHostKeys=no><-o><StrictHostKeyChecking=accept-new>'
         '<root@192.0.2.1>'
         r"<systemd-creds encrypt - '/root/secrets/my $(id) '\''secret'\'''>");
     expect(File(path.join(dir.path, 'input')).readAsStringSync(), _value);

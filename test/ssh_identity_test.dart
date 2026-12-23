@@ -12,6 +12,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nix_infra/escape.dart' show UnsafeValueException;
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/ssh_agent.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -54,6 +55,17 @@ Set<String> sshCommandTempDirs() => {
         if (path.basename(entity.path).startsWith('nix-infra-ssh-'))
           entity.path,
     };
+
+/// The options of [sshCommand] that check the host key.
+List<String> hostKeyOptions(Directory project,
+        {String checking = 'accept-new'}) =>
+    [
+      '-o', 'UserKnownHostsFile=${project.path}/known_hosts', //
+      '-o', 'GlobalKnownHostsFile=/dev/null',
+      '-o', 'HashKnownHosts=no',
+      '-o', 'UpdateHostKeys=no',
+      '-o', 'StrictHostKeyChecking=$checking',
+    ];
 
 void main() {
   late Directory dir;
@@ -119,18 +131,50 @@ void main() {
           'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAfake me@x');
     });
 
-    test('sshCommand: the options of before, and no temporary file', () async {
+    test('sshCommand: the key file, the host key options, no temporary file',
+        () async {
       final before = sshCommandTempDirs();
       final ssh = await sshCommand(dir, machine());
       expect(ssh.program, 'ssh');
       expect(ssh.arguments, [
         '-i', '${dir.path}/ssh/test-key', //
-        '-o', 'StrictHostKeyChecking=no',
+        ...hostKeyOptions(dir),
         'root@192.0.2.1',
       ]);
       expect(ssh.publicKeyFile, isNull);
       expect(sshCommandTempDirs(), before);
       await ssh.dispose();
+    });
+
+    group('sshCommand in strict mode', () {
+      setUp(() => hostKeyMode = HostKeyMode.strict);
+      tearDown(() => hostKeyMode = HostKeyMode.record);
+
+      test('a machine without a recorded host key is refused', () async {
+        await expectLater(sshCommand(dir, machine()),
+            throwsA(isA<HostKeyUnknownException>()));
+      });
+
+      test('with one: StrictHostKeyChecking=yes', () async {
+        final key = base64.encode(fakeKeyBlob('ssh-ed25519'));
+        File(path.join(dir.path, 'known_hosts'))
+            .writeAsStringSync('192.0.2.1 ssh-ed25519 $key\n');
+        final ssh = await sshCommand(dir, machine());
+        expect(ssh.arguments.skip(2),
+            [...hostKeyOptions(dir, checking: 'yes'), 'root@192.0.2.1']);
+      });
+    });
+
+    test('sshCommand: the project folder is quoted for ssh, and absolute',
+        () async {
+      final project = Directory(path.join(dir.path, 'my "own" project'));
+      final ssh = await sshCommand(project, machine());
+      expect(ssh.arguments, contains('UserKnownHostsFile='
+          '"${dir.path}/my \\"own\\" project/known_hosts"'));
+
+      final relative = await sshCommand(Directory('x'), machine());
+      expect(relative.arguments,
+          contains('UserKnownHostsFile=${path.absolute('x', 'known_hosts')}'));
     });
 
     test('sshCommand: a key path is one argument, as it is', () async {
@@ -252,7 +296,7 @@ void main() {
           '-o', 'IdentitiesOnly=yes',
           '-o', 'ForwardAgent=no',
           '-i', file,
-          '-o', 'StrictHostKeyChecking=no',
+          ...hostKeyOptions(dir),
           'root@192.0.2.1',
         ]);
         expect(File(file).readAsStringSync(),

@@ -412,7 +412,13 @@ Future<SshCommandResult> _runWithLimits(SSHClient sshClient, String cmd,
 
   if (stopped.isCompleted) {
     exitStatus = null;
-    session?.kill(SSHSignal.TERM);
+    try {
+      session?.kill(SSHSignal.TERM);
+    } on SSHError {
+      // The channel is closed: the command ended by itself just as the limit
+      // was reached. dartssh2 then throws "Channel closed before receiving
+      // request reply". The output so far is the result.
+    }
   } else if (seconds != null &&
       (exitStatus == 124 ||
           // Killed, because it ignored the first signal.

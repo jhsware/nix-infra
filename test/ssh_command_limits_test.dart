@@ -6,7 +6,9 @@
 @TestOn('mac-os || linux')
 library;
 
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -140,6 +142,40 @@ void main() {
       expect(output, '12345\n[nix-infra: output cut at 5 bytes]\n');
     });
 
+    // dartssh2 throws "Channel closed before receiving request reply" for a
+    // signal to a command whose channel is closed. That happens when the exit
+    // status comes before the output, with the end right behind it: here
+    // always, because the output is of a child that ends last.
+    test('a command that ends just as its output is cut gives the output',
+        () async {
+      final proxy = await _bufferingProxy(env.port);
+      addTearDown(proxy.close);
+      for (final seconds in [null, 30]) {
+        final result = await runCommandOverSshWithStatus(
+            env.dir, node, '{ sleep 0.5; printf 123456; } & exit 0',
+            port: proxy.port,
+            connectTimeout: _connectTimeout,
+            runTimeout: seconds == null ? null : Duration(seconds: seconds),
+            maxOutputBytes: 5);
+        expect(result.output, '12345\n[nix-infra: output cut at 5 bytes]\n');
+      }
+    });
+
+    test('the output and exit status of a command that ends at once are kept',
+        () async {
+      final proxy = await _bufferingProxy(env.port);
+      addTearDown(proxy.close);
+      for (final bytes in [null, 1000]) {
+        final result = await runCommandOverSshWithStatus(
+            env.dir, node, 'printf 123456; exit 3',
+            port: proxy.port,
+            connectTimeout: _connectTimeout,
+            maxOutputBytes: bytes);
+        expect(result.output, '123456');
+        expect(result.exitStatus, 3);
+      }
+    });
+
     test('without limits all output is returned', () async {
       final result =
           await run('head -c 2000000 /dev/zero | tr "\\0" x',
@@ -148,4 +184,36 @@ void main() {
       expect(result.exitStatus, 0);
     });
   }, skip: _skip());
+}
+
+/// A proxy to 127.0.0.1:[port] that holds back what the server sends until
+/// it has been quiet for a moment, and then sends it in one piece: the
+/// client gets the output, the exit status and the end of a short command
+/// together.
+Future<ServerSocket> _bufferingProxy(int port) async {
+  final proxy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  proxy.listen((client) async {
+    final server = await Socket.connect('127.0.0.1', port);
+    final held = BytesBuilder();
+    Timer? quiet;
+    void send() {
+      if (held.isNotEmpty) client.add(held.takeBytes());
+    }
+
+    for (final socket in [client, server]) {
+      socket.done.ignore();
+    }
+    client.listen(server.add,
+        onDone: server.destroy, onError: (_) => server.destroy());
+    server.listen((data) {
+      held.add(data);
+      quiet?.cancel();
+      quiet = Timer(const Duration(milliseconds: 200), send);
+    }, onDone: () {
+      quiet?.cancel();
+      send();
+      client.close().ignore();
+    }, onError: (_) => client.destroy());
+  });
+  return proxy;
 }

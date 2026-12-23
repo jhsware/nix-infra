@@ -1,5 +1,7 @@
 # nix-infra: Security Architecture Document
 
+> **The text describes commit `16f0a4f`**, not the code of today. What was done since is in "Status of the findings" (§9) and in the column "Now" of §11.
+
 **Date:** 2026-12-22
 **Status:** Analysis. It describes the code as it is and proposes changes; it changes no code.
 **Code reviewed:** `16f0a4f` (`main`), version 0.18.0-beta plus the Unreleased entries of the CHANGELOG. Line numbers refer to that commit.
@@ -394,6 +396,35 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 | F-21 | The cluster template gives etcd its private keys as Nix paths, so Nix copies them to `/nix/store`, where every user and process of the control node can read them (read in the source, not seen on a node). Added on 2026-12-23 | Medium | `CLUSTER.md`, "When the Key of a Node May Have Leaked" | [follow-up](./2026-12-23-cluster-pki-and-etcd.md) §3.2 |
 | F-22 | The registry of the cluster template has no login and no TLS on the overlay, and allows deleting. Every machine on the overlay can replace an image that other nodes run as root. Added on 2026-12-23 | Medium | No | [follow-up](./2026-12-23-cluster-pki-and-etcd.md) §2.1, §3.1 |
 
+### Status of the findings on 2026-12-23
+
+The commits are on the branch `feat/security-actions`, which is in no release yet. **In the code** means that the change and its tests are there; what was not tried outside the tests is named. **Open** means that no code answers the finding.
+
+| ID | Status |
+|---|---|
+| F-01 | In the code (`8351868`, `17c36e9`, `61594e1`, `1e79410`, `838dd3b`, `233bd8e`): the command is built from checked, quoted parts. Not yet confirmed on a real node |
+| F-02 | In the code (`413ccbd`, `856c5a9`, `4754e81`, `7649c6c`, `353a7bd`): host keys are recorded in the project and checked. Not yet confirmed on a real provision. The first connection stays unchecked |
+| F-03 | In the code (`1c01119`, `17222cb`): the scripts are pinned by commit or version and SHA-256. Not yet confirmed on a real provision, and the pinned commit is still to be confirmed by the maintainer. The NixOS channel is not pinned |
+| F-04 | Fixed (`20443b2`, `742ba11`) |
+| F-05 | Fixed (`f69a82b`). The checks on the node were tried against a local `sshd` only |
+| F-06 | Fixed (`f69a82b`) |
+| F-07 | In part. In the code (`9417515`, `7131924`): `cluster certs list` and `renew`, and a check of certificates that are used again; not yet confirmed on a real cluster. **Open:** revocation, separate authorities and roles in etcd, which wait for a choice between the options of the [follow-up](./2026-12-23-cluster-pki-and-etcd.md) |
+| F-08 | **Open.** `docs/SECURITY.md` now says it (`1fd3205`). The firewall waits for the same choice |
+| F-09 | In the code (`6c6f0ca`, `792e478`, `d4505f0`, `ab45c5c`, `818ec76`, `dc80763`, `1429e36`, `742ba11`, `61cd267`, `34bd7e5`): values are quoted or escaped, and addresses are checked. Not yet confirmed on a real node or etcd. Names are not restricted, by decision. **Open** in the cluster template: confd copies the values from etcd unchecked |
+| F-10 | Fixed (`cb44076`, `bec555c`, `5bf3ff1`, `a74a473`). `--secret=` stays, with a warning in the help and the pages |
+| F-11 | Fixed (`89a5a42`). `~/.ssh/config` is still read, by decision: machines behind a jump host need it |
+| F-12 | **Planned.** Both formats give a warning (`bc20e28`); a coming release refuses them |
+| F-13 | In the code (`b17b3d8`, `dcee174`, `386c1d5`, `335e615`, `0ad2bde`). Not yet confirmed on a real node |
+| F-14 | In the code (`981adb4`, `9bb9920`, `3147697`, `7649c6c`, `38ac135`). The comparison of a key at Hetzner was not yet confirmed against the real API. A key map without `default` works as before; the pages say so |
+| F-15 | Fixed (`e239359`, `2e2e4d2`, `647ac59`, `34bd7e5`) |
+| F-16 | In part. The MCP servers write a line for each tool call (`b3f057b`). **Open:** the CLI keeps no record |
+| F-17 | In the code (`6ecdcc7`, `8269f46`, `49d54ad`). Not yet confirmed on a real server |
+| F-18 | In part. In the code: the check for a clean, tagged tree (`0ac9d1a`) and the pages (`ea7d75d`). **Open:** the new workflow, which writes `SHA256SUMS` and the build provenance, is not yet in `.github/workflows/`; whether the macOS programs need the entitlement is not tested; no release was made this way yet |
+| F-19 | Fixed (`ea7b74f` and the commits in §11), except for one row of §11 |
+| F-20 | In the code (`8d188bc`, `233bd8e`). Not yet confirmed on a real node |
+| F-21 | **Open.** It belongs to the cluster template |
+| F-22 | **Open.** It belongs to the cluster template |
+
 ## 10. Suggested actions
 
 **First**
@@ -436,30 +467,32 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 
 ## 11. Where the pages and the code disagree
 
-| Page | Says | Code |
-|---|---|---|
-| `docs/ARCHITECTURE.md:300`, `README.md:20` | secrets are encrypted with OpenSSL (`openssl enc -pbkdf2`) | AES-256-GCM in the process since 0.18.0-beta; `docs/SECURITY.md:30` is right |
-| `lib/analysis/SYSTEMD_CREDENTIALS_ANALYSIS.md` | local secrets are OpenSSL AES-256-CBC | the same; that note predates 0.18.0-beta |
-| `docs/ARCHITECTURE.md:373-377` | the machine and cluster servers are read-only; the dev server edits app modules with restricted file access | `file-upload` writes, `remote-command` is root; the dev server registers no file tool |
-| `docs/ARCHITECTURE.md:43-55, 332` | `secrets store` only; `registry push`, `registry create-cache-key`; `etcd get/put/del` | `secrets store/read/list/migrate/new-key`; `registry publish-image/list-images`; `etcd ctl/nodes/services/backends/frontends/network` (at the top level and under `cluster`). No command creates a cache key |
-| `docs/ARCHITECTURE.md:190` | `flake.nix` pins nixpkgs | no `flake.lock` is sent; the pin depends on the template |
-| `docs/ARCHITECTURE.md:109` | "a machine is never tried with another key than the one chosen for it"; an agent is used only when a key map names the machine | true for dartssh2. The `ssh` program in key-file mode may offer other keys (*inferred*, F-11) |
-| `docs/SECURITY.md:48` | secrets never appear in command-line arguments | true for deployment; not for `secrets store --secret=` and `action --env-vars` |
-| `docs/SECURITY.md:57, 203` | `systemd-creds` ties a secret to the TPM or the machine ID | without a TPM it uses a host secret that systemd keeps on disk, not the machine ID (*inferred* from systemd) |
-| `docs/SECURITY.md:61` | the generated service configurations do not use `LoadCredentialEncrypted=` | the netrc module in `docs/SECRETS.md` does |
-| `docs/SECURITY.md:104-106`, `:24` | etcd listens on overlay addresses; WireGuard covers etcd replication | etcd is reached on the node's main address at every site (F-08) |
-| `docs/SECURITY.md:100` against `docs/ARCHITECTURE.md:360-367` | HAProxy on the control nodes is the ingress | Nginx on ingress nodes is the ingress |
-| `docs/SECURITY.md:13, 194`, `docs/PROVIDERS.md:100` | everything is root; `username` sets the SSH user | `username` is used by some paths and ignored by `provision`, the registry, secrets and certificates |
-| `docs/SECURITY.md:117` | keys are made with `ssh-keygen -t rsa -b 2048` | without `--batch`, `ssh-keygen` asks for a passphrase, and a key with one cannot be used |
-| `docs/SECURITY.md:123, 211, 226` | RSA because dartssh2 lacks support for newer key types | the same page says Ed25519 agent keys are tested (`:149`) |
-| `docs/SECURITY.md:160-163` | the deny list and a summary of the allow list | `tcpdump` is missing from the deny list shown; `env`, `echo`, `mount`, `iptables`, `fdisk` and `strace` are missing from the summary |
-| `docs/SECURITY.md:171` | `file-upload` refuses `ssh/` and `secrets/` | true; the page does not say that `ca/` is accepted and that the remote path is free |
-| `docs/SECURITY.md:178, 225` | `systemctl` still needs sub-command limits | done for the `systemctl` tool; still true for `systemctl` inside `remote-command` |
-| `docs/SECURITY.md:200` | rotate certificates by regenerating them | no command does it, and existing files are reused silently |
-| `docs/SECURITY.md:214` | the missing host key check is mitigated by trusted networks | Hetzner nodes are reached on public addresses |
-| `docs/SECRETS.md:282` | on an unreadable secret no node has been changed | true for `deploy-apps`, not for `cluster init-node` |
-| `docs/SECRETS.md:450` | `secrets/` is mode 0700 | only when nix-infra created it |
-| `lib/secrets.dart:559` (a printed hint) | `nix-infra store-secret --secret=… --store-as-secret=…` | the command is `nix-infra secrets store --name=…` |
+The first three columns are the state at `16f0a4f`. "Now" is the state of the pages on the branch `feat/security-actions` on 2026-12-23: *corrected* means that the page now describes the code of that branch.
+
+| Page | Says | Code | Now |
+|---|---|---|---|
+| `docs/ARCHITECTURE.md:300`, `README.md:20` | secrets are encrypted with OpenSSL (`openssl enc -pbkdf2`) | AES-256-GCM in the process since 0.18.0-beta; `docs/SECURITY.md:30` is right | corrected (`ea7b74f`) |
+| `lib/analysis/SYSTEMD_CREDENTIALS_ANALYSIS.md` | local secrets are OpenSSL AES-256-CBC | the same; that note predates 0.18.0-beta | corrected; the rest of that note is marked as the analysis of January 2026 (`ea7b74f`) |
+| `docs/ARCHITECTURE.md:373-377` | the machine and cluster servers are read-only; the dev server edits app modules with restricted file access | `file-upload` writes, `remote-command` is root; the dev server registers no file tool | corrected (`f80bfdc`, `8093420`, `6586b66`) |
+| `docs/ARCHITECTURE.md:43-55, 332` | `secrets store` only; `registry push`, `registry create-cache-key`; `etcd get/put/del` | `secrets store/read/list/migrate/new-key`; `registry publish-image/list-images`; `etcd ctl/nodes/services/backends/frontends/network` (at the top level and under `cluster`). No command creates a cache key | corrected (`ea7b74f`) |
+| `docs/ARCHITECTURE.md:190` | `flake.nix` pins nixpkgs | no `flake.lock` is sent; the pin depends on the template | page corrected (`ea7b74f`), **row still open**: that a node builds from `/etc/nixos/flake.nix`, and so uses its own `flake.lock`, was read in the source of `nixos-rebuild` and not yet confirmed on a node |
+| `docs/ARCHITECTURE.md:109` | "a machine is never tried with another key than the one chosen for it"; an agent is used only when a key map names the machine | true for dartssh2. The `ssh` program in key-file mode may offer other keys (*inferred*, F-11) | corrected, and the code was changed (`89a5a42`, `38ac135`) |
+| `docs/SECURITY.md:48` | secrets never appear in command-line arguments | true for deployment; not for `secrets store --secret=` and `action --env-vars` | corrected (`a74a473`) |
+| `docs/SECURITY.md:57, 203` | `systemd-creds` ties a secret to the TPM or the machine ID | without a TPM it uses a host secret that systemd keeps on disk, not the machine ID (*inferred* from systemd) | corrected (`ea7b74f`) |
+| `docs/SECURITY.md:61` | the generated service configurations do not use `LoadCredentialEncrypted=` | the netrc module in `docs/SECRETS.md` does | corrected (`ea7b74f`) |
+| `docs/SECURITY.md:104-106`, `:24` | etcd listens on overlay addresses; WireGuard covers etcd replication | etcd is reached on the node's main address at every site (F-08) | corrected (`1fd3205`) |
+| `docs/SECURITY.md:100` against `docs/ARCHITECTURE.md:360-367` | HAProxy on the control nodes is the ingress | Nginx on ingress nodes is the ingress | corrected (`1fd3205`; `docs/CLUSTER.md` in `ea7b74f`) |
+| `docs/SECURITY.md:13, 194`, `docs/PROVIDERS.md:100` | everything is root; `username` sets the SSH user | `username` is used by some paths and ignored by `provision`, the registry, secrets and certificates | pages corrected (`ea7b74f`); the code is as it was |
+| `docs/SECURITY.md:117` | keys are made with `ssh-keygen -t rsa -b 2048` | without `--batch`, `ssh-keygen` asks for a passphrase, and a key with one cannot be used | corrected, and the code was changed (`981adb4`, `38ac135`) |
+| `docs/SECURITY.md:123, 211, 226` | RSA because dartssh2 lacks support for newer key types | the same page says Ed25519 agent keys are tested (`:149`) | corrected (`38ac135`) |
+| `docs/SECURITY.md:160-163` | the deny list and a summary of the allow list | `tcpdump` is missing from the deny list shown; `env`, `echo`, `mount`, `iptables`, `fdisk` and `strace` are missing from the summary | corrected; the lists were replaced by rules (`233bd8e`, `f80bfdc`) |
+| `docs/SECURITY.md:171` | `file-upload` refuses `ssh/` and `secrets/` | true; the page does not say that `ca/` is accepted and that the remote path is free | corrected, and the code was changed (`f69a82b`, `8093420`) |
+| `docs/SECURITY.md:178, 225` | `systemctl` still needs sub-command limits | done for the `systemctl` tool; still true for `systemctl` inside `remote-command` | corrected, and the code was changed (`233bd8e`, `f80bfdc`) |
+| `docs/SECURITY.md:200` | rotate certificates by regenerating them | no command does it, and existing files are reused silently | corrected, and the code was changed (`7131924`, `2708523`) |
+| `docs/SECURITY.md:214` | the missing host key check is mitigated by trusted networks | Hetzner nodes are reached on public addresses | corrected, and the code was changed (`6a7f6fc`) |
+| `docs/SECRETS.md:282` | on an unreadable secret no node has been changed | true for `deploy-apps`, not for `cluster init-node` | true now: the code was changed (`0ad2bde`, `99c9e54`) |
+| `docs/SECRETS.md:450` | `secrets/` is mode 0700 | only when nix-infra created it | corrected (`ea7b74f`) |
+| `lib/secrets.dart:559` (a printed hint) | `nix-infra store-secret --secret=… --store-as-secret=…` | the command is `nix-infra secrets store --name=…` | corrected (`5bf3ff1`) |
 
 ## 12. Not verified
 

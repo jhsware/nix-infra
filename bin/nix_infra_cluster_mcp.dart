@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:dotenv/dotenv.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/providers/providers.dart';
 import 'mcp_server/remote_command.dart';
@@ -14,7 +15,7 @@ import 'package:nix_infra/helpers.dart';
 
 void main(List<String> arguments) async {
   String? projectDir;
-  String dotEnvFile = '.env';
+  String? dotEnvFile; // null: <workingDir>/.env, which may be missing
   int sshTimeoutSeconds = 10;
 
   // Parse arguments
@@ -45,7 +46,13 @@ void main(List<String> arguments) async {
     exit(2);
   }
 
-  final env = await loadEnv(dotEnvFile, workingDir);
+  late final DotEnv env;
+  try {
+    env = await loadEnv(dotEnvFile, workingDir);
+  } catch (e) {
+    stderr.writeln('ERROR! ${'$e'.replaceFirst(RegExp('^Exception: '), '')}');
+    exit(2);
+  }
 
   // SSH_KEY, or a key map (SSH_KEY_MAP_PATH) with SSH_AUTH_SOCK.
   final keys = mcpKeySettingsOrExit(env, workingDir);

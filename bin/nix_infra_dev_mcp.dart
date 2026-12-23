@@ -28,7 +28,8 @@ void main(List<String> arguments) async {
     exit(2);
   }
 
-  final env = await loadEnv('.env', workingDir);
+  // null: <workingDir>/.env, which may be missing.
+  final env = await loadEnv(null, workingDir);
 
   // SSH_KEY, or a key map (SSH_KEY_MAP_PATH) with SSH_AUTH_SOCK.
   final keys = mcpKeySettingsOrExit(env, workingDir);

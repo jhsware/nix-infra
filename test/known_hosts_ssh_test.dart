@@ -176,7 +176,7 @@ void main() {
         project.createSync();
         Link('${project.path}/ssh').createSync('${env.dir.path}/ssh');
 
-        // The user and the port of the test sshd, and no key or config of the
+        // The user and the port of the test sshd, and no config of the
         // developer. HostKeyAlias: the address without the port, as for a
         // machine with port 22.
         final wrapper = File('${env.dir.path}/bin/ssh')
@@ -184,7 +184,7 @@ void main() {
           ..writeAsStringSync('#!/bin/sh\n'
               'exec "$ssh" -F /dev/null -o User="${env.user}" '
               '-p ${env.port} -o HostKeyAlias=127.0.0.1 -o BatchMode=yes '
-              '-o IdentitiesOnly=yes -o IdentityAgent=none "\$@"\n');
+              '"\$@"\n');
         expect(Process.runSync('chmod', ['755', wrapper.path]).exitCode, 0);
       });
 

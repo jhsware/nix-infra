@@ -198,6 +198,60 @@ servers:
       }, skip: ssh == null ? 'ssh not on PATH' : false);
     }
 
+    test('ssh with a key file offers that key only, not those of an agent',
+        () async {
+      // sshd does not accept the key file, but both keys of the agent.
+      final keyFile = File(path.join(project.path, 'ssh', 'file-key'))
+        ..parent.createSync();
+      final made = await Process.run(findSshTool('ssh-keygen')!, [
+        '-q', '-t', 'ed25519', '-N', '', '-C', 'file-key', '-f', keyFile.path, //
+      ]);
+      expect(made.exitCode, 0, reason: '${made.stderr}');
+      final chosen = sshKeyFingerprint(base64.decode(
+          File('${keyFile.path}.pub').readAsStringSync().split(' ')[1]));
+      final node = ClusterNode('local', '127.0.0.1', 1, 'file-key');
+
+      /// The exit code of `ssh`, and the fingerprints that sshd saw. The first
+      /// value of an option wins, so [first] replaces options of nix-infra.
+      Future<(int, Set<String>)> login({List<String> first = const []}) async {
+        final mark = env.sshdLogMark;
+        final result = await withSshCommand(
+            project,
+            node,
+            (command) => Process.run(
+                ssh!,
+                [
+                  '-F', '/dev/null', '-o', 'User=${env.user}', //
+                  '-p', '${env.port}', '-o', 'BatchMode=yes',
+                  '-o', 'UserKnownHostsFile=/dev/null',
+                  ...first,
+                  ...command.arguments,
+                  'echo ok',
+                ],
+                environment: {
+                  'PATH': Platform.environment['PATH'] ?? '',
+                  'SSH_AUTH_SOCK': env.agentSocket,
+                },
+                includeParentEnvironment: false));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final seen = RegExp(r'SHA256:[A-Za-z0-9+/]+')
+            .allMatches(offeredKeys(mark))
+            .map((m) => m[0]!);
+        return (result.exitCode, seen.toSet());
+      }
+
+      final (exitCode, offered) = await login();
+      expect(offered, {chosen});
+      expect(exitCode, 255);
+
+      // The agent runs: without the options ssh logs in with one of its keys.
+      final (otherExitCode, otherOffered) = await login(first: [
+        '-o', 'IdentitiesOnly=no', '-o', 'IdentityAgent=SSH_AUTH_SOCK', //
+      ]);
+      expect(otherExitCode, 0);
+      expect(otherOffered.intersection({fp('rsa'), fp('ed25519')}), isNotEmpty);
+    }, skip: ssh == null ? 'ssh not on PATH' : false);
+
     test(
         'a fingerprint that the agent does not hold: the text of §7, and no '
         'key is offered', () async {

@@ -56,6 +56,15 @@ Set<String> sshCommandTempDirs() => {
           entity.path,
     };
 
+/// The options of [sshCommand] that hold `ssh` to the key [file].
+List<String> identityOptions({String agent = 'none', required String file}) => [
+      '-o', 'IdentityAgent=$agent', //
+      '-o', 'IdentitiesOnly=yes',
+      '-o', 'IdentityFile=none',
+      '-o', 'ForwardAgent=no',
+      '-i', file,
+    ];
+
 /// The options of [sshCommand] that check the host key.
 List<String> hostKeyOptions(Directory project,
         {String checking = 'accept-new'}) =>
@@ -131,13 +140,13 @@ void main() {
           'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAfake me@x');
     });
 
-    test('sshCommand: the key file, the host key options, no temporary file',
-        () async {
+    test('sshCommand: only the key file, no agent, the host key options, no '
+        'temporary file', () async {
       final before = sshCommandTempDirs();
       final ssh = await sshCommand(dir, machine());
       expect(ssh.program, 'ssh');
       expect(ssh.arguments, [
-        '-i', '${dir.path}/ssh/test-key', //
+        ...identityOptions(file: '${dir.path}/ssh/test-key'),
         ...hostKeyOptions(dir),
         'root@192.0.2.1',
       ]);
@@ -160,7 +169,7 @@ void main() {
         File(path.join(dir.path, 'known_hosts'))
             .writeAsStringSync('192.0.2.1 ssh-ed25519 $key\n');
         final ssh = await sshCommand(dir, machine());
-        expect(ssh.arguments.skip(2),
+        expect(ssh.arguments.skip(10),
             [...hostKeyOptions(dir, checking: 'yes'), 'root@192.0.2.1']);
       });
     });
@@ -180,8 +189,36 @@ void main() {
     test('sshCommand: a key path is one argument, as it is', () async {
       const keyPath = r'''/opt/my "keys"/it's $HOME/$(id)/k''';
       final ssh = await sshCommand(dir, machine(sshKeyPath: keyPath));
-      expect(ssh.arguments.take(2), ['-i', keyPath]);
+      expect(ssh.arguments.take(10), identityOptions(file: keyPath));
     });
+
+    test('ssh does not try the default keys when the key file is missing',
+        () async {
+      final command = await sshCommand(dir, machine());
+
+      /// The `identityfile` lines of the settings that ssh would use.
+      List<String> identityFiles(Iterable<String> arguments) {
+        final result =
+            Process.runSync('ssh', ['-G', '-F', '/dev/null', ...arguments]);
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return [
+          for (final line in LineSplitter.split('${result.stdout}'))
+            if (line.startsWith('identityfile ')) line,
+        ];
+      }
+
+      expect(identityFiles(command.arguments), ['identityfile none']);
+      // Without the option it would.
+      expect(
+          identityFiles([
+            for (final (i, argument) in command.arguments.indexed)
+              if (argument != 'IdentityFile=none' &&
+                  command.arguments.elementAtOrNull(i + 1) !=
+                      'IdentityFile=none')
+                argument,
+          ]),
+          contains(startsWith('identityfile ~/.ssh/id_')));
+    }, skip: findSshTool('ssh') == null ? 'ssh not on PATH' : false);
 
     for (final keyPath in ['/opt/50%/k', r'/opt/${HOME}/k']) {
       test('sshCommand: $keyPath, which ssh would expand, is refused',
@@ -292,10 +329,7 @@ void main() {
         final file = ssh.publicKeyFile!;
         expect(ssh.program, 'ssh');
         expect(ssh.arguments, [
-          '-o', 'IdentityAgent=${agent.socketPath}', //
-          '-o', 'IdentitiesOnly=yes',
-          '-o', 'ForwardAgent=no',
-          '-i', file,
+          ...identityOptions(agent: agent.socketPath, file: file),
           ...hostKeyOptions(dir),
           'root@192.0.2.1',
         ]);

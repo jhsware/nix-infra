@@ -56,6 +56,8 @@ void main() {
     expect(exitCode, 0, reason: output);
     expect(
         File(path.join(dir.path, 'args')).readAsStringSync(),
+        '<-o><IdentityAgent=none><-o><IdentitiesOnly=yes>'
+        '<-o><IdentityFile=none><-o><ForwardAgent=no>'
         '<-i></project/ssh/test-key>'
         '<-o><UserKnownHostsFile=/project/known_hosts>'
         '<-o><GlobalKnownHostsFile=/dev/null><-o><HashKnownHosts=no>'

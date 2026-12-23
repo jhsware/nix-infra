@@ -221,7 +221,9 @@ cat >> "$FAKE_SSH_LOG/input"
       final result = await publish();
       expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
 
-      final options = '<-i><${project.path}/ssh/key>'
+      final options = '<-o><IdentityAgent=none><-o><IdentitiesOnly=yes>'
+          '<-o><IdentityFile=none><-o><ForwardAgent=no>'
+          '<-i><${project.path}/ssh/key>'
           '<-o><UserKnownHostsFile="${project.path}/known_hosts">'
           '<-o><GlobalKnownHostsFile=/dev/null><-o><HashKnownHosts=no>'
           '<-o><UpdateHostKeys=no><-o><StrictHostKeyChecking=accept-new>'

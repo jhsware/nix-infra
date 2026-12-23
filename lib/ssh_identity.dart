@@ -209,14 +209,18 @@ const _publicKeyFileName = 'key.pub';
 
 /// The `ssh` command line for [node], up to `root@<ip>`.
 ///
-/// - Key file: `ssh -i <private key file> <host key options> root@<ip>`.
-/// - Agent key:
-///   `ssh -o IdentityAgent=<socket> -o IdentitiesOnly=yes -o ForwardAgent=no -i <public key file> <host key options> root@<ip>`.
-///   The public key of the machine is written to a temporary file (mode
-///   600) in a new temporary folder, so `ssh` offers that one key of the
-///   agent. The agent is never forwarded. [SshCommand.dispose] deletes the
-///   file; prefer [withSshCommand] or [runSsh], which always do.
+/// `ssh -o IdentityAgent=<agent> -o IdentitiesOnly=yes -o IdentityFile=none -o ForwardAgent=no -i <key> <host key options> root@<ip>`
+///
+/// - Key file: the agent is `none`, and the key is the private key file.
+/// - Agent key: the agent is the socket, and the key is the public key of the
+///   machine in a temporary file (mode 600) in a new temporary folder.
+///   [SshCommand.dispose] deletes the file; prefer [withSshCommand] or
+///   [runSsh], which always do.
 /// - Not available: a [NodeKeyException], and no file is written.
+///
+/// So `ssh` offers that one key, and never forwards an agent. The user's
+/// `~/.ssh/config` stays in effect, because a machine behind a jump host needs
+/// it: an `IdentityFile` there for the same host is offered as well.
 ///
 /// The host key options make `ssh` use the `known_hosts` of the project, and
 /// no other one, as the connections of dartssh2 do (lib/known_hosts.dart):
@@ -246,13 +250,24 @@ Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
     '-o', 'StrictHostKeyChecking=${strict ? 'yes' : 'accept-new'}',
     'root@$address',
   ];
-  SshCommand command(List<String> arguments, Directory? tempDir) =>
-      SshCommand._([...arguments, ...target], tempDir, workingDir, node,
-          isRecorded: isRecorded);
+  // [identityFile] is the only key that nix-infra lets `ssh` offer: no other
+  // key of an agent, and no default key of the user (`~/.ssh/id_*`).
+  // `ssh` skips an `-i` file that does not exist, and would then try the
+  // default keys; `IdentityFile=none` stops that, and adds no key itself.
+  SshCommand command(String identityFile, Directory? tempDir,
+          {required String identityAgent}) =>
+      SshCommand._([
+        '-o', 'IdentityAgent=$identityAgent', //
+        '-o', 'IdentitiesOnly=yes',
+        '-o', 'IdentityFile=none',
+        '-o', 'ForwardAgent=no',
+        '-i', _checkIdentityFile(identityFile),
+        ...target,
+      ], tempDir, workingDir, node, isRecorded: isRecorded);
 
   if (node.keySource is KeyFileSource) {
-    final keyFile = node.getEffectiveSshKeyPath(workingDir.path);
-    return command(['-i', _checkIdentityFile(keyFile)], null);
+    return command(node.getEffectiveSshKeyPath(workingDir.path), null,
+        identityAgent: 'none');
   }
   final (_, socket) = _agentKeyOf(node, agentSocket);
   final identityAgent = _sshConfigPath(socket, 'the socket of the SSH agent');
@@ -263,12 +278,7 @@ Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
     await file.create(exclusive: true);
     await _chmod600(file.path);
     await file.writeAsString('$publicKey\n', flush: true);
-    return command([
-      '-o', 'IdentityAgent=$identityAgent', //
-      '-o', 'IdentitiesOnly=yes',
-      '-o', 'ForwardAgent=no',
-      '-i', _checkIdentityFile(file.path),
-    ], dir);
+    return command(file.path, dir, identityAgent: identityAgent);
   } catch (_) {
     await dir.delete(recursive: true);
     rethrow;

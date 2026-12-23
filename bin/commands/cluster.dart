@@ -8,6 +8,7 @@ import 'package:nix_infra/provision.dart';
 import 'package:nix_infra/secret_cleanup.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
+import 'certs.dart';
 import 'etcd.dart';
 import 'shared.dart';
 import 'utils.dart';
@@ -48,6 +49,7 @@ class ClusterCommand extends Command {
 
     addSubcommand(UploadCommand());
 
+    addSubcommand(CertsCommand());
     addSubcommand(EtcdCommand());
   }
 }

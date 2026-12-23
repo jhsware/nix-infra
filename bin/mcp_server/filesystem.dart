@@ -1,12 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:path/path.dart';
+import 'package:path/path.dart' as p;
 import 'package:mcp_dart/mcp_dart.dart';
 import 'mcp_tool.dart';
 import 'utils/line_endings.dart';
+import 'utils/project_path.dart';
 
 class FileSystem extends McpTool {
-  static const description = 'Read configuration of cluster project.';
+  static const description = 'Read configuration of cluster project. '
+      'Files that hold keys or passwords, and symbolic links that leave the '
+      'allowed folders, are refused and left out of lists and searches.';
 
   static const Map<String, dynamic> inputSchemaProperties = {
     'operation': {
@@ -44,14 +47,23 @@ class FileSystem extends McpTool {
     },
   };
 
+  /// Absolute paths of the folders and files of the project that the tool
+  /// may read.
   final List<String> allowedPaths;
+
+  /// Files that are refused under any name, see [checkProjectEntry].
+  final List<String> refusedFiles;
 
   FileSystem({
     required super.workingDir,
     required super.sshKeyName,
     required super.provider,
     required this.allowedPaths,
+    this.refusedFiles = const [],
   });
+
+  AllowedProjectPaths get _project =>
+      AllowedProjectPaths(workingDir, allowedPaths, refusedFiles: refusedFiles);
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
@@ -92,106 +104,93 @@ class FileSystem extends McpTool {
     );
   }
 
+  /// Lists the folder [path] and the folders in it, breadth first. Hidden
+  /// entries and entries that the rule of utils/project_path.dart refuses
+  /// (such as a symbolic link that leaves the allowed folders) are left out.
   Future<String> listContent({required String path}) async {
-    if (path.toString().startsWith('/')) {
-      return 'No absolute paths allowed';
+    final project = _project;
+    final String realPath;
+    try {
+      realPath = project.resolve(path);
+    } on ProjectPathException catch (e) {
+      return e.message;
     }
-
-    final dirPath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, dirPath)) {
-      return 'Not allowed for: $dirPath';
-    }
-
-    final directory = Directory(dirPath);
-    if (!await directory.exists()) {
+    if (!FileSystemEntity.isDirectorySync(realPath)) {
       return 'Directory not found: $path';
     }
 
-    final List<FileSystemEntity> allContents = await directory.list().toList();
-    final outp = [];
-    while (allContents.isNotEmpty) {
-      final List<FileSystemEntity> tmp = List.from(allContents);
-      allContents.clear();
+    final outp = <String>[];
+    final queue = [
+      (real: realPath, shown: _shownPath(path), ancestors: const <String>[]),
+    ];
+    while (queue.isNotEmpty) {
+      final folder = queue.removeAt(0);
+      final inside = [...folder.ancestors, folder.real];
 
-      final fut = tmp.map((item) async {
-        final relPath = item.path.substring(Directory.current.path.length + 1);
+      await for (final entry
+          in Directory(folder.real).list(followLinks: false)) {
+        final name = p.basename(entry.path);
+        if (name.startsWith('.')) continue;
+        final shown = _joinShown(folder.shown, name);
 
-        // Omit hidden files
-        if (isHiddenPath(relPath)) return '';
-
-        final s = await item.stat();
-        if (s.type == FileSystemEntityType.directory) {
-          allContents.addAll(await Directory(item.path).list().toList());
+        final String real;
+        try {
+          real = project.checkEntry(entry.path, shown);
+        } on ProjectPathException {
+          continue;
         }
-        return '$relPath -- size: ${s.size}; type: ${s.type}';
-      });
-      outp.addAll(await Future.wait(fut));
+        final s = await FileStat.stat(real);
+        outp.add('$shown -- size: ${s.size}; type: ${s.type}');
+        // Not into a symbolic link to a folder above it: that has no end.
+        if (s.type == FileSystemEntityType.directory &&
+            !inside.contains(real)) {
+          queue.add((real: real, shown: shown, ancestors: inside));
+        }
+      }
     }
     return outp.join('\n');
   }
 
   Future<String> readFile({required String path}) async {
-    if (path.toString().startsWith('/')) {
-      return 'No absolute paths allowed';
+    try {
+      return await _readWithLineNumbers(path);
+    } on ProjectPathException catch (e) {
+      return e.message;
     }
-
-    if (path.split('/').any((s) => s.startsWith('.'))) {
-      return 'No hidden files or directories allowed';
-    }
-
-    final filePath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, filePath)) {
-      return 'Not allowed for: $path';
-    }
-
-    final file = File(filePath);
-    if (!await file.exists()) {
-      return 'File not found: $path';
-    }
-
-    final content = await file.readAsString();
-    final normalized = normalizeLineEndings(content);
-    return addLineNumbers(normalized);
   }
 
   Future<String> readFiles({required List<String> paths}) async {
     final List<String> outp = [];
 
     for (final path in paths) {
-      if (path.toString().startsWith('/')) {
-        outp.add('$path: No absolute paths allowed');
-        continue;
+      try {
+        final content = await _readWithLineNumbers(path);
+        outp.addAll(['$path:', content]);
+      } on ProjectPathException catch (e) {
+        outp.add(e.message);
       }
-
-      if (path.split('/').any((s) => s.startsWith('.'))) {
-        outp.add('$path: No hidden files or directories allowed');
-        continue;
-      }
-
-      final filePath = getAbsolutePath(path);
-      if (!isAllowedPath(allowedPaths, filePath)) {
-        outp.add('Not allowed for: $path');
-        continue;
-      }
-
-      final file = File(filePath);
-      if (!await file.exists()) {
-        outp.add('File not found: $path');
-        continue;
-      }
-
-      final content = await file.readAsString();
-      final normalized = normalizeLineEndings(content);
-      outp.addAll(['$path:', addLineNumbers(normalized)]);
     }
 
     return outp.join('\n');
   }
 
+  /// The content of the file [path]. Throws a [ProjectPathException] when
+  /// it may not be read or does not exist.
+  Future<String> _readWithLineNumbers(String path) async {
+    final file = File(_project.resolve(path));
+    if (!await file.exists()) {
+      throw ProjectPathException('File not found: $path');
+    }
+    checkNoPrivateKey(file.path, path);
+    return addLineNumbers(normalizeLineEndings(await file.readAsString()));
+  }
+
   /// Search for text pattern recursively in files.
   ///
   /// Uses `grep` command for maximum performance. Falls back to Dart
-  /// implementation if grep is not available.
+  /// implementation if grep is not available, or does not know the pattern.
+  ///
+  /// Lines of a file that `read-file` would refuse are left out.
   ///
   /// Returns JSON array of matches:
   /// ```json
@@ -211,21 +210,14 @@ class FileSystem extends McpTool {
       return 'Error: pattern is required for search-text operation';
     }
 
-    if (path.toString().startsWith('/')) {
-      return 'Error: No absolute paths allowed';
+    final project = _project;
+    final String dirPath;
+    try {
+      dirPath = project.resolve(path);
+    } on ProjectPathException catch (e) {
+      return 'Error: ${e.message}';
     }
-
-    if (path.split('/').any((s) => s.startsWith('.'))) {
-      return 'Error: No hidden files or directories allowed';
-    }
-
-    final dirPath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, dirPath)) {
-      return 'Error: Not allowed for: $path';
-    }
-
-    final directory = Directory(dirPath);
-    if (!await directory.exists()) {
+    if (!FileSystemEntity.isDirectorySync(dirPath)) {
       return 'Error: Directory not found: $path';
     }
 
@@ -236,11 +228,26 @@ class FileSystem extends McpTool {
       return 'Error: Invalid regex pattern: $e';
     }
 
+    // The real path of each file with a match, and the path to show for it:
+    // null for a file that may not be read.
+    final shownPaths = <String, String?>{};
+    String? shownPathOf(String filePath) =>
+        shownPaths.putIfAbsent(filePath, () {
+          final shown = _joinShown(
+              _shownPath(path), p.relative(filePath, from: dirPath));
+          try {
+            checkNoPrivateKey(project.checkEntry(filePath, shown), shown);
+            return shown;
+          } on ProjectPathException {
+            return null;
+          }
+        });
+
     // Try using grep for maximum performance
     try {
       return await _searchWithGrep(
         dirPath: dirPath,
-        basePath: path,
+        shownPathOf: shownPathOf,
         pattern: pattern,
         filePattern: filePattern,
         caseSensitive: caseSensitive,
@@ -249,7 +256,7 @@ class FileSystem extends McpTool {
       // Fall back to Dart implementation
       return await _searchWithDart(
         dirPath: dirPath,
-        basePath: path,
+        shownPathOf: shownPathOf,
         pattern: pattern,
         filePattern: filePattern,
         caseSensitive: caseSensitive,
@@ -260,15 +267,16 @@ class FileSystem extends McpTool {
   /// Search using grep command (fastest method)
   Future<String> _searchWithGrep({
     required String dirPath,
-    required String basePath,
+    required String? Function(String filePath) shownPathOf,
     required String pattern,
     String? filePattern,
     bool caseSensitive = true,
   }) async {
     final args = <String>[
-      '-r', // Recursive
+      '-r', // Recursive; symbolic links in the folder are not followed
       '-n', // Show line numbers
       '-E', // Extended regex
+      '--null', // A null character after the file name, which may hold a ":"
       '--include=${filePattern ?? '*'}', // File pattern filter
       if (!caseSensitive) '-i', // Case insensitive
       '-e', pattern, // Not an option, also when it starts with "-"
@@ -283,49 +291,21 @@ class FileSystem extends McpTool {
       throw Exception('grep failed: ${result.stderr}');
     }
 
-    final stdout = result.stdout as String;
-    if (stdout.isEmpty) {
-      return '[]'; // No matches
-    }
-
     final matches = <Map<String, dynamic>>[];
-    final lines = stdout.split('\n');
-    final projectRoot = Directory.current.path;
+    // Lines such as "Binary file ... matches" do not have this form.
+    final form = RegExp(r'^([^\x00]+)\x00([0-9]+):(.*)$', dotAll: true);
 
-    for (final line in lines) {
-      if (line.isEmpty) continue;
+    for (final line in (result.stdout as String).split('\n')) {
+      final match = form.firstMatch(line);
+      if (match == null) continue;
 
-      // Parse grep output format: /path/to/file:linenum:content
-      // Handle files with colons in name by finding the line number position
-      final firstColonIdx = line.indexOf(':');
-      if (firstColonIdx == -1) continue;
-
-      final afterFirstColon = line.substring(firstColonIdx + 1);
-      final secondColonIdx = afterFirstColon.indexOf(':');
-      if (secondColonIdx == -1) continue;
-
-      final filePath = line.substring(0, firstColonIdx);
-      final lineNumStr = afterFirstColon.substring(0, secondColonIdx);
-      final content = afterFirstColon.substring(secondColonIdx + 1);
-
-      final lineNum = int.tryParse(lineNumStr);
-      if (lineNum == null) continue;
-
-      // Convert to relative path
-      String relPath = filePath;
-      if (filePath.startsWith(projectRoot)) {
-        relPath = filePath.substring(projectRoot.length + 1);
-      }
-
-      // Skip hidden files
-      if (relPath.split('/').any((s) => s.startsWith('.'))) {
-        continue;
-      }
+      final shown = shownPathOf(match[1]!);
+      if (shown == null) continue;
 
       matches.add({
-        'file': relPath,
-        'line': lineNum,
-        'content': content.trim(),
+        'file': shown,
+        'line': int.parse(match[2]!),
+        'content': match[3]!.trim(),
       });
     }
 
@@ -335,7 +315,7 @@ class FileSystem extends McpTool {
   /// Fallback Dart implementation for systems without grep
   Future<String> _searchWithDart({
     required String dirPath,
-    required String basePath,
+    required String? Function(String filePath) shownPathOf,
     required String pattern,
     String? filePattern,
     bool caseSensitive = true,
@@ -344,29 +324,18 @@ class FileSystem extends McpTool {
     final fileRegex = filePattern != null ? _globToRegex(filePattern) : null;
 
     final matches = <Map<String, dynamic>>[];
-    final directory = Directory(dirPath);
-    final projectRoot = Directory.current.path;
 
     await for (final entity
-        in directory.list(recursive: true, followLinks: false)) {
+        in Directory(dirPath).list(recursive: true, followLinks: false)) {
       if (entity is! File) continue;
 
-      final filePath = entity.path;
-      final fileName = basename(filePath);
-
-      // Skip hidden files and directories
-      final relPath = filePath.startsWith(projectRoot)
-          ? filePath.substring(projectRoot.length + 1)
-          : filePath;
-
-      if (relPath.split('/').any((s) => s.startsWith('.'))) {
-        continue;
-      }
-
       // Apply file pattern filter
-      if (fileRegex != null && !fileRegex.hasMatch(fileName)) {
+      if (fileRegex != null && !fileRegex.hasMatch(p.basename(entity.path))) {
         continue;
       }
+
+      final shown = shownPathOf(entity.path);
+      if (shown == null) continue;
 
       // Skip binary files (simple heuristic)
       try {
@@ -376,7 +345,7 @@ class FileSystem extends McpTool {
         for (var i = 0; i < lines.length; i++) {
           if (regex.hasMatch(lines[i])) {
             matches.add({
-              'file': relPath,
+              'file': shown,
               'line': i + 1, // 1-indexed
               'content': lines[i].trim(),
             });
@@ -426,16 +395,12 @@ class FileSystem extends McpTool {
   }
 }
 
-String getAbsolutePath(String path) {
-  final projectRootPath = Directory.current.absolute.path;
-  final outp = path == '.' ? projectRootPath : '$projectRootPath/$path';
-  return normalize(outp);
+/// The path that the results show for the input [path]: relative to the
+/// project folder, empty for the project folder itself.
+String _shownPath(String path) {
+  final shown = p.normalize(path.trim());
+  return shown == '.' ? '' : shown;
 }
 
-bool isHiddenPath(String path) {
-  return path.split('/').last.startsWith('.');
-}
-
-bool isAllowedPath(List<String> allowedPaths, String path) {
-  return allowedPaths.any((String root) => path.startsWith(root));
-}
+String _joinShown(String folder, String name) =>
+    folder.isEmpty ? name : '$folder/$name';

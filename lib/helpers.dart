@@ -583,15 +583,18 @@ DotEnv envWithProcessPrecedence(File? envFile,
 /// [Platform.environment] and exists for tests and library callers.
 Future<DotEnv> loadEnv(String? envFileName, Directory workingDir,
     {Map<String, String>? processEnvironment}) async {
-  // path.join drops workingDir when envFileName is absolute.
-  final envFile = File(
-      path.normalize(path.join(workingDir.path, envFileName ?? '.env')));
+  final envFile = File(envFilePath(envFileName, workingDir));
   if (envFileName != null && !envFile.existsSync()) {
     throw Exception('The --env file does not exist: ${envFile.path}');
   }
   return envWithProcessPrecedence(envFile,
       processEnvironment: processEnvironment);
 }
+
+/// The path of the env file that [loadEnv] reads. The file may be missing.
+String envFilePath(String? envFileName, Directory workingDir) =>
+    // path.join drops workingDir when envFileName is absolute.
+    path.normalize(path.join(workingDir.path, envFileName ?? '.env'));
 
 Future<Directory> getWorkingDirectory(String dirName) async {
   final workingDir = Directory(path.normalize(path.absolute(dirName)));

@@ -1,8 +1,8 @@
 import 'dart:io';
 import 'package:mcp_dart/mcp_dart.dart';
-import 'filesystem.dart';
 import 'mcp_tool.dart';
 import 'utils/line_endings.dart';
+import 'utils/project_path.dart';
 
 class FileSystemEdit extends McpTool {
   static const description = 'Read configuration of cluster project.';
@@ -45,14 +45,23 @@ edit-file -- edit the content of a file
     },
   };
 
+  /// Absolute paths of the folders and files of the project that the tool
+  /// may change.
   final List<String> allowedPaths;
+
+  /// Files that are refused under any name, see [checkProjectEntry].
+  final List<String> refusedFiles;
 
   FileSystemEdit({
     required super.workingDir,
     required super.sshKeyName,
     required super.provider,
     required this.allowedPaths,
+    this.refusedFiles = const [],
   });
+
+  AllowedProjectPaths get _project =>
+      AllowedProjectPaths(workingDir, allowedPaths, refusedFiles: refusedFiles);
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
@@ -91,20 +100,12 @@ edit-file -- edit the content of a file
   }
 
   Future<String> createDirectory({required String path}) async {
-    if (path.toString().startsWith('/')) {
-      return 'No absolute paths allowed';
+    final Directory directory;
+    try {
+      directory = Directory(_project.resolve(path));
+    } on ProjectPathException catch (e) {
+      return e.message;
     }
-
-    if (path.split('/').any((s) => s.startsWith('.'))) {
-      return 'No hidden files or directories allowed';
-    }
-
-    final dirPath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, dirPath)) {
-      return 'Not allowed for: $path';
-    }
-
-    final directory = Directory(dirPath);
     if (await directory.exists()) {
       return 'Directory exists: $path';
     }
@@ -118,22 +119,14 @@ edit-file -- edit the content of a file
     required String path,
     String? content,
   }) async {
-    if (path.toString().startsWith('/')) {
-      return 'No absolute paths allowed';
+    final File file;
+    try {
+      file = File(_project.resolve(path));
+    } on ProjectPathException catch (e) {
+      return e.message;
     }
-
-    if (path.split('/').any((s) => s.startsWith('.'))) {
-      return 'No hidden files or directories allowed';
-    }
-
-    final filePath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, filePath)) {
-      return 'Not allowed for: $path';
-    }
-
-    final file = File(filePath);
     if (await file.exists()) {
-      return 'File exists: $filePath';
+      return 'File exists: $path';
     }
 
     await file.create(recursive: true);
@@ -166,20 +159,12 @@ edit-file -- edit the content of a file
     int? endLine,
   }) async {
     // Validate path
-    if (path.toString().startsWith('/')) {
-      return 'Error: No absolute paths allowed';
+    final File file;
+    try {
+      file = File(_project.resolve(path));
+    } on ProjectPathException catch (e) {
+      return 'Error: ${e.message}';
     }
-
-    if (path.split('/').any((s) => s.startsWith('.'))) {
-      return 'Error: No hidden files or directories allowed';
-    }
-
-    final filePath = getAbsolutePath(path);
-    if (!isAllowedPath(allowedPaths, filePath)) {
-      return 'Error: Not allowed for: $path';
-    }
-
-    final file = File(filePath);
     if (!await file.exists()) {
       return 'Error: File not found: $path';
     }

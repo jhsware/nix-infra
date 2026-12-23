@@ -12,6 +12,7 @@ import 'mcp_server/system_stats.dart';
 import 'mcp_server/file_upload.dart';
 import 'mcp_server/cscli.dart';
 import 'mcp_server/server_keys.dart';
+import 'mcp_server/utils/remote_path.dart';
 import 'package:nix_infra/helpers.dart';
 
 void main(List<String> arguments) async {
@@ -43,6 +44,9 @@ void main(List<String> arguments) async {
   // print: --command-timeout=<seconds> and --max-output=<bytes>.
   final commandLimits = commandLimitsOrExit(arguments);
 
+  // The folder on a node that file-upload writes to: --upload-root=<path>.
+  final uploadRoot = uploadRootOrExit(arguments);
+
   late final Directory workingDir;
   try {
     workingDir =
@@ -63,6 +67,12 @@ void main(List<String> arguments) async {
   // SSH_KEY, or a key map (SSH_KEY_MAP_PATH) with SSH_AUTH_SOCK.
   final keys = mcpKeySettingsOrExit(env, workingDir);
   final sshKeyName = keys.sshKeyName;
+
+  // The file tools refuse these files under any name.
+  final refusedFiles = [
+    envFilePath(dotEnvFile, workingDir),
+    ?keys.keyMapPath,
+  ];
 
   // Use ProviderFactory to create the appropriate provider
   late final InfrastructureProvider provider;
@@ -171,6 +181,7 @@ void main(List<String> arguments) async {
       "${workingDir.absolute.path}/configuration.nix",
       "${workingDir.absolute.path}/flake.nix",
     ],
+    refusedFiles: refusedFiles,
   );
 
   server.tool(
@@ -204,12 +215,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    uploadRoot: uploadRoot,
+    refusedFiles: refusedFiles,
   );
 
   server.tool(
     "file-upload",
-    description: FileUpload.description,
-    inputSchemaProperties: FileUpload.inputSchemaProperties,
+    description: fileUpload.description,
+    inputSchemaProperties: fileUpload.inputSchemaProperties,
     callback: fileUpload.callback,
   );
 

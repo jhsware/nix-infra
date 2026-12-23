@@ -1,6 +1,7 @@
+import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 
 import 'nar.dart';
 
@@ -9,6 +10,49 @@ import 'nar.dart';
 enum ArchiveType {
   tarGz,
   zip,
+}
+
+/// The content of an archive is larger than allowed.
+class ArchiveTooLargeException implements Exception {
+  const ArchiveTooLargeException();
+
+  @override
+  String toString() => 'The unpacked archive is too large';
+}
+
+/// Stops the decoder that writes to it once there is too much.
+class _LimitedFileOutput extends OutputFileStream {
+  _LimitedFileOutput(String path, this._max)
+      : super.withFileHandle(FileHandle(path, mode: FileAccess.write));
+
+  final int _max;
+
+  void check() {
+    if (length > _max) throw const ArchiveTooLargeException();
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    super.writeBytes(bytes, length: length);
+    check();
+  }
+}
+
+/// [_LimitedFileOutput] in memory.
+class _LimitedMemoryOutput extends OutputMemoryStream {
+  _LimitedMemoryOutput(this._max);
+
+  final int _max;
+
+  void check() {
+    if (length > _max) throw const ArchiveTooLargeException();
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    super.writeBytes(bytes, length: length);
+    check();
+  }
 }
 
 /// Unpacks archive bytes into a [NarNode] tree suitable for NAR serialization.
@@ -57,9 +101,57 @@ class ArchiveUnpacker {
     throw ArgumentError('Cannot detect archive type from URL: $url');
   }
 
+  /// Gives the tree of [unpack] for the archive in [file] to [use], and
+  /// returns its result. The contents of the files are read when [use] asks
+  /// for them, so the tree works only inside [use].
+  ///
+  /// [scratchFile] gets the unpacked tar of a [ArchiveType.tarGz]; the caller
+  /// removes it.
+  ///
+  /// Throws an [ArchiveTooLargeException] when the unpacked content is larger
+  /// than [maxUnpackedBytes]: a small archive can hold a very large one.
+  static T unpackFile<T>(
+      File file, ArchiveType type, T Function(NarNode tree) use,
+      {required File scratchFile, required int maxUnpackedBytes}) {
+    var source = file;
+    if (type == ArchiveType.tarGz) {
+      final input = InputFileStream(file.path);
+      final output = _LimitedFileOutput(scratchFile.path, maxUnpackedBytes);
+      try {
+        GZipDecoder().decodeStream(input, output);
+        output.check();
+      } finally {
+        input.closeSync();
+        output.closeSync();
+      }
+      source = scratchFile;
+    }
+
+    final input = InputFileStream(source.path);
+    try {
+      final archive = switch (type) {
+        ArchiveType.tarGz => TarDecoder().decodeStream(input),
+        ArchiveType.zip => ZipDecoder().decodeStream(input),
+      };
+      var unpacked = 0; // Of all files that were read, each time.
+      return use(_buildTree(archive, (entry) {
+        final output = _LimitedMemoryOutput(maxUnpackedBytes - unpacked);
+        entry.writeContent(output);
+        output.check();
+        unpacked += output.length;
+        return output.getBytes();
+      }));
+    } finally {
+      input.closeSync();
+    }
+  }
+
   /// Builds a [NarNode] tree from archive entries, stripping the top-level
   /// directory if it is the only entry (matching nix-prefetch-url --unpack behavior).
-  static NarNode _buildTree(Archive archive) {
+  ///
+  /// With [read] the contents of a file are read when they are needed.
+  static NarNode _buildTree(Archive archive,
+      [Uint8List Function(ArchiveFile entry)? read]) {
     // Build an in-memory directory tree
     final root = NarDirectory.empty();
 
@@ -86,12 +178,13 @@ class ArchiveUnpacker {
           current.entries[fileName] = NarSymlink(target);
         } else {
           // Regular file
-          final contents = entry.content as List<int>;
           final isExecutable = _isExecutable(entry.mode);
-          current.entries[fileName] = NarFile(
-            Uint8List.fromList(contents),
-            executable: isExecutable,
-          );
+          current.entries[fileName] = read != null
+              ? NarFile.lazy(() => read(entry), executable: isExecutable)
+              : NarFile(
+                  Uint8List.fromList(entry.content as List<int>),
+                  executable: isExecutable,
+                );
         }
 
       } else if (entry.isDirectory) {

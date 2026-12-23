@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:test/test.dart';
@@ -220,6 +221,65 @@ void main() {
         final hash1 = NixHash.sha256NarNix32(makeArchive('content A'));
         final hash2 = NixHash.sha256NarNix32(makeArchive('content B'));
         expect(hash1, isNot(equals(hash2)));
+      });
+    });
+
+    group('NAR hash of an archive in a file', () {
+      late Directory dir;
+      setUp(() => dir = Directory.systemTemp.createTempSync('nix_infra_nar_'));
+      tearDown(() => dir.deleteSync(recursive: true));
+
+      Archive makeArchive() => Archive()
+        ..addFile(ArchiveFile.bytes('repo/README.md', utf8.encode('# Hi')))
+        ..addFile(ArchiveFile.bytes('repo/empty', const []))
+        ..addFile(ArchiveFile.bytes('repo/b/big', Uint8List(300000)))
+        ..addFile(ArchiveFile.bytes('repo/b/run', utf8.encode('#!/bin/sh'))
+          ..mode = 0x1ed);
+
+      Map<String, String> hashFile(Uint8List bytes, ArchiveType type,
+              {int max = 1 << 20}) =>
+          NixHash.sha256UnpackFile(
+              File('${dir.path}/archive')..writeAsBytesSync(bytes), type,
+              scratchFile: File('${dir.path}/archive.tar'),
+              maxUnpackedBytes: max);
+
+      for (final (type, make, url) in [
+        (ArchiveType.tarGz, _makeTarGz, 'a.tar.gz'),
+        (ArchiveType.zip, _makeZip, 'a.zip'),
+      ]) {
+        test('is the hash of the bytes: $url', () {
+          final bytes = make(makeArchive());
+          expect(hashFile(bytes, type),
+              NixHash.sha256UnpackAll(bytes, url: url));
+        });
+
+        test('stops at the limit: $url', () {
+          expect(() => hashFile(make(makeArchive()), type, max: 250000),
+              throwsA(isA<ArchiveTooLargeException>()));
+        });
+      }
+
+      test('counts all files of a zip together', () {
+        final archive = Archive();
+        for (var i = 0; i < 10; i++) {
+          archive.addFile(ArchiveFile.bytes('repo/$i', Uint8List(1000)));
+        }
+        final bytes = _makeZip(archive);
+        expect(hashFile(bytes, ArchiveType.zip, max: 10000), hasLength(3));
+        expect(() => hashFile(bytes, ArchiveType.zip, max: 9999),
+            throwsA(isA<ArchiveTooLargeException>()));
+      });
+
+      test('reads the contents again when they are needed again', () {
+        final file = File('${dir.path}/archive')
+          ..writeAsBytesSync(_makeTarGz(makeArchive()));
+        final hashes = ArchiveUnpacker.unpackFile(
+            file,
+            ArchiveType.tarGz,
+            (tree) => [NixHash.sha256NarHex(tree), NixHash.sha256NarHex(tree)],
+            scratchFile: File('${dir.path}/archive.tar'),
+            maxUnpackedBytes: 1 << 20);
+        expect(hashes.first, hashes.last);
       });
     });
   });

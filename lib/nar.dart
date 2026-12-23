@@ -13,10 +13,21 @@ sealed class NarNode {
 
 /// A regular file in the NAR tree.
 class NarFile extends NarNode {
-  final Uint8List contents;
+  final Uint8List? _contents;
+  final Uint8List Function()? _read;
   final bool executable;
 
-  const NarFile(this.contents, {this.executable = false});
+  const NarFile(Uint8List contents, {this.executable = false})
+      : _contents = contents,
+        _read = null;
+
+  /// A file whose contents [read] gives each time they are needed, so that a
+  /// tree does not hold all of them in memory.
+  const NarFile.lazy(Uint8List Function() read, {this.executable = false})
+      : _contents = null,
+        _read = read;
+
+  Uint8List get contents => _contents ?? _read!();
 }
 
 /// A directory in the NAR tree.
@@ -56,17 +67,23 @@ class NarSerializer {
   /// Returns the complete NAR binary representation that can be hashed
   /// to produce the same result as `nix-prefetch-url --unpack`.
   static Uint8List serialize(NarNode root) {
-    final writer = _NarWriter();
+    final buffer = BytesBuilder(copy: false);
+    write(root, buffer.add);
+    return buffer.toBytes();
+  }
+
+  /// Gives the bytes of [serialize] to [add], in parts.
+  static void write(NarNode root, void Function(List<int> bytes) add) {
+    final writer = _NarWriter(add);
     writer._writeStr('nix-archive-1');
     writer._serializeNode(root);
-    return writer._toBytes();
   }
 }
 
 class _NarWriter {
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
+  _NarWriter(this._add);
 
-  Uint8List _toBytes() => _buffer.toBytes();
+  final void Function(List<int> bytes) _add;
 
   /// Writes a NAR-encoded string: 8-byte LE length + content + padding.
   void _writeStr(String s) {
@@ -84,15 +101,15 @@ class _NarWriter {
     lenBytes[2] = (len >> 16) & 0xff;
     lenBytes[3] = (len >> 24) & 0xff;
     // bytes[4..7] stay 0 for lengths < 4GB (which is always the case)
-    _buffer.add(lenBytes);
+    _add(lenBytes);
 
     // Write content
-    _buffer.add(bytes);
+    _add(bytes);
 
     // Pad to 8-byte boundary
     final padding = (8 - (len % 8)) % 8;
     if (padding > 0) {
-      _buffer.add(Uint8List(padding));
+      _add(Uint8List(padding));
     }
   }
 

@@ -6,6 +6,7 @@ import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/known_hosts.dart';
+import 'package:nix_infra/nixos_infect.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -126,41 +127,45 @@ Future<void> forgetOldHostKeys(
 /// The script that installs NixOS on [node] with nixos-infect, and reboots
 /// it when every step worked (not with [debug]).
 ///
-/// [mutation] is the name of a script in the folder `mutations` of
-/// nixos-infect. [infectProvider] is the `PROVIDER` for nixos-infect.
+/// [infect] is the version of nixos-infect, or a mutation of it.
+/// [infectProvider] is the `PROVIDER` for nixos-infect.
 ///
-/// The script stops before the reboot when a step fails. A failed node is
-/// not rebooted and stays reachable over SSH. Sentinels in the output:
+/// The script downloads [infect] and the Nix installer and compares their
+/// SHA-256 before it changes anything on the node. It stops before the reboot
+/// when a step fails. A failed node is not rebooted and stays reachable over
+/// SSH. Sentinels in the output:
 /// - `NIX_INFRA_FACT <node>`: boot facts (EFI/BIOS, disks, efibootmgr)
 /// - `NIX_INFRA_FAIL <node>`: a step failed, the node was not rebooted
 /// - `NIX_INFRA_OK <node>`: all checks passed, reboot follows
 String buildInstallScript(
   ClusterNode node, {
   required String nixVersion,
-  String? mutation,
+  InfectSource infect = InfectSource.pinned,
   String? infectProvider,
   bool debug = false,
 }) {
-  final muteUnlessDebug = debug ? '' : '2>/dev/null';
+  final muteUnlessDebug = debug ? '' : ' 2>/dev/null';
   final rebootCommand = debug
       ? "echo 'When --debug is set you are required to reboot the server manually.'"
       : 'reboot';
-  final script = mutation != null
-      ? 'refs/heads/ki-dev/mutations/$mutation'
-      : 'refs/heads/master/nixos-infect';
-  final url = shellQuote(
-      'https://raw.githubusercontent.com/jhsware/nixos-infect/$script',
-      what: 'mutation');
+  final mutation = infect.mutation;
   final infectEnv = [
     if (infectProvider != null)
       'PROVIDER=${shellQuote(infectProvider, what: 'provider')}',
-    'NO_DAEMON=true',
-    if (mutation == null) 'NO_REBOOT=true',
+    r'NIX_INSTALL_URL="file://$INFECT_DIR/nix-install"',
+    if (mutation == null)
+      'NO_REBOOT=true'
+    else
+      // A mutation downloads nixos-infect itself, by default from a branch,
+      // and does not check it. The commit of the mutation names its content.
+      'NIXOS_INFECT_URL=${shellQuote(infectScriptUrl(infect.commit))}',
     r'NIX_CHANNEL="$CHANNEL"',
   ].join(' ');
-  final bash = mutation != null ? 'bash -s -- --apply' : 'bash -x';
-  final installCommand =
-      'curl -fsS $url | $infectEnv $bash $muteUnlessDebug';
+  // Without /dev/null the script would read the rest of the install script,
+  // which is the standard input of the shell.
+  final installCommand = mutation == null
+      ? '$infectEnv bash -x "\$INFECT_DIR/nixos-infect" </dev/null$muteUnlessDebug'
+      : '$infectEnv bash "\$INFECT_DIR/nixos-infect" --apply </dev/null$muteUnlessDebug';
 
   return """#!/usr/bin/env bash
 set -euo pipefail
@@ -176,6 +181,13 @@ if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
     printf 'NIX_INFRA_FACT %s: efi %s\\n' "\$NODE" "\$line"
   done || true
 fi
+
+# Nothing on the node is changed before both scripts are here and checked
+${fetchCheckedFunction()}
+INFECT_DIR=\$(mktemp -d) || { echo "NIX_INFRA_FAIL \$NODE: could not make a temporary folder"; exit 1; }
+trap 'rm -rf "\$INFECT_DIR"' EXIT
+reason=\$(fetch_checked nixos-infect ${shellQuote(infect.url)} ${infect.sha256} "\$INFECT_DIR/nixos-infect") || { echo "NIX_INFRA_FAIL \$NODE: \$reason"; exit 1; }
+reason=\$(fetch_checked 'the Nix installer' ${shellQuote(nixInstallerUrl(pinnedNixInstallerVersion))} $pinnedNixInstallerSha256 "\$INFECT_DIR/nix-install") || { echo "NIX_INFRA_FAIL \$NODE: \$reason"; exit 1; }
 
 echo "mute=on"
 $installCommand || { echo "NIX_INFRA_FAIL \$NODE: nixos-infect exited with an error"; exit 1; }
@@ -210,12 +222,17 @@ $rebootCommand
 """;
 }
 
+/// Installs NixOS on [nodes] with the script [infect], and reboots them.
+///
+/// Prints an error for a node where the install fails. When a script that
+/// was downloaded on a node is not the expected one, throws an
+/// [InfectHashException] after the other nodes are finished: do not retry.
 Future<void> installNixos(
   Directory workingDir,
   Iterable<ClusterNode> nodes, {
   required String nixVersion,
   required String sshKeyName,
-  String? mutation,
+  InfectSource infect = InfectSource.pinned,
   InfrastructureProvider? provider,
   bool debug = true,
 }) async {
@@ -236,6 +253,7 @@ Future<void> installNixos(
           : null;
 
   final failedNodes = <String>{};
+  final wrongHashNodes = <String>[];
 
   final installNixos = nodes.map((node) async {
     final progressBarId = <String, int?>{"current": null};
@@ -245,7 +263,7 @@ Future<void> installNixos(
 
     final installScript = buildInstallScript(node,
         nixVersion: nixVersion,
-        mutation: mutation,
+        infect: infect,
         infectProvider: infectProvider(node),
         debug: debug);
     final authorizedKey = await publicKeyOf(workingDir, node);
@@ -326,6 +344,7 @@ Future<void> installNixos(
     }
 
     final out = nodeOutput.toString();
+    if (hasWrongHash(out)) wrongHashNodes.add(node.name);
     if (out.contains('NIX_INFRA_FAIL') || !out.contains('NIX_INFRA_OK')) {
       failedNodes.add(node.name);
       echo('ERROR! Install did not complete on ${node.name}. '
@@ -342,13 +361,19 @@ Future<void> installNixos(
     echo('WARN! Install failed on: ${failedNodes.join(', ')}. '
         'These nodes were not rebooted and are still reachable over SSH.');
   }
-  if (okNodes.isEmpty) return;
+  if (okNodes.isNotEmpty) await _rebuildAfterReboot(workingDir, okNodes);
+  if (wrongHashNodes.isNotEmpty) throw InfectHashException(wrongHashNodes);
+}
 
+/// Waits until [nodes] are back from the reboot into NixOS, and applies the
+/// configuration.
+Future<void> _rebuildAfterReboot(
+    Directory workingDir, List<ClusterNode> nodes) async {
   await Future.delayed(const Duration(seconds: 5));
 
-  await waitForSsh(okNodes);
+  await waitForSsh(nodes);
 
-  final rebuildWaiters = okNodes.map((node) async {
+  final rebuildWaiters = nodes.map((node) async {
     try {
       await runSsh(
           workingDir, node, 'nixos-rebuild switch --fast 2>/dev/null',

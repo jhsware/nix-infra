@@ -313,7 +313,7 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
   ),
   (
     'lib/provision.dart',
-    'installNixos',
+    '_rebuildAfterReboot',
     r"runSsh(workingDir, node, 'nixos-rebuild switch --fast 2>/dev/null')",
     _fixed,
   ),

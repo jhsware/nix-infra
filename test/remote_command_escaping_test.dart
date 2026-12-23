@@ -8,12 +8,16 @@
 @TestOn('mac-os || linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:nix_infra/action_script.dart';
 import 'package:nix_infra/cluster_node.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/nixos_infect.dart';
 import 'package:nix_infra/provision.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/types.dart';
@@ -157,11 +161,18 @@ void main() {
         expect(Directory(folder).existsSync(), isFalse);
       });
 
+      // Without a mutation: with one in nixos_infect_test.dart.
       test('in the install script', () {
         String local(String name) => path.join(dir.path, name);
+        const infect = 'echo "infect <\$NIX_CHANNEL> <\$PROVIDER>"\n';
+        final infectSha256 = sha256.convert(utf8.encode(infect)).toString();
+        // Answers every download with the same script.
         writeScript(path.join(bin, 'curl'),
-            'printf "%s\\n" "\$@" >curl-args\n'
-            'echo \'echo "infect <\$NIX_CHANNEL> <\$PROVIDER>"\'');
+            'while [ "\$1" != -o ]; do shift; done\n'
+            "printf '%s\\n' ${shellQuote(infect.trim())} >\"\$2\"");
+        if (Platform.isMacOS) {
+          writeScript(path.join(bin, 'sha256sum'), 'exec shasum -a 256 "\$@"');
+        }
         writeScript(path.join(bin, 'lsblk'), 'echo sda 10G disk');
         writeScript(path.join(bin, 'efibootmgr'), r"echo 'Boot0001 a/b & \1'");
         writeScript(path.join(bin, 'sleep'), '');
@@ -179,8 +190,9 @@ void main() {
 
         final script = buildInstallScript(_node(value),
                 nixVersion: value,
-                mutation: value,
+                infect: InfectSource(commit: 'a' * 40, sha256: infectSha256),
                 infectProvider: 'hetznercloud')
+            .replaceAll(pinnedNixInstallerSha256, infectSha256)
             .replaceAll('/sys/firmware/efi', local('efi'))
             .replaceAll('/nix/var/nix/profiles/system', local('system'))
             .replaceAll('/etc/nixos', local('etc'))
@@ -197,24 +209,10 @@ void main() {
           'NIX_INFRA_OK $value',
           'reboot',
         ]);
-        expect(
-            File(local('curl-args')).readAsLinesSync().last,
-            'https://raw.githubusercontent.com/jhsware/nixos-infect/'
-            'refs/heads/ki-dev/mutations/$value');
         expect(File(local('etc/configuration.nix')).existsSync(), isTrue);
       });
     });
   }
-
-  test('the install script without a mutation and without a provider', () {
-    final script = buildInstallScript(_node('web-1'), nixVersion: '26.05');
-    expect(
-        script,
-        contains("curl -fsS 'https://raw.githubusercontent.com/jhsware/"
-            "nixos-infect/refs/heads/master/nixos-infect' | NO_DAEMON=true "
-            'NO_REBOOT=true NIX_CHANNEL="\$CHANNEL" bash -x 2>/dev/null ||'));
-    expect(script, contains("\nNODE='web-1'\nCHANNEL='nixos-26.05'\n"));
-  });
 
   test('an address that is not an address is refused', () {
     final node = ClusterNode('n', '192.0.2.1;id', 1, 'test-key');

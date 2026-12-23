@@ -3,6 +3,7 @@ import 'package:args/command_runner.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/nixos_infect.dart';
 import 'package:nix_infra/nixos_upgrade.dart';
 import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/provision.dart';
@@ -74,11 +75,37 @@ class ProvisionCommand extends Command {
       ..addOption('machine-type')
       ..addOption('location')
       ..addOption('placement-group')
-      ..addOption('mutation');
+      ..addOption('mutation',
+          valueHelp: 'name',
+          help: 'For development: install with a script from the folder '
+              'mutations of nixos-infect. Needs --infect-commit and '
+              '--infect-sha256')
+      ..addOption('infect-commit',
+          valueHelp: '40 hex characters',
+          help: 'For development: use this commit of jhsware/nixos-infect '
+              'instead of the one that this release pins')
+      ..addOption('infect-sha256',
+          valueHelp: '64 hex characters',
+          help: 'The SHA-256 of the script at --infect-commit');
+  }
+
+  /// The script that installs NixOS, from the options.
+  InfectSource _infectSource() {
+    try {
+      return InfectSource.fromOptions(
+          commit: argResults!['infect-commit'],
+          sha256: argResults!['infect-sha256'],
+          mutation: argResults!['mutation']);
+    } on FormatException catch (e) {
+      usageException(e.message);
+    }
   }
 
   @override
   void run() async {
+    // First, so that a typing error does not leave a server behind.
+    final infect = _infectSource();
+
     final workingDir =
         await getWorkingDirectory(parent?.argResults!['working-dir']);
     final env = await loadEnv(parent?.argResults!['env'], workingDir);
@@ -92,7 +119,6 @@ class ProvisionCommand extends Command {
     final String machineType = argResults!['machine-type'];
     final String? placementGroup = argResults!['placement-group'];
     final String nixOsVersion = argResults!['nixos-version'];
-    final String? mutation = argResults!['mutation'];
 
     final provider = await getProvider(workingDir, env, sshKeyName);
 
@@ -123,19 +149,22 @@ class ProvisionCommand extends Command {
     await waitForSsh(provisioningServers);
 
     echo('Converting to NixOS... $nixOsVersion');
+    echo('Using $infect');
+    // Throws when a downloaded script is not the expected one: the retries
+    // below would download the same file.
     await installNixos(
       workingDir,
       provisioningServers,
       nixVersion: nixOsVersion,
       sshKeyName: sshKeyName,
       debug: debug,
-      mutation: mutation,
+      infect: infect,
       provider: provider,
     );
     echo('Done!');
 
     // Early return because we need to manually reboot customised installs for now
-    if (mutation != null) {
+    if (infect.mutation != null) {
       return;
     }
 
@@ -181,6 +210,7 @@ class ProvisionCommand extends Command {
         nixVersion: nixOsVersion,
         sshKeyName: sshKeyName,
         debug: debug,
+        infect: infect,
         provider: provider,
       );
       failedConversions = await getServersWithoutNixos(

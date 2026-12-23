@@ -346,6 +346,12 @@ Future<String> runCommandOverSsh(
             connectTimeout: connectTimeout, port: port))
         .output;
 
+/// The form of [runCommandOverSsh]: runs a command on a node and returns its
+/// output. A test passes a function that records what would be sent.
+typedef RemoteCommandRunner = Future<String> Function(
+    Directory workingDir, ClusterNode node, String cmd,
+    {Duration? connectTimeout});
+
 /// Runs [cmd] on [node] over SSH and returns its output and exit status.
 ///
 /// A command that fails does not throw: check [SshCommandResult.succeeded].

@@ -1,9 +1,8 @@
 import 'package:mcp_dart/mcp_dart.dart';
-import 'package:nix_infra/ssh.dart';
-import 'mcp_tool.dart';
+import 'node_command_tool.dart';
 import 'utils/cscli_command_parser.dart';
 
-class Cscli extends McpTool {
+class Cscli extends NodeCommandTool {
   static const description =
       'Query CrowdSec state and information (read-only commands only). '
       'Uses cscli to inspect decisions, alerts, metrics, bouncers, machines, '
@@ -31,7 +30,8 @@ class Cscli extends McpTool {
     'options': {
       'type': 'string',
       'description':
-          'Additional options for the cscli call (e.g., --output json, --limit 50, --since 2024-01-01)',
+          'Additional options for the cscli call (e.g., --output json, --limit 50, --since 24h), '
+              'and arguments such as an alert id',
     },
   };
 
@@ -40,70 +40,21 @@ class Cscli extends McpTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.runRemote,
   });
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
-    final target = args!['target'];
-    final command = args['command'] as String?;
-    final subcommand = args['subcommand'] as String?;
-    final options = args['options'] as String?;
-
-    // Build the command parts for validation
-    final cmdParts = <String>[];
-
-    if (command != null && command.isNotEmpty) {
-      cmdParts.add(command);
+    final validation = CscliCommandParser.validate(joinFields([
+      args?['command'] as String?,
+      args?['subcommand'] as String?,
+      args?['options'] as String?,
+    ]));
+    final parsed = validation.parsedCommand;
+    if (parsed == null) {
+      return errorResult('Command not allowed - ${validation.reason}');
     }
-    if (subcommand != null && subcommand.isNotEmpty) {
-      cmdParts.add(subcommand);
-    }
-    if (options != null && options.isNotEmpty) {
-      cmdParts.add(options);
-    }
-
-    // Validate the command using the parser
-    final cmdString = cmdParts.join(' ');
-    final validation = CscliCommandParser.validate(cmdString);
-
-    if (!validation.isAllowed) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-            text: 'Error: Command not allowed - ${validation.reason}',
-          ),
-        ],
-        isError: true,
-      );
-    }
-
-    // Build the actual command (cscli typically needs sudo)
-    final cmd = ['sudo', 'cscli'];
-
-    if (command != null && command.isNotEmpty) {
-      cmd.add(command);
-    }
-    if (subcommand != null && subcommand.isNotEmpty) {
-      cmd.add(subcommand);
-    }
-    if (options != null && options.isNotEmpty) {
-      cmd.add(options);
-    }
-
-    final tmpTargets = target.split(',');
-    final nodes = await provider.getServers(only: tmpTargets);
-
-    final Iterable<Future<String>> futures = nodes.toList().map((node) =>
-        runCommandOverSsh(workingDir, node, cmd.join(' '),
-            connectTimeout: sshConnectTimeout));
-    final result = (await Future.wait(futures)).join('\n');
-
-    return CallToolResult.fromContent(
-      content: [
-        TextContent(
-          text: result,
-        ),
-      ],
-    );
+    return runOnTargets(
+        args?['target'], CscliCommandParser.buildCommand(parsed));
   }
 }

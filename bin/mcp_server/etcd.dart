@@ -1,23 +1,27 @@
 import 'package:mcp_dart/mcp_dart.dart';
 import '../commands/etcd.dart';
-import 'mcp_tool.dart';
+import 'node_command_tool.dart';
 import 'utils/etcd_command_parser.dart';
 
-class ControlPlaneEtcd extends McpTool {
+class ControlPlaneEtcd extends NodeCommandTool {
   static const description =
       'Query the etcd backend of the cluster control plane (read-only operations only).';
+
+  static const _defaultTarget = 'etcd001';
 
   static const Map<String, dynamic> inputSchemaProperties = {
     'target': {
       'type': 'string',
       'description': 'Control node to connect to.',
-      'default': 'etcd001',
+      'default': _defaultTarget,
     },
     'query': {
       'type': 'string',
       'description': 'Run etcd queries using v3 API. Only read-only commands are allowed: '
-          'get, watch, member list, endpoint health/status/hashkv, alarm list, '
-          'user get/list, role get/list, check perf/datascale, version'
+          'get, member list, endpoint health/status/hashkv, alarm list, '
+          'user get/list, role get/list, version. '
+          'The connection options (--endpoints, --cacert, --user, ...) are set '
+          'by nix-infra and not allowed.'
     },
   };
 
@@ -26,61 +30,34 @@ class ControlPlaneEtcd extends McpTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.runRemote,
   });
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
-    final target = args!['target'];
-    final query = args['query'] as String?;
-
+    final query = args?['query'] as String?;
     if (query == null || query.trim().isEmpty) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-            text: 'Error: No query provided',
-          ),
-        ],
-        isError: true,
-      );
+      return errorResult('No query provided');
     }
 
-    // Validate the command using the parser
     final validation = EtcdCommandParser.validate(query);
-    
-    if (!validation.isAllowed) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-            text: 'Error: Command not allowed - ${validation.reason}',
-          ),
-        ],
-        isError: true,
-      );
+    final parsed = validation.parsedCommand;
+    if (parsed == null) {
+      return errorResult('Command not allowed - ${validation.reason}');
     }
 
-    final nodes = await provider.getServers(only: [target]);
-    
+    final names = targetNames(args?['target'] ?? _defaultTarget);
+    if (names.length != 1) {
+      return errorResult('Name one control node as target');
+    }
+    final nodes = await provider.getServers(only: names);
     if (nodes.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-            text: 'Error: Target node "$target" not found',
-          ),
-        ],
-        isError: true,
-      );
+      return errorResult('Target node "${names.single}" not found');
     }
 
-    final outp = await runEtcdCtlCommand(workingDir, query, nodes.first,
-        connectTimeout: sshConnectTimeout);
-    final result = outp.toList().join('\n');
-
-    return CallToolResult.fromContent(
-      content: [
-        TextContent(
-          text: result,
-        ),
-      ],
-    );
+    final outp = await runEtcdCtlCommand(
+        workingDir, EtcdCommandParser.buildCommand(parsed), nodes.first,
+        connectTimeout: sshConnectTimeout, runRemote: runRemote);
+    return textResult(outp.join('\n'));
   }
 }

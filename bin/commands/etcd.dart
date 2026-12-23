@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:dotenv/dotenv.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -9,20 +10,23 @@ import './shared.dart';
 import './utils.dart';
 
 
-/// Runs `etcdctl [cmd]` on [node]. [connectTimeout] is passed on to
-/// [runCommandOverSsh] (the MCP tool `etcd` passes `--ssh-timeout`).
+/// Runs `etcdctl` with the arguments [args] on [node]; each argument is
+/// quoted. [connectTimeout] is passed on to [runRemote] (the MCP tool `etcd`
+/// passes `--ssh-timeout`).
 Future<Iterable<String>> runEtcdCtlCommand(
-    Directory workingDir, String cmd, ClusterNode node,
-    {Duration? connectTimeout}) async {
+    Directory workingDir, List<String> args, ClusterNode node,
+    {Duration? connectTimeout,
+    RemoteCommandRunner runRemote = runCommandOverSsh}) async {
+  final cert = '/root/certs/${node.name}-client-tls';
   final cmdScript = [
     'export ETCDCTL_DIAL_TIMEOUT=3s',
     'export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem',
-    'export ETCDCTL_CERT=/root/certs/${node.name}-client-tls.cert.pem',
-    'export ETCDCTL_KEY=/root/certs/${node.name}-client-tls.key.pem',
+    'export ETCDCTL_CERT=${shellQuote('$cert.cert.pem')}',
+    'export ETCDCTL_KEY=${shellQuote('$cert.key.pem')}',
     'export ETCDCTL_API=3',
-    'etcdctl $cmd',
+    shellCommand(['etcdctl', ...args]),
   ].join('\n');
-  final inp = await runCommandOverSsh(workingDir, node, cmdScript,
+  final inp = await runRemote(workingDir, node, cmdScript,
       connectTimeout: connectTimeout);
   final tmp = inp.split('\n');
   final outp = tmp.map((str) => '${node.name}: $str');
@@ -80,10 +84,10 @@ class EtcdctlCommand extends Command {
   @override
   void run() async {
     final (:workingDir, :env, :sshKeyName) = await _etcdContext(this);
-    final String? cmd = argResults?.rest.join(' ');
+    final List<String> cmd = argResults!.rest;
     final List<String> targets = argResults!['target'].split(' ');
 
-    if (cmd == null) {
+    if (cmd.isEmpty) {
       echo('ERROR! No command provided');
       exit(2);
     }
@@ -124,7 +128,7 @@ class ListNodesCommand extends Command {
       exit(2);
     }
 
-    final cmd = 'get /cluster/nodes --prefix';
+    final cmd = ['get', '/cluster/nodes', '--prefix'];
     final outp = await runEtcdCtlCommand(workingDir, cmd, ctrlNodes.first);
     echo(outp.join('\n'));
   }
@@ -153,7 +157,7 @@ class ListServicesCommand extends Command {
       exit(2);
     }
 
-    final cmd = 'get /cluster/services --prefix';
+    final cmd = ['get', '/cluster/services', '--prefix'];
     final outp = await runEtcdCtlCommand(workingDir, cmd, ctrlNodes.first);
     echo(outp.join('\n'));
   }
@@ -182,7 +186,7 @@ class ListBackendsCommand extends Command {
       exit(2);
     }
 
-    final cmd = 'get /cluster/backends --prefix';
+    final cmd = ['get', '/cluster/backends', '--prefix'];
     final outp = await runEtcdCtlCommand(workingDir, cmd, ctrlNodes.first);
     echo(outp.join('\n'));
   }
@@ -211,7 +215,7 @@ class ListFrontendsCommand extends Command {
       exit(2);
     }
 
-    final cmd = 'get /cluster/frontends --prefix';
+    final cmd = ['get', '/cluster/frontends', '--prefix'];
     final outp = await runEtcdCtlCommand(workingDir, cmd, ctrlNodes.first);
     echo(outp.join('\n'));
   }
@@ -240,7 +244,7 @@ class ShowNetworkCommand extends Command {
       exit(2);
     }
 
-    final cmd = 'get /coreos.com --prefix';
+    final cmd = ['get', '/coreos.com', '--prefix'];
     final outp = await runEtcdCtlCommand(workingDir, cmd, ctrlNodes.first);
     echo(outp.join('\n'));
   }

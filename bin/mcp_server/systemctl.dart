@@ -1,9 +1,8 @@
 import 'package:mcp_dart/mcp_dart.dart';
-import 'package:nix_infra/ssh.dart';
-import 'mcp_tool.dart';
+import 'node_command_tool.dart';
 import 'utils/systemctl_command_parser.dart';
 
-class SystemCtl extends McpTool {
+class SystemCtl extends NodeCommandTool {
   static const description = 'Query systemd unit status and information (read-only commands only).';
 
   static const Map<String, dynamic> inputSchemaProperties = {
@@ -12,7 +11,12 @@ class SystemCtl extends McpTool {
       'description':
           'Single node or comma separated list of nodes to run commands on.',
     },
-    'options': {'type': 'string', 'description': 'Options for systemctl call'},
+    'options': {
+      'type': 'string',
+      'description': 'Options for systemctl call, by their full names, such as '
+          '--type=service --state=failed, -p MainPID or --lines=50. '
+          'Only options that choose what is shown are allowed.'
+    },
     'command': {
       'type': 'string',
       'description': 'Command for systemctl call. Only read-only commands are allowed: '
@@ -31,72 +35,21 @@ class SystemCtl extends McpTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.runRemote,
   });
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
-
-    final target = args!['target'];
-    final options = args['options'] as String?;
-    final command = args['command'] as String?;
-    final units = args['units'] as String?;
-
-    // Build the command parts for validation
-    final cmdParts = <String>[];
-    
-    if (command != null && command.isNotEmpty) {
-      cmdParts.add(command);
+    final validation = SystemctlCommandParser.validate(joinFields([
+      args?['command'] as String?,
+      (args?['units'] as String?)?.replaceAll(',', ' '),
+      args?['options'] as String?,
+    ]));
+    final parsed = validation.parsedCommand;
+    if (parsed == null) {
+      return errorResult('Command not allowed - ${validation.reason}');
     }
-    if (units != null && units.isNotEmpty) {
-      cmdParts.addAll(units.split(',').map((u) => u.trim()).where((u) => u.isNotEmpty));
-    }
-    if (options != null && options.isNotEmpty) {
-      cmdParts.add(options);
-    }
-
-    // Validate the command using the parser
-    final cmdString = cmdParts.join(' ');
-    final validation = SystemctlCommandParser.validate(cmdString);
-    
-    if (!validation.isAllowed) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-            text: 'Error: Command not allowed - ${validation.reason}',
-          ),
-        ],
-        isError: true,
-      );
-    }
-
-    // Build the actual command
-    final cmd = ['systemctl'];
-    
-    if (command != null && command.isNotEmpty) {
-      cmd.add(command);
-    }
-    if (units != null && units.isNotEmpty) {
-      final Iterable<String> tmp = units.split(',').map((u) => u.trim()).where((u) => u.isNotEmpty);
-      cmd.add(tmp.join(' '));
-    }
-    if (options != null && options.isNotEmpty) {
-      cmd.add(options);
-    }
-
-    final tmpTargets = target.split(',');
-    final nodes = await provider.getServers(only: tmpTargets);
-    
-    final Iterable<Future<String>> futures = nodes.toList().map((node) =>
-        runCommandOverSsh(workingDir, node, cmd.join(' '),
-            connectTimeout: sshConnectTimeout));
-    final result = (await Future.wait(futures)).join('\n');
-
-    return CallToolResult.fromContent(
-      content: [
-        TextContent(
-          text: result,
-        ),
-      ],
-    );
+    return runOnTargets(
+        args?['target'], SystemctlCommandParser.buildCommand(parsed));
   }
 }

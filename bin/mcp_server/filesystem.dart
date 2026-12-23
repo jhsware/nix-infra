@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:mcp_dart/mcp_dart.dart';
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
 import 'utils/line_endings.dart';
 import 'utils/project_path.dart';
 
@@ -93,6 +94,8 @@ class FileSystem extends McpTool {
           caseSensitive: caseSensitive,
         );
         break;
+      default:
+        reportError();
     }
 
     return CallToolResult.fromContent(
@@ -113,9 +116,11 @@ class FileSystem extends McpTool {
     try {
       realPath = project.resolve(path);
     } on ProjectPathException catch (e) {
+      e.report();
       return e.message;
     }
     if (!FileSystemEntity.isDirectorySync(realPath)) {
+      reportError();
       return 'Directory not found: $path';
     }
 
@@ -155,6 +160,7 @@ class FileSystem extends McpTool {
     try {
       return await _readWithLineNumbers(path);
     } on ProjectPathException catch (e) {
+      e.report();
       return e.message;
     }
   }
@@ -167,6 +173,7 @@ class FileSystem extends McpTool {
         final content = await _readWithLineNumbers(path);
         outp.addAll(['$path:', content]);
       } on ProjectPathException catch (e) {
+        e.report();
         outp.add(e.message);
       }
     }
@@ -179,7 +186,7 @@ class FileSystem extends McpTool {
   Future<String> _readWithLineNumbers(String path) async {
     final file = File(_project.resolve(path));
     if (!await file.exists()) {
-      throw ProjectPathException('File not found: $path');
+      throw ProjectPathException('File not found: $path', isRefusal: false);
     }
     checkNoPrivateKey(file.path, path);
     return addLineNumbers(normalizeLineEndings(await file.readAsString()));
@@ -207,6 +214,7 @@ class FileSystem extends McpTool {
   }) async {
     // Validate inputs
     if (pattern == null || pattern.isEmpty) {
+      reportError();
       return 'Error: pattern is required for search-text operation';
     }
 
@@ -215,9 +223,11 @@ class FileSystem extends McpTool {
     try {
       dirPath = project.resolve(path);
     } on ProjectPathException catch (e) {
+      e.report();
       return 'Error: ${e.message}';
     }
     if (!FileSystemEntity.isDirectorySync(dirPath)) {
+      reportError();
       return 'Error: Directory not found: $path';
     }
 
@@ -225,6 +235,7 @@ class FileSystem extends McpTool {
     try {
       RegExp(pattern, caseSensitive: caseSensitive);
     } catch (e) {
+      reportError();
       return 'Error: Invalid regex pattern: $e';
     }
 

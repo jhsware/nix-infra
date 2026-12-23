@@ -12,6 +12,7 @@ import 'mcp_server/systemctl.dart';
 import 'mcp_server/system_stats.dart';
 import 'mcp_server/file_upload.dart';
 import 'mcp_server/server_keys.dart';
+import 'mcp_server/utils/call_log.dart';
 import 'mcp_server/utils/remote_path.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/known_hosts.dart';
@@ -50,6 +51,10 @@ void main(List<String> arguments) async {
 
   // The folder on a node that file-upload writes to: --upload-root=<path>.
   final uploadRoot = uploadRootOrExit(arguments);
+
+  // One line for each tool call, on stderr and in the file of
+  // --call-log=<file>.
+  final callLog = callLogOrExit("nix-infra-cluster-mcp", arguments);
 
   late final Directory workingDir;
   try {
@@ -116,7 +121,7 @@ void main(List<String> arguments) async {
     "remote-command",
     description: RemoteCommand.description,
     inputSchemaProperties: RemoteCommand.inputSchemaProperties,
-    callback: remoteCommand.callback,
+    callback: callLog.wrap("remote-command", remoteCommand.callback),
   );
 
   // *** ListAvailableNodes ***
@@ -131,7 +136,7 @@ void main(List<String> arguments) async {
     "list-available-nodes",
     description: ListAvailableNodes.description,
     inputSchemaProperties: ListAvailableNodes.inputSchemaProperties,
-    callback: listClusterNodes.callback,
+    callback: callLog.wrap("list-available-nodes", listClusterNodes.callback),
   );
 
   // *** ControlPlaneEtcd ***
@@ -148,7 +153,7 @@ void main(List<String> arguments) async {
     "etcd",
     description: ControlPlaneEtcd.description,
     inputSchemaProperties: ControlPlaneEtcd.inputSchemaProperties,
-    callback: controlPlaneEtcd.callback,
+    callback: callLog.wrap("etcd", controlPlaneEtcd.callback),
   );
 
   // *** JournalCtl ***
@@ -165,7 +170,7 @@ void main(List<String> arguments) async {
     "journalctl",
     description: JournalCtl.description,
     inputSchemaProperties: JournalCtl.inputSchemaProperties,
-    callback: journalCtl.callback,
+    callback: callLog.wrap("journalctl", journalCtl.callback),
   );
 
   // *** SystemCtl ***
@@ -182,7 +187,7 @@ void main(List<String> arguments) async {
     "systemctl",
     description: SystemCtl.description,
     inputSchemaProperties: SystemCtl.inputSchemaProperties,
-    callback: systemCtl.callback,
+    callback: callLog.wrap("systemctl", systemCtl.callback),
   );
 
   // *** Filesystem ***
@@ -208,7 +213,7 @@ void main(List<String> arguments) async {
     "configuration-files",
     description: FileSystem.description,
     inputSchemaProperties: FileSystem.inputSchemaProperties,
-    callback: filesystem.callback,
+    callback: callLog.wrap("configuration-files", filesystem.callback),
   );
 
   // *** SystemStats ***
@@ -225,7 +230,7 @@ void main(List<String> arguments) async {
     "system-stats",
     description: SystemStats.description,
     inputSchemaProperties: SystemStats.inputSchemaProperties,
-    callback: systemStats.callback,
+    callback: callLog.wrap("system-stats", systemStats.callback),
   );
 
   // *** FileUpload ***
@@ -243,7 +248,7 @@ void main(List<String> arguments) async {
     "file-upload",
     description: fileUpload.description,
     inputSchemaProperties: fileUpload.inputSchemaProperties,
-    callback: fileUpload.callback,
+    callback: callLog.wrap("file-upload", fileUpload.callback),
   );
 
   server.connect(StdioServerTransport());

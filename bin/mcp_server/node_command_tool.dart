@@ -1,6 +1,7 @@
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/ssh.dart';
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
 
 /// An MCP tool that runs one command, built from checked parts, on nodes.
 ///
@@ -60,3 +61,9 @@ CallToolResult errorResult(String message) => CallToolResult.fromContent(
       content: [TextContent(text: 'Error: $message')],
       isError: true,
     );
+
+/// The answer to a command that the rules of its tool refuse.
+CallToolResult notAllowedResult(String? reason) {
+  reportRefusal();
+  return errorResult('Command not allowed - $reason');
+}

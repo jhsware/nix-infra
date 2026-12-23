@@ -1,6 +1,7 @@
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/ssh.dart';
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
 import 'utils/system_stats_commands.dart';
 
 class SystemStats extends McpTool {
@@ -61,6 +62,7 @@ Operations:
     final validation = SystemStatsCommandParser.validate(operation);
     
     if (!validation.isAllowed) {
+      reportRefusal();
       return CallToolResult.fromContent(
         content: [
           TextContent(

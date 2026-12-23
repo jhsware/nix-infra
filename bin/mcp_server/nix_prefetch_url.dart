@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/nix_hash.dart';
 import 'mcp_tool.dart';
+import 'utils/shared.dart';
 
 /// MCP tool for calculating nix-prefetch-url compatible hashes.
 ///
@@ -277,9 +278,6 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
   }
 
   /// Creates error result.
-  CallToolResult _errorResult(String message) {
-    return CallToolResult.fromContent(
-      content: [TextContent(text: jsonEncode({'error': message}))],
-    );
-  }
+  CallToolResult _errorResult(String message) =>
+      callToolProblem(jsonEncode({'error': message}));
 }

@@ -47,7 +47,7 @@ class RemoteCommand extends NodeCommandTool {
     try {
       command = buildRemoteCommand(args?['command'] as String? ?? '');
     } on StrictCommandException catch (e) {
-      return errorResult('Command not allowed - ${e.reason}');
+      return notAllowedResult(e.reason);
     }
     return runOnTargets(args?['target'], command);
   }

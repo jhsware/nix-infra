@@ -6,6 +6,7 @@ import 'mcp_server/server_keys.dart';
 import 'mcp_server/test_environment.dart';
 import 'mcp_server/test_runner.dart';
 import 'mcp_server/nix_prefetch_url.dart';
+import 'mcp_server/utils/call_log.dart';
 import 'package:nix_infra/helpers.dart';
 
 
@@ -18,6 +19,10 @@ void main(List<String> arguments) async {
       projectDir = arg.substring('--project-dir='.length);
     }
   }
+
+  // One line for each tool call, on stderr and in the file of
+  // --call-log=<file>.
+  final callLog = callLogOrExit("nix-infra-dev-mcp", arguments);
 
   late final Directory workingDir;
   try {
@@ -118,7 +123,7 @@ void main(List<String> arguments) async {
     "test-runner",
     description: TestRunner.description,
     inputSchemaProperties: TestRunner.inputSchemaProperties,
-    callback: testRunner.callback,
+    callback: callLog.wrap("test-runner", testRunner.callback),
   );
 
   final testEnvronment = TestEnvironment(
@@ -132,7 +137,7 @@ void main(List<String> arguments) async {
     "test-environment",
     description: TestEnvironment.description,
     inputSchemaProperties: TestEnvironment.inputSchemaProperties,
-    callback: testEnvronment.callback,
+    callback: callLog.wrap("test-environment", testEnvronment.callback),
   );
 
   // *** Nix Prefetch URL ***
@@ -147,7 +152,7 @@ void main(List<String> arguments) async {
     "nix-prefetch-url",
     description: NixPrefetchUrl.description,
     inputSchemaProperties: NixPrefetchUrl.inputSchemaProperties,
-    callback: nixPrefetchUrl.callback,
+    callback: callLog.wrap("nix-prefetch-url", nixPrefetchUrl.callback),
   );
 
   server.connect(StdioServerTransport());

@@ -185,17 +185,17 @@ cancel -- cancel a running session
 
     switch (operation) {
       case 'create':
-        if (error != null) return callToolText(error);
+        if (error != null) return callToolRefusal(error);
         return _startOperation('create', target);
       case 'destroy':
         // Refused even when it is a valid node name: see
         // destroyTakesNoTargetText.
         if (targetArg != null && targetArg != '') {
-          return callToolText(destroyTakesNoTargetText);
+          return callToolRefusal(destroyTakesNoTargetText);
         }
         return _startOperation('destroy', null);
       case 'status':
-        if (error != null) return callToolText(error);
+        if (error != null) return callToolRefusal(error);
         return _startOperation('status', target);
       case 'get_output':
         return _getOutput(sessionId, chunkIndex, maxChunks);
@@ -204,13 +204,7 @@ cancel -- cancel a running session
       case 'cancel':
         return _cancelSession(sessionId);
       default:
-        return CallToolResult.fromContent(
-          content: [
-            TextContent(
-              text: 'No operation specified',
-            ),
-          ],
-        );
+        return callToolProblem('No operation specified');
     }
   }
 
@@ -221,23 +215,15 @@ cancel -- cancel a running session
   /// `TARGET`, never in the command.
   CallToolResult _startOperation(String operation, String? target) {
     if (!workingDir.existsSync()) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-              text: 'Test infrastructure directory not found: ${workingDir.absolute.path}')
-        ],
-      );
+      return callToolProblem('Test infrastructure directory not found: '
+          '${workingDir.absolute.path}');
     }
 
     final runTestsScript =
         File('${workingDir.absolute.path}/__test__/run-tests.sh');
     if (!runTestsScript.existsSync()) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-              text: 'run-tests.sh script not found: ${runTestsScript.path}')
-        ],
-      );
+      return callToolProblem(
+          'run-tests.sh script not found: ${runTestsScript.path}');
     }
 
     // Create session and start collecting output
@@ -275,9 +261,7 @@ cancel -- cancel a running session
   /// Gets output chunks from a session
   CallToolResult _getOutput(String? sessionId, int chunkIndex, int maxChunks) {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -286,9 +270,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     // Get the requested chunk range
@@ -362,9 +344,7 @@ cancel -- cancel a running session
   /// Cancels a running session
   Future<CallToolResult> _cancelSession(String? sessionId) async {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -373,9 +353,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     await _sessionManager.removeSession(sessionId);

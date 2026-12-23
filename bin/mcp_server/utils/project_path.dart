@@ -4,6 +4,8 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
+import 'call_log.dart';
+
 // The rule for a local path that the caller of an MCP tool gives: a path
 // inside the project folder (`--project-dir`, the `workingDir` of the tool),
 // never a path elsewhere on the machine of the MCP server
@@ -55,11 +57,18 @@ const _maxHeaderLength = 100;
 
 final _controlChar = RegExp(r'[\x00-\x1F\x7F]');
 
-/// A local path that the rule refuses. [message] is the short reason.
+/// A local path that cannot be used. [message] is the short reason.
 class ProjectPathException implements Exception {
-  const ProjectPathException(this.message);
+  const ProjectPathException(this.message, {this.isRefusal = true});
 
   final String message;
+
+  /// Whether the rule refuses the path; false when there is nothing to read
+  /// at it.
+  final bool isRefusal;
+
+  /// Notes for the call log how this ends the tool call.
+  void report() => isRefusal ? reportRefusal() : reportError();
 
   @override
   String toString() => message;
@@ -72,7 +81,8 @@ String projectRealPath(Directory projectDir) {
   try {
     return projectDir.absolute.resolveSymbolicLinksSync();
   } on FileSystemException {
-    throw const ProjectPathException('The project folder cannot be read');
+    throw const ProjectPathException('The project folder cannot be read',
+        isRefusal: false);
   }
 }
 
@@ -106,7 +116,8 @@ String checkProjectEntry(String root, String path, String shown,
   final real = _realPath(path, mayBeMissing: mayBeMissing);
   if (real == null) {
     // Missing, a broken symbolic link, or a loop of links.
-    throw ProjectPathException('Local path not found: $shown');
+    throw ProjectPathException('Local path not found: $shown',
+        isRefusal: false);
   }
   if (real == root) return real;
   if (!p.isWithin(root, real)) {
@@ -135,7 +146,7 @@ void checkNoPrivateKey(String real, String shown) {
     holdsKey = _holdsPrivateKey(real);
   } on FileSystemException {
     // The text of the exception holds the real path: not passed on.
-    throw ProjectPathException('Cannot read file: $shown');
+    throw ProjectPathException('Cannot read file: $shown', isRefusal: false);
   }
   if (holdsKey) {
     throw ProjectPathException(
@@ -200,7 +211,7 @@ bool _isOrIsWithin(String folder, String path) =>
 String _checkInput(String input) {
   final path = input.trim();
   if (path.isEmpty) {
-    throw const ProjectPathException('Empty local path');
+    throw const ProjectPathException('Empty local path', isRefusal: false);
   }
   if (_controlChar.hasMatch(path)) {
     throw const ProjectPathException(

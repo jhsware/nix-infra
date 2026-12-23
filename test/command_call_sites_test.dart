@@ -194,6 +194,12 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
     r'shell.run(cmd)',
     '$_passedOn; only tests call it',
   ),
+  (
+    'bin/mcp_server/utils/call_log.dart',
+    'open',
+    r"""Process.runSync('/bin/sh', ['-c', r'umask 077 && : >> "$1" && chmod 600 "$1"', 'sh', file.path])""",
+    '$_fixed; the path is an argument of the script',
+  ),
 
   // The library.
   (

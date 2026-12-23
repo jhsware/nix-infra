@@ -47,9 +47,7 @@ class SystemCtl extends NodeCommandTool {
       args?['options'] as String?,
     ]));
     final parsed = validation.parsedCommand;
-    if (parsed == null) {
-      return errorResult('Command not allowed - ${validation.reason}');
-    }
+    if (parsed == null) return notAllowedResult(validation.reason);
     return runOnTargets(
         args?['target'], SystemctlCommandParser.buildCommand(parsed));
   }

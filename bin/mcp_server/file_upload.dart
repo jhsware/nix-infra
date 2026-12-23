@@ -3,6 +3,7 @@ import 'package:dartssh2/dartssh2.dart' show SftpClient;
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:path/path.dart' as p;
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
 import 'utils/project_path.dart';
 import 'utils/remote_path.dart';
 import 'package:nix_infra/helpers.dart';
@@ -77,8 +78,10 @@ class FileUpload extends McpTool {
       plan = uploadPlan(workingDir, localPath.split(','),
           refusedFiles: refusedFiles);
     } on RemotePathException catch (e) {
+      reportRefusal();
       return _errorResult(e.message);
     } on ProjectPathException catch (e) {
+      e.report();
       return _errorResult(e.message);
     }
 
@@ -119,6 +122,7 @@ class FileUpload extends McpTool {
             '  Files: ${uploadedFiles.join(", ")}');
       } catch (e) {
         failed = true;
+        if (e is RemotePathException) reportRefusal();
         // An error about the key of the machine gives its text of design
         // §7, which names no path (of a key file, the key map or the
         // socket of the agent).
@@ -134,11 +138,14 @@ class FileUpload extends McpTool {
     );
   }
 
-  CallToolResult _errorResult(String message) => CallToolResult.fromContent(
-        content: [
-          TextContent(text: 'ERROR: $message'),
-        ],
-      );
+  CallToolResult _errorResult(String message) {
+    reportError(); // The answer has no isError.
+    return CallToolResult.fromContent(
+      content: [
+        TextContent(text: 'ERROR: $message'),
+      ],
+    );
+  }
 }
 
 /// One step of an upload: a folder to make, or a file to send.
@@ -187,7 +194,7 @@ List<UploadEntry> uploadPlan(Directory projectDir, Iterable<String> inputs,
   final paths =
       inputs.map((i) => i.trim()).where((i) => i.isNotEmpty).toList();
   if (paths.isEmpty) {
-    throw const ProjectPathException('No local path given');
+    throw const ProjectPathException('No local path given', isRefusal: false);
   }
 
   final root = projectRealPath(projectDir);
@@ -288,6 +295,7 @@ List<FileSystemEntity> _entriesOf(_PlanItem item) {
     return Directory(item.real).listSync(followLinks: false);
   } on FileSystemException {
     // The text of the exception holds the real path: not passed on.
-    throw ProjectPathException('Cannot read folder: ${item.shown}');
+    throw ProjectPathException('Cannot read folder: ${item.shown}',
+        isRefusal: false);
   }
 }

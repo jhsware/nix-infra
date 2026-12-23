@@ -178,7 +178,7 @@ cancel -- cancel a running session
 
     if (['run', 'reset'].contains(operation)) {
       if (testName == null || testName.isEmpty) {
-        return callToolText('Missing test-name parameter for $operation');
+        return callToolProblem('Missing test-name parameter for $operation');
       }
     }
 
@@ -194,13 +194,7 @@ cancel -- cancel a running session
       case 'cancel':
         return _cancelSession(sessionId);
       default:
-        return CallToolResult.fromContent(
-          content: [
-            TextContent(
-              text: 'No operation specified',
-            ),
-          ],
-        );
+        return callToolProblem('No operation specified');
     }
   }
 
@@ -212,40 +206,26 @@ cancel -- cancel a running session
   CallToolResult _startOperation(
       String operation, String? testName, Object? targetArg) {
     if (testName == null || testName.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing test-name parameter')],
-      );
+      return callToolProblem('Missing test-name parameter');
     }
 
-    if (testName.contains('/')) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'No "/" allowed')],
-      );
-    }
+    if (testName.contains('/')) return callToolRefusal('No "/" allowed');
 
     // null and '' mean no target: the script uses its own default.
     final (:target, :error) = parseTestTarget(targetArg);
-    if (error != null) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: error)],
-      );
-    }
+    if (error != null) return callToolRefusal(error);
 
     final directory = Directory(getAbsolutePath(workingDir, '__test__/$testName'));
     if (!directory.existsSync()) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-              text: 'Test not found: $testName (${directory.absolute.path})')
-        ],
-      );
+      return callToolProblem(
+          'Test not found: $testName (${directory.absolute.path})');
     }
 
     final String command;
     try {
       command = runTestsCommand(operation, testName);
     } on UnsafeValueException catch (e) {
-      return CallToolResult.fromContent(content: [TextContent(text: '$e')]);
+      return callToolRefusal('$e');
     }
 
     // Create session and start collecting output
@@ -282,9 +262,7 @@ cancel -- cancel a running session
   /// Gets output chunks from a session
   CallToolResult _getOutput(String? sessionId, int chunkIndex, int maxChunks) {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -293,9 +271,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     // Get the requested chunk range
@@ -371,9 +347,7 @@ cancel -- cancel a running session
   /// Cancels a running session
   Future<CallToolResult> _cancelSession(String? sessionId) async {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -382,9 +356,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     await _sessionManager.removeSession(sessionId);

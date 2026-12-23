@@ -19,6 +19,7 @@ class HetznerCloud implements InfrastructureProvider {
   String? _sshKey;
   String? _sshKeyMapPath;
   String? _sshAgentSocket;
+  final http.Client _client;
 
   /// [sshKey] is the name of the SSH key at Hetzner. It may be empty when
   /// the command only connects and [sshKeyMapPath] is set.
@@ -26,11 +27,16 @@ class HetznerCloud implements InfrastructureProvider {
   /// [sshKeyMapPath]: the key map of `SSH_KEY_MAP_PATH` (absolute). Each
   /// listing reads it again and sets the key source of each server;
   /// [sshAgentSocket] (`SSH_AUTH_SOCK`) goes into an agent key source.
+  ///
+  /// [client] sends every request to the Hetzner API (default: a new
+  /// [http.Client]). The provider never closes it.
   HetznerCloud(
       {required String token,
       required String sshKey,
       String? sshKeyMapPath,
-      String? sshAgentSocket}) {
+      String? sshAgentSocket,
+      http.Client? client})
+      : _client = client ?? http.Client() {
     _token = token;
     _sshKey = sshKey;
     _sshKeyMapPath = sshKeyMapPath;
@@ -66,7 +72,7 @@ class HetznerCloud implements InfrastructureProvider {
     while (page > 0) {
       final url = Uri.https(
           hetznerApiHost, '/v1/placement_groups', {'page': page.toString()});
-      final response = await http.get(url, headers: _getHeaders());
+      final response = await _client.get(url, headers: _getHeaders());
       if (response.statusCode > 399) {
         final body = JsonDecoder().convert(response.body);
         throw Exception(body['error']['message']);
@@ -93,7 +99,7 @@ class HetznerCloud implements InfrastructureProvider {
 
   Future<PlacementGroup> createPlacementGroup(String name) async {
     final url = Uri.https(hetznerApiHost, '/v1/placement_groups');
-    final response = await http.post(url,
+    final response = await _client.post(url,
         headers: _getHeaders(),
         body: jsonEncode({
           'name': name,
@@ -112,7 +118,7 @@ class HetznerCloud implements InfrastructureProvider {
 
   Future<void> destroyPlacementGroup(int id) async {
     final url = Uri.https(hetznerApiHost, '/v1/placement_groups', {'id': id});
-    final response = await http.delete(url);
+    final response = await _client.delete(url);
     if (response.statusCode > 399) {
       final body = JsonDecoder().convert(response.body);
       throw Exception(body['error']['message']);
@@ -125,7 +131,7 @@ class HetznerCloud implements InfrastructureProvider {
     List servers = [];
     int totalEntries = -1;
     while (totalEntries == -1 || servers.length < totalEntries) {
-      final response = await http.get(url, headers: _getHeaders());
+      final response = await _client.get(url, headers: _getHeaders());
       final body = JsonDecoder().convert(response.body);
       totalEntries = body['meta']['pagination']['total_entries'];
       servers.addAll(body['servers']);
@@ -178,7 +184,7 @@ class HetznerCloud implements InfrastructureProvider {
   Future<void> createServer(String name, String machineType, String location,
       String sshKeyName, int? placementGroupId) async {
     final url = Uri.https(hetznerApiHost, '/v1/servers');
-    final response = await http.post(
+    final response = await _client.post(
       url,
       headers: _getHeaders(),
       body: jsonEncode({
@@ -213,7 +219,7 @@ class HetznerCloud implements InfrastructureProvider {
   @override
   Future<void> destroyServer(int id) async {
     final url = Uri.https(hetznerApiHost, '/v1/servers/$id');
-    final response = await http.delete(
+    final response = await _client.delete(
       url,
       headers: _getHeaders(),
     );
@@ -287,7 +293,7 @@ class HetznerCloud implements InfrastructureProvider {
   Future<void> addSshKeyToCloudProvider(
       Directory workingDir, String keyName) async {
     final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
-    final response = await http.get(
+    final response = await _client.get(
       url,
       headers: _getHeaders(),
     );
@@ -305,7 +311,7 @@ class HetznerCloud implements InfrastructureProvider {
     if (sshKey == null) {
       final pubKeyBody = await publicKeyForRegistration(workingDir, keyName);
 
-      final response = await http.post(url,
+      final response = await _client.post(url,
           headers: _getHeaders(),
           body: jsonEncode({
             'name': keyName,
@@ -340,7 +346,7 @@ class HetznerCloud implements InfrastructureProvider {
       Directory workingDir, String keyName) async {
     final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
 
-    final response = await http.get(
+    final response = await _client.get(
       url,
       headers: _getHeaders(),
     );
@@ -359,7 +365,7 @@ class HetznerCloud implements InfrastructureProvider {
 
     if (sshKey != null) {
       final url = Uri.https(hetznerApiHost, '/v1/ssh_keys/${sshKey['id']}');
-      final response = await http.delete(
+      final response = await _client.delete(
         url,
         headers: _getHeaders(),
       );
@@ -376,7 +382,7 @@ class HetznerCloud implements InfrastructureProvider {
 
   Future<dynamic> getServerAction(ClusterNode node, String command) async {
     final url = Uri.https(hetznerApiHost, '/v1/servers/${node.id}/actions');
-    final response = await http.get(
+    final response = await _client.get(
       url,
       headers: _getHeaders(),
     );
@@ -412,7 +418,7 @@ class HetznerCloud implements InfrastructureProvider {
     Response? response;
     dynamic body;
     try {
-      response = await http.get(
+      response = await _client.get(
         url,
         headers: _getHeaders(),
       );

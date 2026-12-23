@@ -138,10 +138,11 @@ Future<Map<String, String>> renderBaseNixFiles(
   required String nixVersion,
   required NodeFacts facts,
 }) async {
-  Future<String> render(String name, Map<String, String> substitutions) async =>
-      substitute(await File('${workingDir.path}/$name').readAsString(),
-          substitutions,
-          skipNixComments: true);
+  Future<String> render(String name, Map<String, String> substitutions) async {
+    final file = File('${workingDir.path}/$name');
+    return substitute(await file.readAsString(), substitutions,
+        isNix: true, source: file.path);
+  }
 
   return {
     '/etc/nixos/configuration.nix': await render('configuration.nix', {

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:nix_infra/control_node.dart' show etcdClusterExpression;
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/secrets.dart';
@@ -27,6 +29,15 @@ Future<Iterable<String>> getTrustedKeys(
   return trustedKeys;
 }
 
+/// The value of `[%%nix-store.trusted-public-keys%%]`: a Nix list with each
+/// of [trustedKeys] as a string.
+String trustedKeysExpression(Iterable<String> trustedKeys) {
+  // The keys are read from secret files: an error does not show them.
+  final keys = trustedKeys.map((key) => nixStringLiteral(key,
+      what: 'nix-store.trusted-public-keys', secret: true));
+  return '[ ${keys.join(' ')} ]';
+}
+
 /// Scan a file for [%%secrets.netrc/<name>%%] patterns and return the names.
 ///
 /// Reads the file locally and runs substitute() with empty substitutions
@@ -41,7 +52,7 @@ List<String> scanForNetrcSecrets(String filePath) {
   final expectedNetrcSecrets = <String>[];
   substitute(contents, {},
       expectedNetrcSecrets: expectedNetrcSecrets,
-      skipNixComments: filePath.endsWith('.nix'));
+      isNix: filePath.endsWith('.nix'));
   return expectedNetrcSecrets;
 }
 
@@ -193,10 +204,13 @@ Future<void> deployClusterNode(
     substitutions['${entry.key}.overlayIp'] = entry.value;
   }
 
-  // Add cache key for nix-store
-  final trustedKeys = await getTrustedKeys(workingDir, secretsPwd);
-  substitutions['nix-store.trusted-public-keys'] =
-      "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]";
+  // Placeholders of the node type that are Nix code.
+  final nixExpressions = {
+    'etcdCluster': etcdClusterExpression(ctrlNodes),
+    // The cache key for nix-store
+    'nix-store.trusted-public-keys':
+        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
+  };
 
   // Checked and rendered for every node before anything is written.
   final baseFiles =
@@ -213,12 +227,7 @@ Future<void> deployClusterNode(
 
     await sftpSend(
         sftp, '${workingDir.path}/$nodeType', '/etc/nixos/cluster_node.nix',
-        substitutions: {
-          'etcdCluster': ctrlNodes
-              .map(
-                  (node) => '{ name = "${node.name}"; ip = "${node.ipAddr}"; }')
-              .join(' '),
-        });
+        nixExpressions: nixExpressions);
 
     // Create modules directory
     await sftpMkDir(sftp, '/etc/nixos/modules');
@@ -270,14 +279,17 @@ class AppDeployment {
 /// Prepares the deployment of the apps on [node] without contacting it.
 ///
 /// Replaces the placeholders in `<configDir>/nodes/<name>.nix` with
-/// [substitutions] and the `localhost.*` values of [node] (placeholders in
-/// Nix comments are left alone), checks the names of the secrets it refers
-/// to, and reads and decrypts those secrets, with [secretSubstitutions]
-/// replaced in their values.
+/// [substitutions], the `localhost.*` values of [node] and [nixExpressions]
+/// (values that are Nix code, see [substitute]; placeholders in Nix comments
+/// are left alone), checks the names of the secrets it refers to, and reads
+/// and decrypts those secrets, with [secretSubstitutions] replaced in their
+/// values.
 ///
 /// Throws [InvalidSecretName] (naming the file) for a `[%%secrets/<name>%%]`
-/// placeholder with an invalid name, and the errors of
-/// [loadSecretsForDeploy] for a secret that cannot be read.
+/// placeholder with an invalid name, [UnsafeValueException] (naming the
+/// placeholder and the file) for a value that cannot be used where its
+/// placeholder stands, and the errors of [loadSecretsForDeploy] for a secret
+/// that cannot be read.
 Future<AppDeployment> prepareAppDeployment(
   Directory workingDir,
   ClusterNode node, {
@@ -285,6 +297,7 @@ Future<AppDeployment> prepareAppDeployment(
   required String secretsPwd,
   required Map<String, String> substitutions,
   required Map<String, String> secretSubstitutions,
+  Map<String, String> nixExpressions = const {},
 }) async {
   final nodeSubstitutions = {
     ...substitutions,
@@ -302,9 +315,11 @@ Future<AppDeployment> prepareAppDeployment(
     nodeConfig = substitute(
       await nodeConfigFile.readAsString(),
       nodeSubstitutions,
+      nixExpressions: nixExpressions,
       expectedSecrets: expectedSecrets,
       expectedNetrcSecrets: expectedNetrcSecrets,
-      skipNixComments: true,
+      isNix: true,
+      source: nodeConfigFile.path,
     );
   }
 
@@ -368,23 +383,22 @@ Future<void> deployAppsOnNode(
   // If we are running a test, we add a test directory that contains separate node configurations
   Directory? testDir,
 }) async {
-  // Placeholders in secret values: the IP and overlay IP of each node.
-  final clusterSubstitutions = Map.fromEntries(
+  // Placeholders in node configurations and in secret values: the IP and
+  // overlay IP of each node.
+  final substitutions = Map.fromEntries(
       cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
 
   if (overlayNetwork) {
     final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
     for (final entry in overlayMeshIps.entries) {
-      clusterSubstitutions['${entry.key}.overlayIp'] = entry.value;
+      substitutions['${entry.key}.overlayIp'] = entry.value;
     }
   }
 
-  // Placeholders in node configurations: also the cache key for nix-store.
-  final trustedKeys = await getTrustedKeys(workingDir, secretsPwd);
-  final substitutions = {
-    ...clusterSubstitutions,
+  // Only in node configurations: the cache key for nix-store.
+  final nixExpressions = {
     'nix-store.trusted-public-keys':
-        "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]",
+        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
   };
 
   // 1. Prepare locally. Nothing has been written to a node yet.
@@ -397,7 +411,8 @@ Future<void> deployAppsOnNode(
         configDir: testDir ?? workingDir,
         secretsPwd: secretsPwd,
         substitutions: substitutions,
-        secretSubstitutions: clusterSubstitutions,
+        nixExpressions: nixExpressions,
+        secretSubstitutions: substitutions,
       )));
 
   // 2. Write to the nodes.

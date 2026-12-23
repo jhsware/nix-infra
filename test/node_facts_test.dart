@@ -211,7 +211,7 @@ void main() {
                   'nodeName': 'web-1',
                   'nixVersion': '26.05',
                 },
-                skipNixComments: true));
+                isNix: true));
         expect(files[configurationPath], '''
 # Placeholders in comments stay: [%%nixVersion%%] [%%nodeName%%]
 { ... }: let nixVersion = "26.05"; in {

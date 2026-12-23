@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:nix_infra/cluster_node.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/types.dart';
@@ -44,9 +45,9 @@ void main() {
     node,
     configDir: project,
     secretsPwd: key,
-    substitutions: {
-      ...clusterSubstitutions,
-      'nix-store.trusted-public-keys': '[ ]',
+    substitutions: clusterSubstitutions,
+    nixExpressions: {
+      'nix-store.trusted-public-keys': trustedKeysExpression(['cache-1:AbC+/=']),
     },
     secretSubstitutions: clusterSubstitutions,
   );
@@ -92,7 +93,7 @@ void main() {
   api = "api-url";
   netrc = [ "github-netrc" ];
   missing = "missing";
-  keys = [ ];
+  keys = [ "cache-1:AbC+/=" ];
 }
 ''');
         expect(deployment.expectedSecrets, [
@@ -111,10 +112,43 @@ void main() {
         expect(deployment.secrets['api-url'], 'http://203.0.113.7/');
         expect(
           printed.join('\n'),
-          contains("WARNING! Secret 'missing' not found in secrets directory"),
+          allOf(
+            contains("WARNING! Secret 'missing' not found in secrets directory"),
+            contains("secrets store --name='missing' --secret-file=<file>"),
+          ),
         );
       },
     );
+
+    test('the hint for a missing secret quotes its name for the shell',
+        () async {
+      writeNodeConfig('''{ a = "[%%secrets/it's; id%%]"; }''');
+      final (_, printed) = await capturePrints(prepare);
+      expect(
+        printed.join('\n'),
+        contains(r"--name='it'\''s; id' --secret-file=<file>"),
+      );
+    });
+
+    test('a value that is unsafe in Nix code throws, naming the file',
+        () async {
+      // Without an overlay address, localhost.overlayIp is a text.
+      writeNodeConfig('{ a = [%%localhost.overlayIp%%]; }');
+      await expectLater(
+        prepare(),
+        throwsA(
+          isA<UnsafeValueException>().having(
+            (e) => '$e',
+            'text',
+            allOf(
+              contains('[%%localhost.overlayIp%%] in '),
+              contains('nodes/worker001.nix'),
+              contains('"-- overlayIp not found in etcd --"'),
+            ),
+          ),
+        ),
+      );
+    });
 
     test('a node without a node config has no secrets', () async {
       final deployment = await prepare();

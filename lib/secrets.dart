@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/ssh.dart';
@@ -556,8 +557,9 @@ Future<String?> loadSecretForDeploy(
     echo(
         "WARNING! Secret '$secretName' not found in secrets directory, skipping deployment to $nodeName");
     // No value on the command line: `ps` and the shell history show it.
+    final nameArg = shellQuote(secretName, what: 'secret name');
     echo(
-        "  Add it with: nix-infra secrets store --name='$secretName' --secret-file=<file>");
+        '  Add it with: nix-infra secrets store --name=$nameArg --secret-file=<file>');
     return null;
   } catch (err) {
     final reason = err is SecretCodecException ? err.message : '$err';

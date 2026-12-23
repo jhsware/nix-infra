@@ -12,7 +12,8 @@ import 'dart:io';
 /// still can.)
 ///
 /// Prints a `§` for each piece of output as a sign of progress. With [debug]
-/// it prints the command and all of its output instead.
+/// it prints the command and all of its output instead. [onOutput], when
+/// given, gets the stdout of the program, and no `§` is printed.
 ///
 /// Throws an [Exception] with the exit status and the stderr of the program
 /// when it fails, and a [ProcessException] when it cannot be started.
@@ -21,6 +22,7 @@ Future<void> runLocal(
   List<String> arguments, {
   Map<String, String>? environment,
   bool debug = false,
+  void Function(String text)? onOutput,
 }) async {
   if (debug) stdout.writeln('\$ $program ${jsonEncode(arguments)}');
   final process =
@@ -31,9 +33,14 @@ Future<void> runLocal(
   const decoder = Utf8Decoder(allowMalformed: true);
   final errors = StringBuffer();
   await Future.wait([
-    process.stdout
-        .transform(decoder)
-        .forEach((text) => stdout.write(debug ? text : '§')),
+    process.stdout.transform(decoder).forEach((text) {
+      onOutput?.call(text);
+      if (debug) {
+        stdout.write(text);
+      } else if (onOutput == null) {
+        stdout.write('§');
+      }
+    }),
     process.stderr.transform(decoder).forEach((text) {
       errors.write(text);
       if (debug) stderr.write(text);
@@ -47,4 +54,11 @@ Future<void> runLocal(
     throw Exception(
         '`$command` failed (exit $exitCode)${text.isEmpty ? '' : ':\n$text'}');
   }
+}
+
+/// Runs [program] as [runLocal] does, and returns its stdout.
+Future<String> readLocal(String program, List<String> arguments) async {
+  final output = StringBuffer();
+  await runLocal(program, arguments, onOutput: output.write);
+  return '$output';
 }

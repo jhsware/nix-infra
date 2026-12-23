@@ -22,7 +22,7 @@ const _functions = {
   'runWithStatus', '_runWithLimits', 'runOrThrow', 'runSsh', '_runStep',
   'runRemote', 'runOnTargets',
   // On this computer.
-  'runLocal', 'streamCommand', '_streamCommand', 'runCommand', //
+  'runLocal', 'readLocal', 'streamCommand', '_streamCommand', 'runCommand', //
   'Script', 'Shell', 'runExecutableArguments',
 };
 
@@ -197,6 +197,12 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
 
   // The library.
   (
+    'lib/certificate_info.dart',
+    'readCertificate',
+    r"readLocal('openssl', ['x509', '-in', file.path, '-noout', '-subject', '-nameopt', 'sep_multiline,sname,utf8', '-enddate', '-serial', '-text'])",
+    '$_noShell; the path is the value of an option',
+  ),
+  (
     'lib/certificates.dart',
     'createCertificateAuthority',
     r'runLocal(program, arguments)',
@@ -204,9 +210,15 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
   ),
   (
     'lib/certificates.dart',
-    'generateCerts',
+    'run',
     r'runLocal(program, arguments)',
     _noShell,
+  ),
+  (
+    'lib/certificates.dart',
+    'renewCerts',
+    r"readLocal('openssl', ['verify', '-CAfile', issuer.chainFile.path, certFile.path])",
+    '$_noShell; the path is in the CA folder',
   ),
   (
     'lib/cluster_node.dart',
@@ -274,6 +286,12 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
     'runLocal',
     r'Process.start(program, arguments)',
     _noShell,
+  ),
+  (
+    'lib/local_process.dart',
+    'readLocal',
+    r'runLocal(program, arguments)',
+    _passedOn,
   ),
   (
     'lib/nixos_upgrade.dart',

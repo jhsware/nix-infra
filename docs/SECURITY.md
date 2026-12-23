@@ -223,6 +223,22 @@ A mutation (`--mutation=<name>`, the file `mutations/<name>`) is not part of the
 - The packages that `nixos-infect` installs with the package manager of the old system when a program is missing, such as `bzip2`.
 - The copy of `nixos-infect` that the mutation `nixos-infect-vmware` downloads itself. nix-infra tells it to use the commit of the mutation, but its SHA-256 is not compared.
 
+## Releases
+
+The README shows [how to check a download](../README.md#check-a-download). Releases after 0.17.0-beta have all of these; 0.17.0-beta and earlier have only the signature of the macOS package.
+
+| Check | Proves | Does not prove |
+|---|---|---|
+| `SHA256SUMS`, for all files | The download is complete and is the file of the release | Who made the file. The sums are in the same place as the files, so whoever can change the release can change both |
+| Build provenance of the four Linux binaries (`gh attestation verify`) | A GitHub workflow of this repository built exactly this file, from the tag that you name. The signature is made for the workflow run, and there is no signing key that could be stolen | That the source is good. Someone who can push a tag and start a workflow in this repository gets a valid signature for their own code |
+| Signature and notarisation of the macOS package (`spctl`) | The package comes from the holder of an Apple Developer ID certificate, was not changed since, and Apple's scan found no known malware in it | Which source it was built from. It is built on the computer of the publisher |
+
+**What goes into a build.** The packages are those of `pubspec.lock`, with their hashes (`dart pub get --enforce-lockfile`). The Linux workflow names its actions by commit and its version of the Dart SDK; the SDK is downloaded over HTTPS, and its hash is not compared. The tests and the build run in a job that cannot write to the repository or sign.
+
+**The macOS build** (`build.sh release-macos`) stops when the working tree is not clean or the commit does not have the tag of the version. That protects the publisher from mistakes; you cannot check it from outside.
+
+**Entitlement.** The macOS programs are signed for the hardened runtime of macOS with one exception, `com.apple.security.cs.allow-unsigned-executable-memory` (`bin/entitlements.plist`): they may make memory that is writable and executable, which makes a memory error easier to exploit. Whether a compiled Dart program needs it has not been tested yet.
+
 ## MCP Server Safety
 
 nix-infra includes experimental MCP (Model Context Protocol) servers for AI-assisted infrastructure management. These have deliberate safety restrictions:

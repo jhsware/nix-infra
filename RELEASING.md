@@ -1,27 +1,75 @@
-1. Update version in pubspec.yaml
-2. Commit and push
-3. Run the [Github build action](https://github.com/jhsware/nix-infra/actions/workflows/release-linux.yml)
+# Releasing
 
-A [draft release](https://github.com/jhsware/nix-infra/releases) with a linux binary is created
+You need the GitHub CLI (`gh`, logged in), and for the macOS package the certificates that `.env` names (`DEV_*`). Run the commands in the root of the repository, all in one terminal.
 
-4. Buld the macOS binaries
+1. Decide whether this release moves the [pin of nixos-infect](#moving-the-pin-of-nixos-infect). If it does, do that first.
+
+2. Set the version in `pubspec.yaml`, give the entries under "Unreleased" in `CHANGELOG.md` that version, commit, and push `main`.
+
+3. Tag that commit with `v` and the version, and push the tag. Both builds below refuse a commit without it:
 
 ```sh
-./build.sh build-macos --env=./.env
+tag="v$(awk '/^version:/ { print $2 }' pubspec.yaml)"
+git tag -a "$tag" -m "$tag"
+git push origin "$tag"
 ```
 
-5. Run the macOS release command 
+4. Build the Linux binaries. Start the [workflow](https://github.com/jhsware/nix-infra/actions/workflows/release-linux.yml) on the tag, not on `main`:
+
+```sh
+gh workflow run release-linux.yml --ref "$tag"
+```
+
+It runs the tests, builds the four binaries, signs their build provenance and makes a [draft release](https://github.com/jhsware/nix-infra/releases) with the binaries and `SHA256SUMS`. It stops when the tag is not the version in `pubspec.yaml`, or has a release or a draft already. To run it again, delete the draft first (`gh release delete "$tag"`, which keeps the tag).
+
+5. Build, sign and notarise the macOS package, from the same commit:
 
 ```sh
 ./build.sh release-macos --env=./.env
 ```
 
-6. Upload the signed installer to the draft release and:
-- add a tag
-- title should be same as tag
-- add description
+It stops when the tree is not clean or the commit does not have the tag. It makes `bin/nix-infra-macos.pkg` and `bin/nix-infra-macos.pkg.sha256`.
 
-7. Publish the release
+6. Add the package and its checksum to the draft:
+
+```sh
+dir=$(mktemp -d)
+gh release download "$tag" --pattern SHA256SUMS --dir "$dir"
+cat bin/nix-infra-macos.pkg.sha256 >> "$dir/SHA256SUMS"
+gh release upload "$tag" bin/nix-infra-macos.pkg "$dir/SHA256SUMS" --clobber
+```
+
+`SHA256SUMS` must have five lines, one for each file. If you repeat this step, remove the old line of the package.
+
+7. Check the draft as a user does, with new downloads:
+
+```sh
+check=$(mktemp -d)
+gh release download "$tag" --dir "$check"
+(
+  cd "$check" && cat SHA256SUMS && shasum -a 256 --check SHA256SUMS
+  for file in nix-infra nix-infra-machine-mcp nix-infra-cluster-mcp nix-infra-dev-mcp; do
+    gh attestation verify "$file" --repo jhsware/nix-infra --source-ref "refs/tags/$tag" || echo "FAILED: $file"
+  done
+  spctl --assess --type install --verbose nix-infra-macos.pkg
+)
+```
+
+All five files must be `OK`, no line may start with `FAILED`, and the package must be `accepted` with `source=Notarized Developer ID`. If not, do not publish.
+
+8. Write the release notes in the draft, and publish it.
+
+Never move a tag that was published. For a correction, make a new version.
+
+## Updating the actions of the workflow
+
+`release-linux.yml` names every action by its full commit hash, with the version in a comment, because a tag can be moved to other code. For a new version, read its release notes, and get the hash from GitHub:
+
+```sh
+gh api repos/actions/checkout/git/ref/tags/v7.0.1 --jq '.object | .type + " " + .sha'
+```
+
+When this prints `tag` instead of `commit`, the hash is that of the tag object: ask for the commit with `gh api repos/actions/checkout/git/tags/<sha> --jq .object.sha`.
 
 ## Moving the pin of nixos-infect
 

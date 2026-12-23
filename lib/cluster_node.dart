@@ -2,9 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh.dart';
-import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
 
@@ -136,43 +136,22 @@ Future<void> deployMachine(
   required String secretsPwd,
   bool debug = false,
 }) async {
-  final deployments = nodes.map((node) async {
-    final authorizedKey = await publicKeyOf(workingDir, node);
+  // Checked and rendered for every node before anything is written.
+  // When no version is given, each node keeps the version it is currently
+  // running, so an update never changes the NixOS version as a side
+  // effect. Only provision/init-machine and upgrade-nixos (which pass
+  // an explicit version) change it.
+  final baseFiles =
+      await prepareBaseNixFiles(workingDir, nodes, nixVersion: nixVersion);
 
+  final deployments = nodes.map((node) async {
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
     final sftp = await sshClient.sftp();
 
-    // When no version is given, keep the version the node is currently
-    // running so an update never changes the NixOS version as a side
-    // effect. Only provision/init-machine and upgrade-nixos (which pass
-    // an explicit version) change it.
-    // `nixos-version` prints e.g. "25.11.20260630.b6018f8 (Xantusia)";
-    // the first two components are the channel version the templates need.
-    final String effectiveNixVersion = nixVersion ??
-        (await runCommandOverSsh(workingDir, node, 'nixos-version'))
-            .trim()
-            .split('.')
-            .take(2)
-            .join('.');
-
-    // Deploy base NixOS configuration
-    await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-        '/etc/nixos/configuration.nix',
-        substitutions: {
-          'sshKey': authorizedKey,
-          'nodeName': node.name,
-          'nixVersion': effectiveNixVersion,
-        });
-
-    await sftpSend(sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-        substitutions: {
-          'nixVersion': effectiveNixVersion,
-          'nodeName': node.name,
-          'hwArch':
-              'x86_64-linux', // QUESTION: Should we read variables from target node?
-        });
+    // Deploy base NixOS configuration (configuration.nix and flake.nix)
+    await sftpWriteAll(sftp, baseFiles[node.name]!);
 
     await sftpSend(
         sftp, '${workingDir.path}/$nodeType', '/etc/nixos/cluster_node.nix');
@@ -219,32 +198,18 @@ Future<void> deployClusterNode(
   substitutions['nix-store.trusted-public-keys'] =
       "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]";
 
-  final deployments = nodes.map((node) async {
-    // Update configuration.nix by adding imported configuration file
-    // for control plane services such as etcd.
-    final authorizedKey = await publicKeyOf(workingDir, node);
+  // Checked and rendered for every node before anything is written.
+  final baseFiles =
+      await prepareBaseNixFiles(workingDir, nodes, nixVersion: nixVersion);
 
+  final deployments = nodes.map((node) async {
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
     final sftp = await sshClient.sftp();
 
-    await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-        '/etc/nixos/configuration.nix',
-        substitutions: {
-          'sshKey': authorizedKey,
-          'nodeName': node.name,
-          'nixVersion': nixVersion,
-        });
-
-    await sftpSend(sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-        substitutions: {
-          'nixVersion':
-              nixVersion, // This is neither a secret or a node specific value, should probably not be a variable
-          'nodeName': node.name,
-          'hwArch':
-              'x86_64-linux', // QUESTION: Should we read variables from target node?
-        });
+    // configuration.nix (imports the node type, sent below) and flake.nix
+    await sftpWriteAll(sftp, baseFiles[node.name]!);
 
     await sftpSend(
         sftp, '${workingDir.path}/$nodeType', '/etc/nixos/cluster_node.nix',

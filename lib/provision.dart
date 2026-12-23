@@ -213,6 +213,9 @@ $rebootCommand
         sftp, '${workingDir.path}/configuration.nix', '/root/configuration.nix',
         substitutions: {
           'nixVersion': nixVersion,
+          // A new install. The first deploy writes this release to the
+          // marker on the node (lib/node_facts.dart).
+          'stateVersion': nixVersion,
           'nodeName': node.name,
           'sshKey': authorizedKey,
         });

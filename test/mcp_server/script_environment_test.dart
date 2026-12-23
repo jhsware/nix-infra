@@ -27,6 +27,9 @@ void main() {
           'SSH_AUTH_SOCK': '/parent.sock',
           'SSH_KEY': 'my-key',
           'WORK_DIR': 'x',
+          'ENV': '.env',
+          'MACHINE_TYPE': 'cpx22',
+          'NO_TEARDOWN': '1',
           // Not on a list.
           'HCLOUD_TOKEN': 'secret',
           'SECRETS_PASS': 'secret',
@@ -47,6 +50,9 @@ void main() {
           'SSH_AUTH_SOCK': '/added.sock',
           'SSH_KEY': 'my-key',
           'WORK_DIR': 'x',
+          'ENV': '.env',
+          'MACHINE_TYPE': 'cpx22',
+          'NO_TEARDOWN': '1',
           'TARGET': 'node1',
         });
   });

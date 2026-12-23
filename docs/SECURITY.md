@@ -368,7 +368,7 @@ The caller sees the hashes, the size and the error, not the content. The URL its
 `test-runner` and `test-environment` of `nix-infra-dev-mcp` run `__test__/run-tests.sh` of the project as your user, and the caller reads its output. The script does not get the whole environment of the server, only these variables (`bin/mcp_server/utils/script_environment.dart`):
 
 - `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `TERM`, `SSH_AUTH_SOCK`, and `NIX_*` (`NIX_INFRA` included);
-- settings that are not secret: `WORK_DIR`, `NIXOS_VERSION`, `TEMPLATE_REPO`, `TEMPLATE_REPO_BRANCH`, `SSH_KEY`, `SSH_KEY_MAP_PATH`, `SSH_EMAIL`, `CTRL_NODES`, `CERT_*`;
+- settings that are not secret: `WORK_DIR`, `NIXOS_VERSION`, `TEMPLATE_REPO`, `TEMPLATE_REPO_BRANCH`, `SSH_KEY`, `SSH_KEY_MAP_PATH`, `SSH_EMAIL`, `CTRL_NODES`, `MACHINE_TYPE`, `NO_TEARDOWN`, `ENV`, `CERT_*`;
 - `TARGET`, when the caller gives a target;
 - those that you name at the start of the server: `--pass-env=<NAME,...>`, for example `--pass-env=HCLOUD_TOKEN`. A name that is not set in the environment of the server is left out. A value that is not a list of names stops the start with `ERROR! ...` and exit code 2.
 

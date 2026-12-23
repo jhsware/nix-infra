@@ -17,12 +17,16 @@ const _systemNames = {
   'SSH_AUTH_SOCK',
 };
 
-/// Settings of the CLI and of the scripts of this repository that are not
-/// secret. The tokens and passwords are left out: the CLI reads them from
-/// `.env`, and `--pass-env` can add them.
+/// Settings of the CLI, of the scripts of this repository and of the
+/// `run-tests.sh` of the templates that are not secret. The tokens and
+/// passwords are left out: the CLI reads them from `.env`, and `--pass-env`
+/// can add them.
 const _settingNames = {
   'CTRL_NODES',
+  'ENV',
+  'MACHINE_TYPE',
   'NIXOS_VERSION',
+  'NO_TEARDOWN',
   'SSH_EMAIL',
   'SSH_KEY',
   'SSH_KEY_MAP_PATH',

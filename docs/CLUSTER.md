@@ -322,7 +322,7 @@ nix-infra cluster etcd ctl \
   -- get / --prefix --keys-only
 ```
 
-Runs any `etcdctl` command with the correct TLS configuration (certificates, API version, timeouts) automatically set up.
+Runs any `etcdctl` command with the correct TLS configuration (certificates, API version, timeouts) automatically set up. Each argument after `--` reaches `etcdctl` as it is, so write them as separate words, not as one quoted text.
 
 ### List Registered Nodes
 

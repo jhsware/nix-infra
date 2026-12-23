@@ -255,8 +255,10 @@ class CscliCommandParser {
     // Without subcommands, the second word is an argument
     final subcommand = allowedSubs.isEmpty ? null : second;
     if (subcommand == null && !standaloneCommands.contains(command)) {
+      final found =
+          words.length > 1 ? ', not "${words[1].split('=').first}"' : '';
       return CscliValidationResult.denied(
-        'Command "$command" requires a subcommand. '
+        'Command "$command" requires a subcommand right after it$found. '
         'Allowed subcommands: ${allowedSubs.join(", ")}',
       );
     }
@@ -273,6 +275,15 @@ class CscliCommandParser {
       allowedOptions[fullCommand] ?? _common,
       refused: refusedOptions,
     );
+    // cscli would read a word after the options as the subcommand
+    if (subcommand == null &&
+        allowedSubs.isNotEmpty &&
+        checked.operands.isNotEmpty) {
+      return CscliValidationResult.denied(
+        'The word "${checked.operands.first}" is not allowed: a subcommand '
+        'of "$command" comes right after it',
+      );
+    }
     return CscliValidationResult.allowed(ParsedCscliCommand._(
       command: command,
       subcommand: subcommand,

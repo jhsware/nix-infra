@@ -154,9 +154,9 @@ Tested with the `ssh-agent` of OpenSSH and RSA 2048 and Ed25519 keys; RSA signs 
 
 nix-infra includes experimental MCP (Model Context Protocol) servers for AI-assisted infrastructure management. These have deliberate safety restrictions:
 
-### Command Filtering
+### Command Filtering of `remote-command`
 
-Remote command execution uses a dual-layer filtering system:
+The tool `remote-command` uses a dual-layer filtering system:
 
 **Blacklist** (always blocked, overrides whitelist):
 `rm`, `chown`, `chmod`, `dd`, `shred`, `wipe`, `kill`, `killall`, `pkill`, `shutdown`, `reboot`, `halt`, `init`, `passwd`, `su`, `sudo`, `eval`, `exec`, `rsync`, `ssh`, `curl`, `wget`
@@ -165,6 +165,26 @@ Remote command execution uses a dual-layer filtering system:
 System info (`uname`, `uptime`, `who`), process monitoring (`ps`, `top`, `htop`), resource monitoring (`free`, `df`, `du`, `iostat`), network diagnostics (`ip`, `ss`, `ping`, `traceroute`, `dig`), service management (`systemctl`, `journalctl`), file inspection (`ls`, `find`, `stat`, `cat`), and hardware info (`lscpu`, `lsmem`, `sensors`).
 
 Commands must appear on the whitelist and not on the blacklist. Any unrecognized command is rejected.
+
+### The Tools `systemctl`, `journalctl`, `cscli` and `etcd`
+
+These tools run one read-only command. The text of the caller is only checked, never sent: the command that runs on the node is built from the checked parts, and each part is one quoted word (`bin/mcp_server/utils/strict_command.dart`).
+
+- **Characters.** Line breaks and other control characters, `;`, `|`, `&`, `<`, `>`, `$`, the backtick, `(` and `)` are refused anywhere, also inside quotes. A backslash is accepted only inside single quotes. A command has at most 4096 characters.
+- **Sub-commands.** Only the read-only ones on the list of each tool. `etcd` refuses `watch`, which can start a program and does not end, and `check`, which writes test data.
+- **Options.** Only those on the list of each tool, by their exact names: an abbreviated option (`--foll`), an unknown one and a bare `--` are refused. Write the value of a short option as a word of its own (`-n 50`, not `-n50`).
+- **Options that are left out** do not end, write, or reach another place. Examples:
+
+| Tool | Refused options |
+|---|---|
+| `systemctl` | `--host`, `--machine`, `--root`, `--image` |
+| `journalctl` | `--follow`, `--cursor-file`, `--file`, `--directory`, `--root`, `--image`, `--machine`, `--vacuum-*`, `--rotate`, `--lines=all` |
+| `cscli` | `--config`, `--url`; `--file`, `--dsn` and `--crowdsec` of `explain`; `--key` and `--output` of `config show`, which show the password of the database |
+| `etcd` | `--endpoints` (the node would show its client certificate to an address that the caller chose), and the options for certificates, login and discovery |
+
+`journalctl` returns at most 1000 lines unless the caller gives `--lines`. A refused call returns an error that names the character or the option, and no node is contacted.
+
+The tools limit what a caller can change, not what it can read: logs, unit files and the keys in etcd may hold sensitive data.
 
 ### File Upload
 
@@ -177,8 +197,8 @@ The MCP tool `file-upload` takes local paths inside the project folder (`--proje
 
 ### Known MCP Limitations
 
-- The `systemctl` whitelist entry needs further sub-command restrictions (e.g., `systemctl stop` should likely be blocked)
-- Command parsing handles basic pipes and chains but may not catch all shell injection patterns
+- In `remote-command`, the `systemctl` whitelist entry needs further sub-command restrictions (e.g., `systemctl stop` should likely be blocked)
+- The command parsing of `remote-command` handles basic pipes and chains but may not catch all shell injection patterns
 - The MCP servers are experimental and should not be considered production-hardened
 - `file-upload` checks its paths before it sends the files: a process that can write in the project folder could replace a checked file with a symbolic link in between. No MCP tool of nix-infra makes symbolic links.
 
@@ -224,7 +244,7 @@ The following improvements are planned or under consideration:
 - **Secret rotation** — Automated rotation for secrets and certificates with zero-downtime redeployment
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
 - **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
-- **MCP sub-command restrictions** — Tighten the whitelist for commands like `systemctl` that have dangerous sub-commands
+- **MCP sub-command restrictions** — Tighten the whitelist of `remote-command` for commands like `systemctl` that have dangerous sub-commands (the `systemctl` tool is limited already)
 - **Ed25519 key support** — Migrate to Ed25519 keys when dartssh2 support matures
 
 ## Operational Security Recommendations

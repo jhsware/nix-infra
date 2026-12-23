@@ -17,7 +17,8 @@ import 'package:dartssh2/dartssh2.dart';
 // When deploying apps on a node, the secrets the node configuration refers
 // to are decrypted locally and encrypted again on the node with
 // `systemd-creds encrypt - /root/secrets/<name>`. Secrets in /root/secrets
-// that are no longer needed are removed.
+// that are no longer needed are removed after the next successful
+// nixos-rebuild (lib/secret_cleanup.dart).
 
 /// Thrown by [readSecret] when `secrets/<name>` does not exist.
 class SecretNotFound implements Exception {
@@ -657,25 +658,76 @@ Future<void> deploySecretsOnNode(
   }
 }
 
-/// Removes the files in `/root/secrets` on the node that are not in
-/// [expectedSecrets], the secrets that the node configuration refers to.
+/// The folder of the deployed secrets on a node.
+const remoteSecretsFolder = '/root/secrets';
+
+/// The names of the secrets that the configuration of each node refers to,
+/// by node name.
 ///
-/// A secret that is missing locally is still in [expectedSecrets], so its
-/// copy on the node is kept.
-Future<void> removeUnusedSecretsOnNode(
+/// Null for a node whose configuration (`nodes/<name>.nix`) does not exist:
+/// then it is not known which secrets the node uses, and none may be removed.
+typedef ExpectedSecrets = Map<String, List<String>?>;
+
+/// The names of the files in [folder] on the node that are not in
+/// [expectedSecrets], sorted.
+Future<List<String>> _listUnusedSecrets(
+    SftpClient sftp, Iterable<String> expectedSecrets, String folder) async {
+  final List<SftpName> files;
+  try {
+    files = await sftp.listdir(folder);
+  } on SftpStatusError catch (e) {
+    if (e.code == 2) return []; // 2 = file not found
+    rethrow;
+  }
+  final keep = expectedSecrets.toSet();
+  return [
+    for (final file in files)
+      if (!file.attr.isDirectory && !keep.contains(file.filename))
+        file.filename,
+  ]..sort();
+}
+
+/// The names of the secrets on the node that [removeUnusedSecretsOnNode]
+/// would remove. Changes nothing.
+Future<List<String>> unusedSecretsOnNode(
   SSHClient sshClient,
-  Iterable<String> expectedSecrets,
-) async {
-  final keep = {'.', '..', ...expectedSecrets};
+  Iterable<String> expectedSecrets, {
+  String folder = remoteSecretsFolder,
+}) async {
   final sftp = await sshClient.sftp();
   try {
-    await sftpMkDir(sftp, '/root/secrets');
-    for (final file in await sftp.listdir('/root/secrets')) {
-      if (!keep.contains(file.filename)) {
-        echo('/root/secrets/${file.filename}');
-        await sftp.remove('/root/secrets/${file.filename}');
-      }
+    return await _listUnusedSecrets(sftp, expectedSecrets, folder);
+  } finally {
+    // The SSH client belongs to the caller: close only the SFTP session.
+    await closeSftpQuietly(sftp);
+  }
+}
+
+/// Removes the secrets on the node that are not in [expectedSecrets], the
+/// names that the node configuration refers to. Prints and returns the names
+/// of the removed ones.
+///
+/// Call it only after a successful `nixos-rebuild`: until then the node runs
+/// a configuration that may use them. `rebuildAndRemoveUnusedSecrets`
+/// (lib/secret_cleanup.dart) does both.
+///
+/// A secret that is missing locally is still in [expectedSecrets], so its
+/// copy on the node is kept. [folder] is a seam for the tests.
+Future<List<String>> removeUnusedSecretsOnNode(
+  SSHClient sshClient,
+  Iterable<String> expectedSecrets, {
+  required String nodeName,
+  String folder = remoteSecretsFolder,
+}) async {
+  final sftp = await sshClient.sftp();
+  try {
+    final unused = await _listUnusedSecrets(sftp, expectedSecrets, folder);
+    for (final name in unused) {
+      await sftp.remove('$folder/$name');
+      echo('Removed the unused secret ${quoteForMessage(name)} '
+          'from $nodeName');
     }
+    return unused;
   } finally {
     // The SSH client belongs to the caller: close only the SFTP session.
     await closeSftpQuietly(sftp);

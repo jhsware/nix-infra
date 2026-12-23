@@ -454,17 +454,20 @@ String nixosRebuildCommand({bool reexec = false}) =>
     'nixos-rebuild switch${reexec ? '' : ' --fast'} --impure';
 
 /// Runs [nixosRebuildCommand] on all [nodes] in parallel and prints the
-/// output of each node.
+/// output of each node. [onSuccess] is called for each node where it
+/// succeeded, also when it fails on another.
 ///
 /// When every node has finished, throws one [Exception] that names each node
 /// where `nixos-rebuild` failed and its exit status.
 // Convert this to update nodes
-Future<void> nixosRebuild(
-    Directory workingDir, Iterable<ClusterNode> nodes) async {
-  final failed = await runOnNodes(
-      nodes,
-      (node) =>
-          runCommandOverSshWithStatus(workingDir, node, nixosRebuildCommand()));
+Future<void> nixosRebuild(Directory workingDir, Iterable<ClusterNode> nodes,
+    {void Function(ClusterNode node)? onSuccess}) async {
+  final failed = await runOnNodes(nodes, (node) async {
+    final result = await runCommandOverSshWithStatus(
+        workingDir, node, nixosRebuildCommand());
+    if (result.succeeded) onSuccess?.call(node);
+    return result;
+  });
   if (failed.isNotEmpty) {
     throw Exception('nixos-rebuild failed on ${failed.join(', ')}');
   }

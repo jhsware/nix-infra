@@ -3,6 +3,7 @@ import 'package:args/command_runner.dart';
 import 'package:nix_infra/cluster_node.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/secret_cleanup.dart';
 import 'package:nix_infra/ssh.dart';
 import 'shared.dart';
 import 'utils.dart';
@@ -223,7 +224,7 @@ class DeployAppsCommand extends Command {
     final nodes = await provider.getServers(only: targets);
     final cluster = await provider.getServers();
 
-    await deployAppsOnNode(
+    final expectedSecrets = await deployAppsOnNode(
       workingDir,
       cluster,
       nodes,
@@ -234,10 +235,12 @@ class DeployAppsCommand extends Command {
     );
 
     if (rebuild) {
-      await nixosRebuild(workingDir, nodes);
+      await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
       // I don't believe this is needed for app updates, it should
       // be done automatically:
       // await triggerConfdUpdate(nodes);
+    } else {
+      await reportUnusedSecrets(workingDir, nodes, expectedSecrets);
     }
   }
 }

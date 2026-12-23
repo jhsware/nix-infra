@@ -265,8 +265,9 @@ class AppDeployment {
   /// node has no such file.
   final String? nodeConfig;
 
-  /// The names of the secrets that [nodeConfig] refers to, each once.
-  final List<String> expectedSecrets;
+  /// The names of the secrets that [nodeConfig] refers to, each once. Null
+  /// when the node has no such file: it is not known which secrets it uses.
+  final List<String>? expectedSecrets;
 
   /// The names of the netrc secrets (also in [expectedSecrets]), each once.
   final List<String> expectedNetrcSecrets;
@@ -321,6 +322,10 @@ Future<AppDeployment> prepareAppDeployment(
       isNix: true,
       source: nodeConfigFile.path,
     );
+  } else {
+    echo('WARNING! The configuration of ${node.name} does not exist: '
+        '${nodeConfigFile.path}. No secret is deployed to the node, and none '
+        'is removed from it.');
   }
 
   for (final name in expectedSecrets) {
@@ -340,7 +345,8 @@ Future<AppDeployment> prepareAppDeployment(
   return AppDeployment(
     node: node,
     nodeConfig: nodeConfig,
-    expectedSecrets: expectedSecrets.toSet().toList(),
+    expectedSecrets:
+        nodeConfig == null ? null : expectedSecrets.toSet().toList(),
     expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
     secrets: secrets,
   );
@@ -369,11 +375,16 @@ List<FileSystemEntity> _appModuleEntries(Directory appModulesDir) {
 /// Every node is prepared locally first (see [prepareAppDeployment]), so an
 /// invalid secret name or a secret that cannot be read stops the command
 /// before any node is changed. Then each node gets, in this order: its
-/// secrets, the netrc bootstrap, the app modules, its node configuration,
-/// and last the removal of the secrets it no longer uses. The configuration
-/// is written after the files it uses, so a deployment that fails part way
-/// does not leave a configuration that refers to files that are not there.
-Future<void> deployAppsOnNode(
+/// secrets, the netrc bootstrap, the app modules and its node configuration.
+/// The configuration is written after the files it uses, so a deployment that
+/// fails part way does not leave a configuration that refers to files that
+/// are not there.
+///
+/// Returns the secrets that each node uses now. The secrets that it no longer
+/// uses are still there, because the running configuration may need them:
+/// pass the result to `rebuildAndRemoveUnusedSecrets`
+/// (lib/secret_cleanup.dart), which removes them after the rebuild.
+Future<ExpectedSecrets> deployAppsOnNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
   Iterable<ClusterNode> nodes, {
@@ -455,14 +466,15 @@ Future<void> deployAppsOnNode(
       } finally {
         await closeSftpQuietly(sftp);
       }
-
-      // Last, so the secrets of the previous configuration stay until the
-      // new configuration is in place.
-      await removeUnusedSecretsOnNode(sshClient, deployment.expectedSecrets);
     } finally {
       await closeSshQuietly(sshClient);
     }
   }));
+
+  return {
+    for (final deployment in deployments)
+      deployment.node.name: deployment.expectedSecrets,
+  };
 }
 
 /// The command that registers [node], with the names of its [services], in

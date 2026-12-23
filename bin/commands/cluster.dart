@@ -6,6 +6,7 @@ import 'package:nix_infra/control_node.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/secret_cleanup.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import 'etcd.dart';
@@ -248,7 +249,7 @@ class InitNodeCommand extends Command {
       secretsPwd: secretsPwd,
     );
 
-    await deployAppsOnNode(
+    final expectedSecrets = await deployAppsOnNode(
       workingDir,
       cluster,
       nodes,
@@ -257,7 +258,7 @@ class InitNodeCommand extends Command {
       overlayNetwork: true,
     );
 
-    await nixosRebuild(workingDir, nodes);
+    await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
     await triggerConfdUpdate(workingDir, nodes);
 
     await registerClusterNode(workingDir, nodes,
@@ -415,7 +416,7 @@ class DeployAppsCommand extends Command {
     final provider = await getProvider(workingDir, env, sshKeyName);
     final nodes = await provider.getServers(only: targets);
     final cluster = await provider.getServers();
-    await deployAppsOnNode(
+    final expectedSecrets = await deployAppsOnNode(
       workingDir,
       cluster,
       nodes,
@@ -425,10 +426,12 @@ class DeployAppsCommand extends Command {
       testDir: testDir,
     );
     if (rebuild) {
-      await nixosRebuild(workingDir, nodes);
+      await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
       // I don't believe this is needed for app updates, it should
       // be done automatically:
       // await triggerConfdUpdate(nodes);
+    } else {
+      await reportUnusedSecrets(workingDir, nodes, expectedSecrets);
     }
   }
 }

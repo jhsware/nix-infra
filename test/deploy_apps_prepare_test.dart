@@ -150,11 +150,25 @@ void main() {
       );
     });
 
-    test('a node without a node config has no secrets', () async {
-      final deployment = await prepare();
+    test('without a node config the secrets are unknown, with a warning',
+        () async {
+      final (deployment, printed) = await capturePrints(prepare);
       expect(deployment.nodeConfig, isNull);
-      expect(deployment.expectedSecrets, isEmpty);
+      expect(deployment.expectedSecrets, isNull);
       expect(deployment.secrets, isEmpty);
+      expect(
+        printed.single,
+        '- WARNING! The configuration of worker001 does not exist: '
+        '${project.path}/nodes/worker001.nix. No secret is deployed to the '
+        'node, and none is removed from it.',
+      );
+    });
+
+    test('a node config without secrets has an empty list', () async {
+      writeNodeConfig('{ }');
+      final (deployment, printed) = await capturePrints(prepare);
+      expect(deployment.expectedSecrets, isEmpty);
+      expect(printed, isEmpty);
     });
 
     test(

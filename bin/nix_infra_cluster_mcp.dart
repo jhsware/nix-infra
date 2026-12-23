@@ -14,10 +14,15 @@ import 'mcp_server/file_upload.dart';
 import 'mcp_server/server_keys.dart';
 import 'mcp_server/utils/call_log.dart';
 import 'mcp_server/utils/remote_path.dart';
+import 'mcp_server/utils/stdio_server.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/known_hosts.dart';
 
-void main(List<String> arguments) async {
+void main(List<String> arguments) =>
+    runMcpServer((transport) => _start(arguments, transport));
+
+Future<void> _start(
+    List<String> arguments, StdioServerTransport transport) async {
   // Only machines whose host key the user has recorded. No option changes it.
   hostKeyMode = HostKeyMode.strict;
 
@@ -251,5 +256,5 @@ void main(List<String> arguments) async {
     callback: callLog.wrap("file-upload", fileUpload.callback),
   );
 
-  server.connect(StdioServerTransport());
+  await server.connect(transport);
 }

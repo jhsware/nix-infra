@@ -7,10 +7,14 @@ import 'mcp_server/test_environment.dart';
 import 'mcp_server/test_runner.dart';
 import 'mcp_server/nix_prefetch_url.dart';
 import 'mcp_server/utils/call_log.dart';
+import 'mcp_server/utils/stdio_server.dart';
 import 'package:nix_infra/helpers.dart';
 
+void main(List<String> arguments) =>
+    runMcpServer((transport) => _start(arguments, transport));
 
-void main(List<String> arguments) async {
+Future<void> _start(
+    List<String> arguments, StdioServerTransport transport) async {
   String? projectDir;
 
   // Parse arguments
@@ -155,5 +159,5 @@ void main(List<String> arguments) async {
     callback: callLog.wrap("nix-prefetch-url", nixPrefetchUrl.callback),
   );
 
-  server.connect(StdioServerTransport());
+  await server.connect(transport);
 }

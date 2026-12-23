@@ -213,11 +213,31 @@ Config files use a placeholder syntax `[%%key%%]` that gets replaced at deploy t
 | Placeholder | Example | Replaced With |
 |-------------|---------|---------------|
 | Simple variables | `[%%nodeName%%]`, `[%%nixVersion%%]` | The corresponding value from the substitution map |
+| Facts of the node | `[%%hwArch%%]` (`flake.nix`), `[%%stateVersion%%]` (`configuration.nix`) | A value read on the node, see [Facts read on the node](#facts-read-on-the-node) |
 | Node IP addresses | `[%%worker001.ipv4%%]` | The public IP address of the named node |
 | Overlay IPs | `[%%worker001.overlayIp%%]` | The WireGuard overlay IP of the named node (cluster mode) |
 | Secrets | `[%%secrets/api-key%%]` | The secret name (file deployed separately via systemd-creds) |
 | Netrc secrets | `[%%secrets.netrc/github-netrc%%]` | The secret name (deployed via systemd-creds AND pre-decrypted into combined-netrc before rebuild) |
+
 The substitution is performed by the `substitute()` function in `lib/helpers.dart`. When a `[%%secrets/...%%]` placeholder is encountered, the secret name is added to a list of expected secrets that the deployment pipeline then provisions on the target node. In the `.nix` files that nix-infra sends, placeholders in Nix comments (`#` and `/* */`, found by `lib/nix_comments.dart`) are left as they are and are not taken for secrets.
+
+### Facts read on the node
+
+`fleet init-machine` and `update`, and `cluster init-ctrl`, `update-ctrl`, `init-node` and `update-node`, read facts on each target node and render `configuration.nix` and `flake.nix` from them (`lib/node_facts.dart`). All target nodes are read before a configuration file is written to any of them, so a node with an unsupported machine type or an invalid marker (below) stops the command first.
+
+**`[%%hwArch%%]`** is the Nix `system` of the node, from `uname -m`: `x86_64` gives `x86_64-linux`, `aarch64` and `arm64` give `aarch64-linux`. Any other machine type is an error. The `flake.nix` of the templates also names `apps.x86_64-linux.secrix`; that is fixed text of the template, which nix-infra does not change.
+
+**`[%%stateVersion%%]`** is the content of the marker file `/var/lib/nix-infra/state-version` on the node. NixOS expects `system.stateVersion` to stay at the release the machine was first installed with, because stateful services (such as PostgreSQL) choose their defaults from it.
+
+- **When the marker is written:** once, at the first deploy with a nix-infra version that has this feature, with the release the node runs at that moment (`nixos-version`). On a new node that is the installed release. On an existing node it is the release it runs then, not the one it was first installed with. nix-infra never changes an existing marker, also not when the node is upgraded. (`provision` runs before there is a marker, and uses the release it installs.)
+- **Setting it by hand:** when the services of a node still use the data layout of an older release, write that release on the node before the next deploy: `mkdir -p /var/lib/nix-infra && echo 25.11 > /var/lib/nix-infra/state-version`. A marker that does not hold a release such as `25.11` stops the deploy with an error that names the file.
+- **Using it in a template:** a template opts in with
+
+  ```nix
+  system.stateVersion = "[%%stateVersion%%]";
+  ```
+
+  instead of `system.stateVersion = nixVersion;`, which follows the release and so changes with every major upgrade. A template without the placeholder renders as before. Make this change in the template repositories (nix-infra-machine, nix-infra-ha-cluster, nix-infra-test) and in existing projects before their next major upgrade.
 
 
 ## Service Mesh (Cluster Mode)

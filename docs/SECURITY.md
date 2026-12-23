@@ -89,6 +89,11 @@ Root CA (4096-bit RSA, 20-year validity)
 - Private keys are stored with mode `400`
 - The `private/` directories are mode `700`
 - CA chain certificates are deployed to `/root/certs/` on cluster nodes with mode `400`
+- The keys of the nodes are not encrypted, neither in `ca/intermediate/private/` on your computer nor on the node. The keys that a renewal replaced are in `ca/intermediate/private/replaced/`
+
+### Life Time and Renewal
+
+`nix-infra cluster certs list` shows the end date of every certificate, and `nix-infra cluster certs renew` replaces those of the nodes, one node at a time. A renewal does not revoke the old certificate. See the Cluster Guide, [Certificates](./CLUSTER.md#certificates).
 
 ## Network Security
 
@@ -337,7 +342,10 @@ All management operations run as root. This is standard for configuration manage
 The project directory (containing CA keys, encrypted secrets, SSH keys) is not encrypted at rest. It relies on the operator's filesystem-level encryption (e.g., FileVault, LUKS). If the project directory is committed to a git repository, ensure the repository is private and access-controlled, and keep `secrets/` ignored.
 
 ### No Secret Rotation
-There is no built-in mechanism for rotating secret values. To rotate a secret, store the new value with `nix-infra secrets store --overwrite` and redeploy. The files key itself can be changed with `nix-infra secrets migrate --new-key-env <VAR>` (see [SECRETS.md](./SECRETS.md#changing-the-files-key)). Certificate rotation requires regenerating certificates and redeploying them to nodes.
+There is no built-in mechanism for rotating secret values. To rotate a secret, store the new value with `nix-infra secrets store --overwrite` and redeploy. The files key itself can be changed with `nix-infra secrets migrate --new-key-env <VAR>` (see [SECRETS.md](./SECRETS.md#changing-the-files-key)).
+
+### No Certificate Revocation
+`nix-infra cluster certs renew` gives a node a new key and new certificates (see the Cluster Guide, [Certificates](./CLUSTER.md#certificates)), but the old certificate stays valid until its own end date, up to 5 years. Whoever has its key can use it as long as they can reach etcd. This also holds for the certificate of a node that was destroyed. Keep the etcd ports closed for everyone but the nodes.
 
 ### No Virtual TPM on Hetzner Cloud
 Hetzner Cloud does not provide virtual TPM, so `systemd-creds encrypt` falls back to machine-ID-based encryption rather than hardware-backed encryption. This means the encrypted secrets on a node are only as secure as the machine ID.
@@ -359,7 +367,8 @@ The following improvements are planned or under consideration:
 
 - **AppArmor profiles** — Restrict service capabilities with mandatory access control
 - **Config folder encryption** — Encrypt the project directory at rest, independent of OS-level encryption
-- **Secret rotation** — Automated rotation for secrets and certificates with zero-downtime redeployment
+- **Secret rotation** — Automated rotation for secrets
+- **Certificate revocation** — A way to lock out the certificate of a node before its end date
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
 - **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
 - **MCP reads by descriptor** — Let `cat` and `tail` of `remote-command` check the file they have opened instead of its path, which closes the gap between the check and the read

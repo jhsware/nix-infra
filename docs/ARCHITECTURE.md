@@ -396,6 +396,8 @@ The certificate chain (`ca-chain.cert.pem`) is deployed to `/root/certs/` on eac
 
 Certificates include `subjectAltName` entries with the node's IP address and `127.0.0.1` for local access.
 
+`renewCerts()` (`lib/certificates.dart`) issues new certificates next to the old ones: it works in a temporary folder in `ca/intermediate/`, checks the chain with `openssl verify`, and only then renames the files into place. The old ones move to `private/replaced/<date>-<serial>/`, and `putBackCerts()` undoes a renewal. `CertificateDeployment` (`lib/certificate_renewal.dart`) puts them on one node at a time, with a health check before and after, and `lib/certificate_info.dart` reads certificates. See the Cluster Guide, [Certificates](./CLUSTER.md#certificates).
+
 ## Container Registry
 
 The registry node provides a private OCI container registry for distributing container images across the cluster:

@@ -132,7 +132,7 @@ nix-infra cluster init-ctrl \
 
 This is a multi-step process that:
 
-1. Generates TLS and peer certificates for each control node
+1. Generates TLS and peer certificates for each control node. Certificates that exist are used again; the command stops when one has expired or is for another address (see [Certificates](#a-node-that-was-created-again))
 2. Deploys certificates to `/root/certs/` on each node
 3. Deploys the control node configuration (etcd, Flanneld, confd, HAProxy)
 4. Runs `nixos-rebuild switch` to apply the configuration
@@ -159,7 +159,7 @@ nix-infra cluster init-node \
 This:
 
 1. Reads the node configurations (`nodes/<name>.nix`) and decrypts the secrets they refer to, on your computer. A secret that is missing or cannot be read stops the command here, before anything is changed
-2. Generates TLS certificates for each worker node (client certificates only, no peer certs needed)
+2. Generates TLS certificates for each worker node (client certificates only, no peer certs needed). As for control nodes, certificates that exist are used again, or refused
 3. Deploys certificates to the node
 4. Deploys the cluster node configuration with etcd endpoints pointing to the control nodes
 5. Deploys application configurations from `app_modules/`, with the secrets
@@ -321,6 +321,105 @@ nix-infra cluster upload \
 ```
 
 Uploads files or directories to target nodes via SFTP.
+
+## Certificates
+
+etcd accepts a connection only with a certificate from the certificate authority (CA) of the project. Every node has a client certificate, and a control node also a peer certificate for the traffic between the etcd members.
+
+| Certificate | Valid for |
+|-------------|-----------|
+| Root CA | 20 years |
+| Intermediate CA | 10 years |
+| Client and peer certificate of a node | 5 years, but not longer than the intermediate CA. The commands print a warning when the end date is cut |
+
+nix-infra does not renew a certificate by itself. When the certificates of the control nodes expire, etcd stops working, so check the end dates regularly.
+
+### Show the Certificates
+
+```bash
+nix-infra cluster certs list
+nix-infra cluster certs list --target "ctrl-1 worker-1"
+```
+
+```
+NODE             TYPE    ADDRESS       END DATE    DAYS LEFT
+root CA          ca      -             2046-12-18  7300
+intermediate CA  ca      -             2036-12-20  3650
+ctrl-1           client  192.0.2.11    2032-01-01  1835
+ctrl-1           peer    192.0.2.11    2032-01-01  1835
+worker-1         client  192.0.2.21    2027-02-11  50         expires soon
+```
+
+The command reads the files in `ca/` and does not connect to a node, so it does not show whether a node uses another certificate. It asks the provider for the addresses of the nodes; when that is not possible, it says so and leaves the check of the addresses out. It exits with code 1 when a certificate has expired, so a scheduled job can use it.
+
+| Mark | Meaning |
+|------|---------|
+| `expires soon` | 90 days or less are left |
+| `expired` | etcd no longer accepts it |
+| `address differs` | the node has another address than the certificate, for example because it was created again |
+| `no such node` | the provider has no node with this name. The certificate is still valid |
+
+### Renew the Certificates
+
+```bash
+nix-infra cluster certs renew \
+  --target "ctrl-1 ctrl-2 ctrl-3 worker-1 worker-2" \
+  --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3"
+```
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `--target` | Yes | Space-separated list of node names |
+| `--ctrl-nodes` | No | Control node names (defaults to `CTRL_NODES` env var). Needed when a target is not a control node: the first one is asked for the health of etcd |
+| `--issue-only` | No | Issue the certificates in the project, but do not connect to a node (see below) |
+| `--batch` | No | List the certificates that are replaced, but do not ask |
+
+The command shows the nodes, the present end dates and the services it restarts, and asks. It needs the password of the intermediate CA (`INTERMEDIATE_CA_PASS`, or it asks for it) and the `CERT_*` variables of [Step 1](#step-1-initialize-the-project). Then it takes one node at a time, the control nodes first:
+
+1. It checks that every etcd member is healthy (`etcdctl endpoint health --cluster`) and that the services of the node are active. Otherwise it stops, and nothing is issued
+2. It issues new certificates with new keys on your computer, and checks them. The old files move to `ca/intermediate/private/replaced/<date>-<serial>/`
+3. It copies the new files to `/root/certs/` on the node. The old ones stay beside them as `<name>.previous` until the last check
+4. It makes the services use the new files: it restarts `flannel` and `confd`, or on a control node `etcd`. When etcd uses copies of the files in the Nix store, as with the cluster template, only `nixos-rebuild switch` replaces them, so the command runs that. **It also activates every other change that is in `/etc/nixos` on the node**
+5. It waits until the services and etcd are healthy again, at most 3 minutes
+
+When a step fails, the command puts the old certificates back on the node and in the project, checks the node again, and stops. It prints which nodes are done, which one failed, and which were not started. The nodes that are done keep their new certificates: old and new ones work together, because they come from the same CA. Fix the error, and run the command again for the other nodes.
+
+With three or more control nodes etcd stays available, because one member restarts at a time. With one or two, it is not available while a control node restarts.
+
+An `etcdctl` or a script that you run on a node reads the files each time. A service of your own that reads the files in `/root/certs/` only when it starts must be restarted by you.
+
+### A Node That Was Created Again
+
+`init-ctrl` and `init-node` use the certificates that are in the project. They stop, before they change anything, when one of them has expired or is for another address than the node has. Issue new ones first, and then run the command again:
+
+```bash
+nix-infra cluster certs renew --issue-only --target "worker-1"
+nix-infra cluster init-node --target "worker-1" ...
+```
+
+### Expired Certificates
+
+`certs renew` needs a healthy etcd, so it cannot replace the certificates of control nodes that have expired. Issue new ones for all control nodes, and set them up again with the same `--cluster-uuid`:
+
+```bash
+nix-infra cluster certs renew --issue-only --target "ctrl-1 ctrl-2 ctrl-3"
+nix-infra cluster init-ctrl --target "ctrl-1 ctrl-2 ctrl-3" ...
+nix-infra cluster certs renew --target "worker-1 worker-2" --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3"
+```
+
+If a worker is refused because `flannel` or `confd` is not active, use `--issue-only` and `init-node` for it. This way has not been tried on a real cluster: make a backup of etcd first, and renew before the end date instead.
+
+### When the Key of a Node May Have Leaked
+
+**A renewal does not lock out the old certificate.** nix-infra has no revocation: whoever has the old key and its certificate can connect to etcd until the end date of that certificate, also when the node was destroyed. The command prints these end dates. So:
+
+1. Make sure that only the nodes of the cluster can reach the etcd ports 2379 and 2380. This is what keeps the holder of the key out
+2. Run `certs renew` for the node, so that the node no longer uses the leaked key
+3. Change the secrets that the node could read (see [SECRETS.md](./SECRETS.md))
+
+To make the old certificate useless, every node needs certificates from a new CA. nix-infra has no command for that.
+
+Old keys also stay in some places: on your computer in `ca/intermediate/private/replaced/`, and on a control node with copies in the Nix store until `cluster gc`. All users of that node can read the Nix store.
 
 ## etcd Management
 
@@ -491,8 +590,10 @@ A command that runs something on the nodes exits with code 1 when the remote com
 | `upgrade-nixos` | a node is refused, or a step or the check afterwards fails on a node: `Failed: worker-1 (nixos-rebuild, exit 1)` |
 | `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: worker-1 (exit 1), worker-2 (exit 3)` |
 | `action --save-as-secret` | `action.sh` fails; nothing is saved |
+| `certs list` | a certificate has expired |
+| `certs renew` | a node is not healthy before, or a step or the check afterwards fails on a node: `Failed: ctrl-2`. The nodes after it are not started |
 
-The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` is the exception: it takes one node at a time and stops at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
+The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` and `certs renew` are the exceptions: they take one node at a time and stop at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
 
 ## MCP Integration
 

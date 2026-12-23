@@ -35,6 +35,7 @@ class JournalCtl extends NodeCommandTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
     super.runRemote,
   });
 

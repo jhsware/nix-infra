@@ -20,7 +20,7 @@ class SystemCtl extends NodeCommandTool {
     'command': {
       'type': 'string',
       'description': 'Command for systemctl call. Only read-only commands are allowed: '
-          'status, show, cat, help, list-units, list-sockets, list-timers, '
+          'status, show, cat, list-units, list-sockets, list-timers, '
           'list-jobs, list-unit-files, list-dependencies, list-machines, '
           'is-active, is-enabled, is-failed, is-system-running, get-default, show-environment'
     },
@@ -35,6 +35,7 @@ class SystemCtl extends NodeCommandTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
     super.runRemote,
   });
 

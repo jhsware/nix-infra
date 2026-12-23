@@ -1,4 +1,6 @@
-// What the MCP tools systemctl, journalctl, cscli and etcd send to a node.
+// What the MCP tools that run a command of the caller send to a node:
+// systemctl, journalctl, cscli, etcd and remote-command (its rules are tested
+// in remote_command_rules_test.dart).
 //
 // Each tool runs through its `callback`, with a fake provider and a function
 // that records the command instead of sending it:
@@ -15,10 +17,13 @@ import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/types.dart';
 import 'package:test/test.dart';
 
+import '../../bin/mcp_server/command_limits.dart';
 import '../../bin/mcp_server/cscli.dart';
 import '../../bin/mcp_server/etcd.dart';
 import '../../bin/mcp_server/journalctl.dart';
 import '../../bin/mcp_server/node_command_tool.dart';
+import '../../bin/mcp_server/remote_command.dart';
+import '../../bin/mcp_server/system_stats.dart';
 import '../../bin/mcp_server/systemctl.dart';
 
 class _FakeProvider implements InfrastructureProvider {
@@ -42,46 +47,89 @@ class _FakeProvider implements InfrastructureProvider {
 
 void main() {
   late _FakeProvider provider;
-  late List<({String node, String command, Duration? timeout})> sent;
+  late List<
+      ({
+        String node,
+        String command,
+        Duration? timeout,
+        (Duration?, int?) limits,
+      })> sent;
   late Map<String, NodeCommandTool> tools;
 
   setUp(() {
     provider = _FakeProvider();
     sent = [];
     Future<String> record(Directory workingDir, ClusterNode node, String cmd,
-        {Duration? connectTimeout}) async {
-      sent.add((node: node.name, command: cmd, timeout: connectTimeout));
+        {Duration? connectTimeout,
+        Duration? runTimeout,
+        int? maxOutputBytes}) async {
+      sent.add((
+        node: node.name,
+        command: cmd,
+        timeout: connectTimeout,
+        limits: (runTimeout, maxOutputBytes),
+      ));
       return 'output of ${node.name}';
     }
 
     final dir = Directory.systemTemp;
     const timeout = Duration(seconds: 7);
+    const limits =
+        CommandLimits(timeout: Duration(seconds: 21), maxOutputBytes: 4242);
     tools = {
       'systemctl': SystemCtl(
           workingDir: dir,
           sshKeyName: 'key',
           provider: provider,
           sshConnectTimeout: timeout,
+          commandLimits: limits,
           runRemote: record),
       'journalctl': JournalCtl(
           workingDir: dir,
           sshKeyName: 'key',
           provider: provider,
           sshConnectTimeout: timeout,
+          commandLimits: limits,
           runRemote: record),
       'cscli': Cscli(
           workingDir: dir,
           sshKeyName: 'key',
           provider: provider,
           sshConnectTimeout: timeout,
+          commandLimits: limits,
           runRemote: record),
       'etcd': ControlPlaneEtcd(
           workingDir: dir,
           sshKeyName: 'key',
           provider: provider,
           sshConnectTimeout: timeout,
+          commandLimits: limits,
+          runRemote: record),
+      'remote-command': RemoteCommand(
+          workingDir: dir,
+          sshKeyName: 'key',
+          provider: provider,
+          sshConnectTimeout: timeout,
+          commandLimits: limits,
           runRemote: record),
     };
+  });
+
+  test('system-stats passes the limits on', () async {
+    final limits = <(Duration?, int?)>[];
+    await SystemStats(
+      workingDir: Directory.systemTemp,
+      sshKeyName: 'key',
+      provider: provider,
+      commandLimits: const CommandLimits(
+          timeout: Duration(seconds: 21), maxOutputBytes: 4242),
+      runRemote: (_, _, _,
+          {connectTimeout, runTimeout, maxOutputBytes}) async {
+        limits.add((runTimeout, maxOutputBytes));
+        return '';
+      },
+    ).callback(args: {'target': 'web-1', 'operation': 'all'});
+    expect(limits, [(const Duration(seconds: 21), 4242)]);
   });
 
   Future<({String text, bool isError})> call(
@@ -118,6 +166,7 @@ void main() {
       'options': '-o json',
     },
     'etcd': {'query': 'get /x --prefix'},
+    'remote-command': {'command': 'df -h'},
   };
 
   group('attacks', () {
@@ -147,6 +196,8 @@ void main() {
     ordinary.forEach((tool, fields) {
       for (final field in fields.keys) {
         attacks.forEach((name, attack) {
+          // There a pipe is allowed: remote_command_rules_test.dart.
+          if (tool == 'remote-command' && name == '|') return;
           final (added, reason) = attack;
           test('$tool, $field: $name', () async {
             await expectRefused(
@@ -259,6 +310,11 @@ void main() {
         {'query': 'endpoint health --cluster'},
         ['etcdctl', 'endpoint', 'health', '--cluster'],
       ),
+      (
+        'remote-command',
+        {'command': 'stat -c "%n %s" "/etc/nixos/my file"'},
+        ['stat', '-c', '%n %s', '/etc/nixos/my file'],
+      ),
     ];
     for (final (tool, args, words) in calls) {
       test('$tool $args', () async {
@@ -270,6 +326,7 @@ void main() {
         expect(sent.single.command,
             tool == 'etcd' ? '$etcdEnvironment$quoted' : quoted);
         expect(sent.single.timeout, const Duration(seconds: 7));
+        expect(sent.single.limits, (const Duration(seconds: 21), 4242));
 
         // A shell reads the same words.
         final program = sent.single.command.split('\n').last;
@@ -291,7 +348,7 @@ void main() {
 
     test('a target without a name is an error', () async {
       for (final target in [null, '', ' , ']) {
-        for (final tool in ['systemctl', 'journalctl', 'cscli']) {
+        for (final tool in tools.keys.where((tool) => tool != 'etcd')) {
           final result =
               await call(tool, {'target': target, ...ordinary[tool]!});
           expect(result.isError, isTrue);

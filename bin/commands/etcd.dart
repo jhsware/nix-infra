@@ -11,11 +11,13 @@ import './utils.dart';
 
 
 /// Runs `etcdctl` with the arguments [args] on [node]; each argument is
-/// quoted. [connectTimeout] is passed on to [runRemote] (the MCP tool `etcd`
-/// passes `--ssh-timeout`).
+/// quoted. [connectTimeout], [runTimeout] and [maxOutputBytes] are passed on
+/// to [runRemote]: the MCP tool `etcd` gives them, the CLI has no limits.
 Future<Iterable<String>> runEtcdCtlCommand(
     Directory workingDir, List<String> args, ClusterNode node,
     {Duration? connectTimeout,
+    Duration? runTimeout,
+    int? maxOutputBytes,
     RemoteCommandRunner runRemote = runCommandOverSsh}) async {
   final cert = '/root/certs/${node.name}-client-tls';
   final cmdScript = [
@@ -27,7 +29,9 @@ Future<Iterable<String>> runEtcdCtlCommand(
     shellCommand(['etcdctl', ...args]),
   ].join('\n');
   final inp = await runRemote(workingDir, node, cmdScript,
-      connectTimeout: connectTimeout);
+      connectTimeout: connectTimeout,
+      runTimeout: runTimeout,
+      maxOutputBytes: maxOutputBytes);
   final tmp = inp.split('\n');
   final outp = tmp.map((str) => '${node.name}: $str');
   return outp;

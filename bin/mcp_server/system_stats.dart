@@ -34,7 +34,12 @@ Operations:
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
+    this.runRemote = runCommandOverSsh,
   });
+
+  /// Runs a command on a node; a test passes a function that records it.
+  final RemoteCommandRunner runRemote;
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
@@ -97,8 +102,10 @@ Operations:
     // Run command on all nodes in parallel
     final List<Future<String>> futures = nodes.map((node) async {
       try {
-        final output = await runCommandOverSsh(workingDir, node, command,
-            connectTimeout: sshConnectTimeout);
+        final output = await runRemote(workingDir, node, command,
+            connectTimeout: sshConnectTimeout,
+            runTimeout: commandLimits.timeout,
+            maxOutputBytes: commandLimits.maxOutputBytes);
         return '--- ${node.name} (${node.ipAddr}) ---\n$output';
       } catch (e) {
         return '--- ${node.name} (${node.ipAddr}) ---\nError: $e';

@@ -91,7 +91,8 @@ void main() {
           'echo start; sleep 40 & echo \$! \$\$ | tr " " "\\n" '
           '> ${pidFile.path}; wait; echo late',
           seconds: 1);
-      expect(clock.elapsed, lessThan(const Duration(seconds: 8)));
+      // With room for a slow login: the command itself would take 40 s.
+      expect(clock.elapsed, lessThan(const Duration(seconds: 20)));
       expect(result.output, 'start\n[nix-infra: stopped after 1 s]\n');
       expect(result.succeeded, isFalse);
       await expectGone(pidFile);

@@ -78,9 +78,10 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('help is allowed', () {
-        final result = SystemctlCommandParser.validate('help');
-        expect(result.isAllowed, isTrue);
+      test('help is refused: it starts man', () {
+        final result = SystemctlCommandParser.validate('help nginx');
+        expect(result.isAllowed, isFalse);
+        expect(result.reason, contains('"help"'));
       });
 
       test('no command (defaults to list-units) is allowed', () {

@@ -52,11 +52,10 @@ class SystemctlValidationResult {
 class SystemctlCommandParser {
   /// Commands that are safe (read-only, query-only operations)
   static const Set<String> allowedCommands = {
-    // Query commands
+    // Query commands (not `help`: it starts `man`, also with --no-pager)
     'status',
     'show',
     'cat',
-    'help',
 
     // List commands
     'list-units',

@@ -30,6 +30,7 @@ class ControlPlaneEtcd extends NodeCommandTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
     super.runRemote,
   });
 
@@ -57,7 +58,10 @@ class ControlPlaneEtcd extends NodeCommandTool {
 
     final outp = await runEtcdCtlCommand(
         workingDir, EtcdCommandParser.buildCommand(parsed), nodes.first,
-        connectTimeout: sshConnectTimeout, runRemote: runRemote);
+        connectTimeout: sshConnectTimeout,
+        runTimeout: commandLimits.timeout,
+        maxOutputBytes: commandLimits.maxOutputBytes,
+        runRemote: runRemote);
     return textResult(outp.join('\n'));
   }
 }

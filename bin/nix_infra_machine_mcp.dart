@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dotenv/dotenv.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/providers/providers.dart';
+import 'mcp_server/command_limits.dart';
 import 'mcp_server/remote_command.dart';
 import 'mcp_server/available_nodes.dart';
 import 'mcp_server/filesystem.dart';
@@ -37,6 +38,10 @@ void main(List<String> arguments) async {
   // default (10s) so unreachable servers fail fast. Increase with
   // --ssh-timeout=<seconds> when on a poor internet connection.
   final sshConnectTimeout = Duration(seconds: sshTimeoutSeconds);
+
+  // How long a command of a tool may run on a node, and how much it may
+  // print: --command-timeout=<seconds> and --max-output=<bytes>.
+  final commandLimits = commandLimitsOrExit(arguments);
 
   late final Directory workingDir;
   try {
@@ -91,6 +96,7 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
@@ -122,6 +128,7 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
@@ -138,6 +145,7 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
@@ -179,6 +187,7 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
@@ -211,6 +220,7 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(

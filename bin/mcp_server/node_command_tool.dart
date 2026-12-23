@@ -13,6 +13,7 @@ abstract class NodeCommandTool extends McpTool {
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
     this.runRemote = runCommandOverSsh,
   });
 
@@ -31,7 +32,9 @@ abstract class NodeCommandTool extends McpTool {
 
     final outputs = await Future.wait(nodes.map((node) => runRemote(
         workingDir, node, command,
-        connectTimeout: sshConnectTimeout)));
+        connectTimeout: sshConnectTimeout,
+        runTimeout: commandLimits.timeout,
+        maxOutputBytes: commandLimits.maxOutputBytes)));
     return textResult(outputs.join('\n'));
   }
 }

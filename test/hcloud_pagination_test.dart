@@ -9,6 +9,8 @@ import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/types.dart';
 import 'package:test/test.dart';
 
+import 'support/fake_ssh_agent.dart' show fakeKeyBlob;
+
 /// A server object of `GET /v1/servers`, with the fields that are read.
 Map<String, dynamic> server(int id) => {
       'id': id,
@@ -152,16 +154,26 @@ void main() {
   });
 
   group('SSH keys', () {
-    // Not read: the key is found, so no public key is registered.
-    final workingDir = Directory('/nonexistent');
+    final publicKey =
+        'ssh-ed25519 ${base64.encode(fakeKeyBlob('ssh-ed25519'))}';
     final pages = [
       [
-        {'id': 11, 'name': 'other-key'}
+        {'id': 11, 'name': 'other-key', 'public_key': publicKey}
       ],
       [
-        {'id': 12, 'name': 'my-key'}
+        {'id': 12, 'name': 'my-key', 'public_key': publicKey}
       ],
     ];
+    late Directory workingDir;
+
+    setUp(() {
+      workingDir = Directory.systemTemp.createTempSync('nix_infra_hcloud_');
+      File('${workingDir.path}/ssh/my-key.pub')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('$publicKey\n');
+    });
+
+    tearDown(() => workingDir.deleteSync(recursive: true));
 
     test('add: a key on the second page is not registered again', () async {
       await provider((r) => listPage(r, 'ssh_keys', pages))

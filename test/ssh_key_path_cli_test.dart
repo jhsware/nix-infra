@@ -204,7 +204,7 @@ void main() {
           expect(result.node.getEffectiveSshKeyPath(dir.path),
               equals(path.normalize('${dir.path}/ssh/test-key')));
           expect(result.publicKey, equals(_testKeyPublicKey));
-          expect(result.registered, equals('$_testKeyPublicKey\n'));
+          expect(result.registered, equals(_testKeyPublicKey));
           expect(output, isNot(contains(_variable)));
         });
 
@@ -218,10 +218,13 @@ void main() {
           final provider = (await getProvider(
               dir, env, resolveSshKeyName(null, env))) as HetznerCloud;
 
-          // ssh/test-key.pub is missing: the same error as without the
-          // variable, not the public key of other/id_other.
-          await expectLater(provider.publicKeyForRegistration(dir, 'test-key'),
-              throwsA(isA<FileSystemException>()));
+          // ssh/test-key.pub is missing and ssh/test-key is no key: the same
+          // error as without the variable, not the public key of
+          // other/id_other.
+          await expectLater(
+              provider.publicKeyForRegistration(dir, 'test-key'),
+              throwsA(isA<Exception>().having((e) => '$e', 'message',
+                  contains('derive the public key from ${dir.path}/ssh/'))));
         });
 
         test('no key name: the same error as without $_variable', () async {

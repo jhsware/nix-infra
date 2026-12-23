@@ -8,6 +8,7 @@ import 'package:http/http.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
 import 'package:nix_infra/ssh_key_map.dart';
+import 'package:nix_infra/ssh_key_path.dart';
 import 'package:nix_infra/types.dart';
 import 'provider.dart';
 
@@ -277,21 +278,24 @@ class HetznerCloud implements InfrastructureProvider {
     return servers.first.ipAddr;
   }
 
-  /// The public key that [addSshKeyToCloudProvider] registers as [keyName]:
+  /// The public key that [addSshKeyToCloudProvider] registers as [keyName],
+  /// and that a key of that name at Hetzner must be:
   ///
   /// - With a key map ([_sshKeyMapPath], `SSH_KEY_MAP_PATH`): the public key
   ///   of its `default` entry, which the agent lists for that fingerprint
   ///   (design §6.3). A key map without `default`, or whose `default` is
   ///   not available, throws a readable Exception.
-  /// - Otherwise `<workingDir>/ssh/<keyName>.pub`. A missing file throws a
-  ///   [FileSystemException], as before.
+  /// - Otherwise the one of `<workingDir>/ssh/<keyName>`: its `.pub` file, or
+  ///   else derived from the private key (`publicKeyOfKeyFile` of
+  ///   lib/ssh_key_path.dart). Without both files it throws a
+  ///   [FileSystemException].
   Future<String> publicKeyForRegistration(
       Directory workingDir, String keyName) async {
     final keyMapPath = _sshKeyMapPath;
     if (keyMapPath != null) {
       return _publicKeyOfDefaultEntry(workingDir, keyMapPath, keyName);
     }
-    return await File('${workingDir.path}/ssh/$keyName.pub').readAsString();
+    return publicKeyOfKeyFile('${workingDir.path}/ssh/$keyName');
   }
 
   /// The public key of the `default` entry of the key map at [keyMapPath].
@@ -334,53 +338,82 @@ class HetznerCloud implements InfrastructureProvider {
     );
   }
 
+  /// Throws an [Exception] with both fingerprints and [advice] when [sshKey],
+  /// the key object of the Hetzner API with the name [keyName], is another key
+  /// than the one of this project ([publicKeyForRegistration]). The comment of
+  /// a key does not count.
+  Future<void> _checkSameKey(Directory workingDir, String keyName,
+      dynamic sshKey, {required String advice}) async {
+    final own = parsePublicKeyLine(
+        await publicKeyForRegistration(workingDir, keyName));
+    if (own == null) {
+      throw Exception('The public key "$keyName" of this project is not an '
+          'OpenSSH public key. It cannot be compared with the key of that '
+          'name at Hetzner Cloud.');
+    }
+    final publicKey = sshKey['public_key'];
+    final registered =
+        publicKey is String ? parsePublicKeyLine(publicKey) : null;
+    if (registered == own) return;
+    throw Exception('The SSH key "$keyName" at Hetzner Cloud is not the key '
+        'of this project.\n'
+        'At Hetzner Cloud: ${registered?.fingerprint ?? 'not readable'}\n'
+        'In this project:  ${own.fingerprint}\n'
+        '$advice');
+  }
+
+  /// Registers the public key of this project ([publicKeyForRegistration]) as
+  /// [keyName], unless it is registered under that name.
+  ///
+  /// Throws an [Exception] when [keyName] is another key at Hetzner: a server
+  /// that is created with that name would trust it.
   @override
   Future<void> addSshKeyToCloudProvider(
       Directory workingDir, String keyName) async {
     final sshKey = await _findSshKey(keyName);
 
-    if (sshKey == null) {
-      final pubKeyBody = await publicKeyForRegistration(workingDir, keyName);
-
-      final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
-      final response = await _client.post(url,
-          headers: _getHeaders(),
-          body: jsonEncode({
-            'name': keyName,
-            'public_key': pubKeyBody,
-          }));
-
-      if (response.statusCode == 201) {
-        echo('SSH key added successfully.');
-      } else {
-        final errBody = JsonDecoder().convert(response.body);
-        if (errBody['error']['code'] == 'uniqueness_error') {
-          echo(errBody['error']['message']);
-        } else {
-          echo('Failed to add SSH key: ${response.body}');
-        }
-      }
+    if (sshKey != null) {
+      await _checkSameKey(workingDir, keyName, sshKey,
+          advice: 'nix-infra does not use it. Choose another key name, or '
+              'rename the key at Hetzner Cloud.');
+      return;
     }
 
-    // if ! hcloud ssh-key describe $SSH_KEY_NAME 1>/dev/null; then
-    //   if [ ! -f ${workingdir.path}/ssh/$SSH_KEY_NAME.pub ]; then
-    //     echo "The ssh-key could not be found on this machine, these are available:"
-    //     ls $HOME/.ssh/*.pub
-    //     exit -1
-    //   fi
-    //   echo "SSH-key not registered with hetzner cloud, adding..."
-    //   hcloud ssh-key create --name $SSH_KEY_NAME --public-key-from-file $HOME/.ssh/$SSH_KEY_NAME.pub
-    // fi
+    final pubKeyBody = await publicKeyForRegistration(workingDir, keyName);
+
+    final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
+    final response = await _client.post(url,
+        headers: _getHeaders(),
+        body: jsonEncode({
+          'name': keyName,
+          'public_key': pubKeyBody,
+        }));
+
+    if (response.statusCode == 201) {
+      echo('SSH key added successfully.');
+    } else {
+      final errBody = JsonDecoder().convert(response.body);
+      if (errBody['error']['code'] == 'uniqueness_error') {
+        echo(errBody['error']['message']);
+      } else {
+        echo('Failed to add SSH key: ${response.body}');
+      }
+    }
   }
 
+  /// Removes the key [keyName] at Hetzner.
+  ///
+  /// Throws an [Exception], and removes nothing, when it is another key than
+  /// the one of this project ([publicKeyForRegistration]).
   @override
   Future<void> removeSshKeyFromCloudProvider(
       Directory workingDir, String keyName) async {
-    // TODO: Should we check that we have a matching publickey so
-    // we don't remove one by mistake?
     final sshKey = await _findSshKey(keyName);
 
     if (sshKey != null) {
+      await _checkSameKey(workingDir, keyName, sshKey,
+          advice: 'It was not removed. To remove it anyway, use the Hetzner '
+              'Cloud Console.');
       final url = Uri.https(hetznerApiHost, '/v1/ssh_keys/${sshKey['id']}');
       final response = await _client.delete(
         url,

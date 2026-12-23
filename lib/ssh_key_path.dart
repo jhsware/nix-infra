@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import 'package:nix_infra/ssh_agent.dart' show sshKeyFingerprint;
+
 // The public key of a private key file: `<file>.pub` when it exists, else
 // derived from the private key (docs/analysis/
 // 2026-11-17-ssh-key-resolution-external-identities.md §5.2). The public key
@@ -51,6 +53,28 @@ Future<String> publicKeyOfKeyFile(String privateKeyPath) async {
         '$privateKeyPath.pub does not exist: the SSH key ${e.reason}');
   }
 }
+
+/// A public key, without its comment: the type, the key text (base64), and
+/// the SHA-256 fingerprint in the form that `ssh-add -l` prints. Two of them
+/// are equal when they are the same key.
+typedef SshPublicKey = ({String type, String key, String fingerprint});
+
+/// The key of the OpenSSH public key line [line], or null when it is not one:
+/// `<type> <base64>`, and a comment that is ignored.
+SshPublicKey? parsePublicKeyLine(String line) {
+  final fields = line.trim().split(RegExp(r'\s+'));
+  if (fields.length < 2) return null;
+  final [type, key, ...] = fields;
+  final Uint8List blob;
+  try {
+    blob = base64.decode(key);
+  } on FormatException {
+    return null;
+  }
+  if (_firstSshString(blob) != type) return null;
+  return (type: type, key: key, fingerprint: sshKeyFingerprint(blob));
+}
+
 /// Why a key cannot be used, as the end of a sentence that starts with
 /// "The SSH key". Never holds key text.
 class _SshKeyError implements Exception {

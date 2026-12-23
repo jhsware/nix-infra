@@ -131,7 +131,7 @@ ssh-add $WORK_DIR/ssh/$SSH_KEY
 echoLog "Starting..."
 for i in {1..5}; do
   _start=$(date +%s)
-  $NIX_INFRA provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \

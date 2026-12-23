@@ -259,7 +259,7 @@ Executes an action script (`app_modules/<app-module>/action.sh`) on target nodes
 | `--target` | Yes | Target nodes |
 | `--app-module` | Yes | App module containing the action script |
 | `--cmd` | Yes | Command to pass to the action script |
-| `--env-vars` | No | Comma-separated environment variables |
+| `--env-vars` | No | Comma-separated environment variables. Not for secrets, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions) |
 | `--save-as-secret` | No | Save the action output as an encrypted secret |
 
 The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).

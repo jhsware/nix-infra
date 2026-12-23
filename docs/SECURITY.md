@@ -41,11 +41,13 @@ Key properties:
 
 **The `secrets/` directory must stay ignored in git.** The project templates have `secrets/*` in `.gitignore`. Secret files are not meant for version control: legacy files are readable by anyone, and v2 files are only as strong as the key.
 
-The files key (`SECRETS_PASS`) is typed interactively at each command invocation, set as an environment variable, or read from `.env`; the environment wins over `.env` (see [SECRETS.md](./SECRETS.md#the-key-secrets_pass)). See [Known Limitations](#known-limitations) for the implications of this.
+The files key (`SECRETS_PASS`) is typed interactively at each command invocation (what you type is not shown), set as an environment variable, or read from `.env`; the environment wins over `.env` (see [SECRETS.md](./SECRETS.md#the-key-secrets_pass)). See [Known Limitations](#known-limitations) for the implications of this.
 
 ## Secrets in Transit
 
-When deploying secrets to nodes, the decrypted secret value is **piped via stdin** through an SSH tunnel. This is a deliberate design choice — secrets never appear in command-line arguments where they could be visible via `ps` on either the local or remote machine.
+When deploying secrets to nodes, the decrypted secret value is **piped via stdin** through an SSH tunnel. This is a deliberate design choice — during deployment a secret never appears in command-line arguments, where it could be visible via `ps` on either the local or remote machine.
+
+This is not true for a value that you put on the command line yourself: `secrets store --secret=<value>`, `action --env-vars` and `action --cmd` are visible via `ps` (for `action` also on the node) and stay in your shell history. Use `--secret-file` or stdin to store a secret, and let `action.sh` read a deployed secret: see [Storing Secrets](./SECRETS.md#storing-secrets) and [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
 
 ```
 stdin → SSH tunnel → systemd-creds encrypt - /root/secrets/<name>

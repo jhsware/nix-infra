@@ -37,34 +37,50 @@ systemd --> application : decrypt
 
 ## Storing Secrets
 
-The `secrets store` command accepts secret values from three sources:
+The `secrets store` command accepts secret values from three sources. Use a file or stdin; both take values with one or several lines.
 
-### Inline Value (single-line secrets)
-
-```sh
-nix-infra secrets store --name="api-key" --secret="sk-xxxxxxxxxxxxx"
-```
-
-### From a File (multi-line secrets)
+### From a File
 
 ```sh
 nix-infra secrets store --name="github-netrc" --secret-file="./github-netrc"
 ```
 
+Delete the file afterwards, and do not commit it.
+
 ### Piped via stdin
 
 ```sh
-cat ./github-netrc | nix-infra secrets store --name="github-netrc"
+# From a program that prints the secret, such as a password manager
+pass show api-key | nix-infra secrets store --name="api-key"
+
+# Typed, without showing it (bash and zsh)
+read -rs VALUE && printf '%s' "$VALUE" | nix-infra secrets store --name="api-key"; unset VALUE
 ```
 
+stdin holds the secret here, so the files key cannot be asked for: set `SECRETS_PASS` in the environment or in `.env`.
+
+### Inline Value (not recommended)
+
+```sh
+nix-infra secrets store --name="log-level-token" --secret="not-a-real-secret"
+```
+
+> **Warning:** a value given with `--secret` is visible to other programs on your computer (`ps`) while the command runs, and it stays in the history of your shell. Use it only for values that are not secret, such as in a test.
+
+`--secret=<value>` takes one line only. A value with a line break is refused.
+
+### Rules for all sources
+
 The `--secret` and `--secret-file` options are mutually exclusive. If neither is provided and stdin has piped data, it will be read automatically. If no secret is provided from any source, the command exits with an error.
+
+The value must be UTF-8 text. It is stored as it is given. When it is read (`secrets read`, deployment), one line break at the end is left out and CRLF becomes LF.
 
 ### Replacing a secret
 
 `secrets store` does not replace an existing secret; it exits with an error. Add `--overwrite` to replace it:
 
 ```sh
-nix-infra secrets store --name="api-key" --secret="sk-yyyyyyyyyyyyy" --overwrite
+nix-infra secrets store --name="github-netrc" --secret-file="./github-netrc" --overwrite
 ```
 
 ## Reading Secrets
@@ -101,6 +117,20 @@ The action's stdout output is captured, encrypted, and stored as a secret. This 
 
 When the action fails (`action.sh` exits with another status than 0), nothing is saved and the command exits with code 1: `ERROR! The action failed on <node> (exit <n>); nothing was saved.` The output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
 
+## Using Secrets in Actions
+
+Do not pass a secret with `action --env-vars` or `--cmd`. nix-infra does not print them (with `--debug` it prints the names of the variables only), but both are part of a command line: `ps` can show them on your computer and on the node, and your shell history keeps them.
+
+Let `action.sh` read a secret that is deployed on the node instead:
+
+```sh
+# app_modules/postgresql/action.sh
+PGPASSWORD="$(systemd-creds decrypt /root/secrets/db-password -)"
+export PGPASSWORD
+```
+
+The secret is on the node when the configuration of that node refers to it (`[%%secrets/db-password%%]`, see [Secret Placeholders in Configuration](#secret-placeholders-in-configuration)) and was deployed. A placeholder in `--env-vars` does not help: `[%%secrets/db-password%%]` becomes the name of the secret, `db-password`, not its value.
+
 ## Encryption
 
 Secrets are encrypted locally, in the nix-infra process (OpenSSL is no longer used), and written to `secrets/<name>` as `nix-infra-secret/v2` files. The value is never passed to a child process and never written to disk in plaintext.
@@ -130,7 +160,7 @@ nix-infra looks for the files key in this order and uses the first non-empty val
 1. `SECRETS_PASS` in the process environment, for example `SECRETS_PASS=… nix-infra …`, an exported variable, a CI secret, or a sysops terminal that has `SECRETS_PASS` in its grants;
 2. `SECRETS_PASS` in the project `.env` (or the file given with `--env`);
 3. `SECRETS_PWD` (deprecated), process environment then `.env`;
-4. the interactive prompt, which is not used with `--batch`.
+4. the interactive prompt, which is not used with `--batch`. What you type is not shown. In a project without encrypted secrets the key is new, so it is asked for twice.
 
 An empty variable in the environment (`SECRETS_PASS=`) does not hide the `.env` value. A `SECRETS_PASS` in `.env` still wins over a `SECRETS_PWD` in the environment. Before 0.18.0-beta, `.env` won over the environment.
 
@@ -457,7 +487,7 @@ During deployment, nix-infra will:
 
 ## Troubleshooting
 
-**"Secret file 'name' not found"** — The secret hasn't been stored yet. Run `nix-infra secrets store --name="name" --secret="value"` to create it.
+**"Secret file 'name' not found"** — The secret hasn't been stored yet. Run `nix-infra secrets store --name="name" --secret-file="./value"` to create it.
 
 **"WARNING! Secret 'name' not found in secrets directory, skipping deployment"** — The node config references a secret that doesn't exist locally. The deployment continues but the secret won't be available on the node.
 
@@ -473,4 +503,8 @@ During deployment, nix-infra will:
 
 **"SecretKeyMismatch: The file was encrypted with the files key `<a>`, but the given key is `<b>`"** — nix-infra got a generated files key, but not the one the file was encrypted with. Find the key with id `<a>` (for example in the sysops vault) and supply that one.
 
-**"Cannot specify both --secret and --secret-file"** — The two options are mutually exclusive. Use `--secret` for inline values or `--secret-file` for file contents.
+**"Cannot specify both --secret and --secret-file"** — The two options are mutually exclusive. Use `--secret-file` (or stdin).
+
+**"Unexpected argument. A secret with several lines cannot be given with --secret=<value>"** — Use `--secret-file` or stdin. Earlier versions ignored such a value: they stored what was on stdin instead, or said that no secret was provided.
+
+**"With the secret on stdin, the files key cannot be asked for"** — Set `SECRETS_PASS` in the environment or in `.env`, or use `--secret-file` and type the key.

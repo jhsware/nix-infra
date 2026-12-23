@@ -291,7 +291,7 @@ nix-infra cluster action \
   --env-vars "DB_HOST=[%%db-1.overlayIp%%]"
 ```
 
-Action scripts in cluster mode have access to overlay IP variable substitutions (`[%%<node>.overlayIp%%]`), making it easy to reference other nodes by their overlay addresses.
+Action scripts in cluster mode have access to overlay IP variable substitutions (`[%%<node>.overlayIp%%]`), making it easy to reference other nodes by their overlay addresses. Do not pass secrets with `--env-vars` or `--cmd`, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
 
 The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).
 

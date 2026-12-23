@@ -5,6 +5,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -70,7 +71,8 @@ Future<List<String>> createNodes(
 
 /// Destroy nodes using the provided infrastructure provider.
 ///
-/// This function requires a provider that supports server destruction.
+/// This function requires a provider that supports server destruction. The
+/// host key of a node is forgotten when the provider has destroyed it.
 Future<void> destroyNodes(
   Directory workingDir,
   Iterable<ClusterNode> nodes, {
@@ -88,16 +90,37 @@ Future<void> destroyNodes(
   // 1. Find existing nodes by checking server list
   final existingNodes = (await provider.getServers()).toList();
 
-  final destroying = nodes.map((node) {
+  final destroying = nodes.map((node) async {
     if (existingNodes.any((n) => n.name == node.name)) {
       echo('Node ${node.name} exists, destroying...');
-      return provider.destroyServer(node.id);
+      await provider.destroyServer(node.id);
+      try {
+        await forgetOldHostKeys(workingDir, [node]);
+      } on HostKeyException catch (e) {
+        // The node is gone, so this is not a failure of the command.
+        echo('WARNING! The host key of ${node.name} was not forgotten. $e');
+      }
     } else {
       echo('Node ${node.name} does not exist, skipping...');
-      return Future.value();
     }
   });
   await Future.wait(destroying);
+}
+
+/// Forgets the host keys that are recorded for the addresses of [nodes], and
+/// prints what was removed.
+///
+/// Only for servers that were just created or destroyed: a cloud provider
+/// gives the address of a destroyed server to a new one. For any other
+/// machine a changed key must stop the connection.
+Future<void> forgetOldHostKeys(
+    Directory workingDir, Iterable<ClusterNode> nodes) async {
+  for (final node in nodes) {
+    for (final key in await forgetHostKeys(workingDir, node)) {
+      echo('Forgot the old host key of ${node.ipAddr} (${node.name}): '
+          '${key.fingerprint} (${key.type})');
+    }
+  }
 }
 
 /// The script that installs NixOS on [node] with nixos-infect, and reboots
@@ -296,6 +319,8 @@ Future<void> installNixos(
       echo('ERROR! $err');
     } on UnsafeValueException catch (err) {
       echo('ERROR! $err');
+    } on HostKeyException catch (err) {
+      echo('ERROR! $err');
     } catch (err) {
       if (debug) echoDebug(err.toString());
     }
@@ -328,6 +353,9 @@ Future<void> installNixos(
       await runSsh(
           workingDir, node, 'nixos-rebuild switch --fast 2>/dev/null',
           onStderr: stderr.write);
+    } on HostKeyException catch (err) {
+      // Such as a key that changed with the reboot into NixOS.
+      echo('ERROR! $err');
     } catch (_) {}
   });
 

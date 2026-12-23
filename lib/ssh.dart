@@ -704,15 +704,6 @@ Future<SshCommandResult> runActionScriptOverSsh(
   }
 }
 
-Future<void> clearKnownHosts(Iterable<ClusterNode> nodes) async {
-  final knownHosts = File('${Platform.environment['HOME']}/.ssh/known_hosts');
-  final lines = knownHosts.readAsLinesSync();
-  final newLines = lines.where((line) {
-    return !nodes.any((node) => line.startsWith(node.ipAddr));
-  });
-  await knownHosts.writeAsString(newLines.join('\n'));
-}
-
 Future<void> waitForSsh(Iterable<ClusterNode> nodes) async {
   stdout.write('- ssh: ');
   final sshSessions = nodes.map((node) async {

@@ -107,7 +107,8 @@ class ProvisionCommand extends Command {
     if (provider.supportsCreateServer) {
       provisioningServers = await provider.getServers(only: createdNodeNames);
 
-      await clearKnownHosts(provisioningServers);
+      // Only new servers: an address can have the key of an earlier one.
+      await forgetOldHostKeys(workingDir, provisioningServers);
 
       await waitForServers(
         workingDir,
@@ -115,9 +116,8 @@ class ProvisionCommand extends Command {
         provider: provider,
       );
     } else {
+      // Machines of servers.yaml keep their recorded host key.
       provisioningServers = await provider.getServers(only: nodeNames);
-
-      await clearKnownHosts(provisioningServers);
     }
 
     await waitForSsh(provisioningServers);

@@ -4,6 +4,7 @@ import 'package:nix_infra/certificates.dart';
 import 'package:nix_infra/cluster_node.dart';
 import 'package:nix_infra/control_node.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/provision.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -356,7 +357,9 @@ class DestroyCommand extends Command {
     final nodes = await provider.getServers(only: targets);
 
     await unregisterClusterNode(workingDir, nodes, ctrlNodes: ctrlNodes)
-        .catchError((_) {});
+        .catchError((error) {
+      if (error is HostKeyException) echo('WARNING! $error');
+    });
 
     // Check if provider supports destroying servers
     if (!provider.supportsDestroyServer) {

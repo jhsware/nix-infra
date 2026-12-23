@@ -6,6 +6,9 @@ if [[ "build-macos build-linux release-macos list-identities create-keychain-pro
   CMD="$1"
 fi
 
+# --local: build from any tree, for your own use
+LOCAL_BUILD=""
+
 for i in "$@"; do
   case $i in
     --env=*)
@@ -16,6 +19,9 @@ for i in "$@"; do
     --log-id=*)
     LOG_ID="${i#*=}"
     shift
+    ;;
+    --local)
+    LOCAL_BUILD="yes"
     ;;
     *)
     REST="$@"
@@ -30,24 +36,37 @@ checkVar() {
   fi
 }
 
-# Main body
-if [ "$CMD" = "build-macos" ]; then
+BINARIES="nix-infra nix-infra-machine-mcp nix-infra-cluster-mcp nix-infra-dev-mcp"
+
+buildMacos() {
   dart pub get --enforce-lockfile
   dart compile exe --verbosity error --target-os macos -o bin/nix-infra bin/nix_infra.dart
   dart compile exe --verbosity error --target-os macos -o bin/nix-infra-machine-mcp bin/nix_infra_machine_mcp.dart
   dart compile exe --verbosity error --target-os macos -o bin/nix-infra-cluster-mcp bin/nix_infra_cluster_mcp.dart
   dart compile exe --verbosity error --target-os macos -o bin/nix-infra-dev-mcp bin/nix_infra_dev_mcp.dart
+}
+
+# Main body
+if [ "$CMD" = "build-macos" ]; then
+  [ -n "$LOCAL_BUILD" ] || bash scripts/check_release_tree.sh
+  buildMacos
 fi
 
 if [ "$CMD" = "build-linux" ]; then
   # nix-shell -p podman qemu edk2
   [ -d "$(pwd)/bin/linux" ] && rm -rf "$(pwd)/bin/linux"
+  [ -n "$LOCAL_BUILD" ] || bash scripts/check_release_tree.sh
   mkdir -p "$(pwd)/bin/linux"
   ./build-linux.sh "$(pwd)/bin/linux"
   exit 0
 fi
 
 if [ "$CMD" = "release-macos" ]; then
+  if [ -n "$LOCAL_BUILD" ]; then
+    echo "ERROR: release-macos has no --local: a local build is not signed or notarised." >&2
+    exit 1
+  fi
+
   # https://scriptingosx.com/2021/07/notarize-a-command-line-tool-with-notarytool/
   checkVar "$DEV_CERTIFICATE" DEV_CERTIFICATE 
   checkVar "$DEV_APP_CERTIFICATE" DEV_APP_CERTIFICATE
@@ -69,32 +88,27 @@ if [ "$CMD" = "release-macos" ]; then
     exit 1
   fi
 
-  binaries="nix-infra nix-infra-machine-mcp nix-infra-cluster-mcp nix-infra-dev-mcp"
-  
+  # Build here, so that only binaries from the checked commit are signed
+  bash scripts/check_release_tree.sh
+  buildMacos
+
   echo "******************************************************"
-  echo "Releasing: $binaries"
+  echo "Releasing: $BINARIES"
   echo "******************************************************"
   echo
 
-  # Check that binaries exist
-  for target in $binaries; do
-    if [ ! -f "bin/$target" ]; then
-      echo "You have not yet built $target, please run '$0 build-macos' and retry the release." >&2
-      exit 1
-    fi
-  done
-
-  PKG="bin/nix-infra-installer"
+  # The name of the package in the release and in SHA256SUMS
+  PKG="bin/nix-infra-macos"
   VERSION=$(grep -E '^version: ' pubspec.yaml | awk '{print $2}')
 
   # Clean up previous build artifacts
-  [ -d "$PKG" ] && rm -rf "$PKG"
-  [ -f "$PKG.pkg" ] && rm -f "$PKG.pkg"
+  rm -rf "$PKG"
+  rm -f "$PKG.pkg" "$PKG.pkg.sha256"
 
   mkdir "$PKG"
 
   # Sign and stage all binaries
-  for target in $binaries; do
+  for target in $BINARIES; do
     cp "bin/$target" "$PKG/"
 
     # Sign the application with hardened runtime
@@ -120,6 +134,13 @@ if [ "$CMD" = "release-macos" ]; then
 
   # Staple the notarization ticket
   xcrun stapler staple "$PKG.pkg"
+
+  # Last, because stapling changes the package. RELEASING.md says how this
+  # line gets into the SHA256SUMS of the release.
+  (cd bin && shasum -a 256 nix-infra-macos.pkg > nix-infra-macos.pkg.sha256)
+  echo
+  echo "Made $PKG.pkg and $PKG.pkg.sha256:"
+  cat "$PKG.pkg.sha256"
 fi
 
 if [ "$CMD" = "list-identities" ]; then

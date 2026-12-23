@@ -458,6 +458,23 @@ Line three
         expect(matches[0]['content'], contains('target'));
       });
 
+      test('a pattern that starts with "-" is not an option of grep', () async {
+        await File('${testDir.path}/file1.txt')
+            .writeAsString('one\nwith --include=x here\n');
+
+        final result = await fs.callback(
+          args: {
+            'operation': 'search-text',
+            'path': testDirName,
+            'pattern': '--include=x',
+          },
+        );
+
+        final text = (result.content.first as TextContent).text;
+        final matches = jsonDecode(text) as List;
+        expect(matches.single['line'], 2);
+      });
+
       test('finds multiple matches in single file', () async {
         await File('${testDir.path}/multi.txt').writeAsString('''
 First match here

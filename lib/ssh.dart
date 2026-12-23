@@ -644,7 +644,7 @@ Future<SshCommandResult> runActionScriptOverSsh(
   checkPathSegment(appModule, 'app module');
   final variables = parseActionVariables(envVars);
   final remoteDir = '$remoteParentDir/.nix-infra-action-${randomHex(8)}';
-  final runCommand = runActionCommand(remoteDir, splitShellWords(cmd));
+  final actionCommand = runActionCommand(remoteDir, splitShellWords(cmd));
 
   // Create list of variable substitutions
   final substitutions = Map.fromEntries(
@@ -692,7 +692,7 @@ Future<SshCommandResult> runActionScriptOverSsh(
     await sftpWrite(sftp, envFile, '$remoteDir/env');
     await sftpSend(sftp, script.path, '$remoteDir/action.sh');
 
-    return await runWithStatus(sshClient, runCommand);
+    return await runWithStatus(sshClient, actionCommand);
   } finally {
     // Cleanup, also when the action failed or an error is thrown. An error
     // of the cleanup must not hide the result or that error.

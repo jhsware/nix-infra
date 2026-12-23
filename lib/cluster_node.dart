@@ -545,9 +545,7 @@ Future<void> triggerConfdUpdate(
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
 
-    await sshClient.run('''
-      systemctl restart confd
-    ''');
+    await sshClient.run('systemctl restart confd');
     await closeSshQuietly(sshClient);
     echo('Regenerated confd templates for ${node.name}');
   });

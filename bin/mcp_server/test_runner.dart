@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart';
 import 'package:process_run/shell.dart';
 import 'package:mcp_dart/mcp_dart.dart';
+import 'package:nix_infra/escape.dart';
 import 'mcp_tool.dart';
 import 'utils/shared.dart';
 import 'utils/test_target.dart';
@@ -240,6 +241,13 @@ cancel -- cancel a running session
       );
     }
 
+    final String command;
+    try {
+      command = runTestsCommand(operation, testName);
+    } on UnsafeValueException catch (e) {
+      return CallToolResult.fromContent(content: [TextContent(text: '$e')]);
+    }
+
     // Create session and start collecting output
     final sessionId =
         _sessionManager.createSession(operation, testName, target: target);
@@ -249,17 +257,8 @@ cancel -- cancel a running session
     // command. Without a target the tool does not set TARGET.
     final environment = withTestTarget(scriptEnvironment, target);
 
-    // Start the appropriate command
-    Stream<String> outputStream;
-    if (operation == 'run') {
-      outputStream = streamCommand(
-          workingDir, '__test__/run-tests.sh run $testName',
-          environment: environment);
-    } else {
-      outputStream = streamCommand(
-          workingDir, '__test__/run-tests.sh reset $testName',
-          environment: environment);
-    }
+    final outputStream =
+        streamCommand(workingDir, command, environment: environment);
 
     // Start collecting output in the background
     session.collectOutput(outputStream);
@@ -414,7 +413,7 @@ cancel -- cancel a running session
       return;
     }
 
-    yield* streamCommand(workingDir, '__test__/run-tests.sh run $name',
+    yield* streamCommand(workingDir, runTestsCommand('run', name),
         environment: scriptEnvironment);
   }
 
@@ -430,9 +429,20 @@ cancel -- cancel a running session
       return;
     }
 
-    yield* streamCommand(workingDir, '__test__/run-tests.sh reset $name',
+    yield* streamCommand(workingDir, runTestsCommand('reset', name),
         environment: scriptEnvironment);
   }
+}
+
+/// The command that runs `__test__/run-tests.sh` with [operation] for the
+/// test [testName], a folder in `__test__`.
+///
+/// Throws an [UnsafeValueException] for a name that is not a folder name or
+/// that the script could read as an option.
+String runTestsCommand(String operation, String testName) {
+  checkPathSegment(testName, 'test name');
+  checkOperand(testName, 'test name');
+  return '__test__/run-tests.sh $operation ${shellQuote(testName)}';
 }
 
 /// Streams command output as it becomes available.

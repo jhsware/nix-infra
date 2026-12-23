@@ -271,7 +271,8 @@ class FileSystem extends McpTool {
       '-E', // Extended regex
       '--include=${filePattern ?? '*'}', // File pattern filter
       if (!caseSensitive) '-i', // Case insensitive
-      pattern,
+      '-e', pattern, // Not an option, also when it starts with "-"
+      '--',
       dirPath,
     ];
 

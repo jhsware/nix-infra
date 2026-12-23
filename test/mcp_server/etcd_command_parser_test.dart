@@ -27,12 +27,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('watch command is allowed', () {
-        final result = EtcdCommandParser.validate('watch /mykey');
-        expect(result.isAllowed, isTrue);
-        expect(result.parsedCommand?.command, 'watch');
-      });
-
       test('member list is allowed', () {
         final result = EtcdCommandParser.validate('member list');
         expect(result.isAllowed, isTrue);
@@ -82,16 +76,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('check perf is allowed', () {
-        final result = EtcdCommandParser.validate('check perf');
-        expect(result.isAllowed, isTrue);
-      });
-
-      test('check datascale is allowed', () {
-        final result = EtcdCommandParser.validate('check datascale');
-        expect(result.isAllowed, isTrue);
-      });
-
       test('version is allowed', () {
         final result = EtcdCommandParser.validate('version');
         expect(result.isAllowed, isTrue);
@@ -99,6 +83,18 @@ void main() {
     });
 
     group('denied write/destructive commands', () {
+      test('watch is denied', () {
+        final result = EtcdCommandParser.validate('watch /mykey');
+        expect(result.isAllowed, isFalse);
+        expect(result.reason, contains('does not end'));
+      });
+
+      test('check is denied', () {
+        for (final input in ['check', 'check perf', 'check datascale']) {
+          expect(EtcdCommandParser.isAllowed(input), isFalse, reason: input);
+        }
+      });
+
       test('put is denied', () {
         final result = EtcdCommandParser.validate('put /mykey myvalue');
         expect(result.isAllowed, isFalse);
@@ -311,11 +307,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('--endpoints option is allowed', () {
-        final result = EtcdCommandParser.validate('get /key --endpoints=localhost:2379');
-        expect(result.isAllowed, isTrue);
-      });
-
       test('--hex option is allowed', () {
         final result = EtcdCommandParser.validate('get /key --hex');
         expect(result.isAllowed, isTrue);
@@ -326,9 +317,41 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('TLS options are allowed', () {
-        final result = EtcdCommandParser.validate('get /key --cacert=/path/ca.pem --cert=/path/cert.pem --key=/path/key.pem');
-        expect(result.isAllowed, isTrue);
+      test('connection, TLS and login options are denied with a reason', () {
+        for (final option in [
+          '--endpoints=localhost:2379',
+          '--endpoints localhost:2379',
+          '--discovery-srv=evil',
+          '--discovery-srv-name=evil',
+          '--cacert=/path/ca.pem',
+          '--cert=/path/cert.pem',
+          '--key=/path/key.pem',
+          '--user=root',
+          '--password=x',
+          '--insecure-discovery',
+          '--insecure-skip-tls-verify',
+          '--insecure-transport',
+        ]) {
+          final result = EtcdCommandParser.validate('get /key $option');
+          final name = option.split(RegExp('[ =]')).first;
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, startsWith('Option "$name" is not allowed - '));
+        }
+      });
+
+      test('other options that are not on the list are denied', () {
+        for (final option in [
+          '--debug',
+          '--interactive',
+          '--command-timeout=1h',
+          '--exec=id',
+          '--endpoint=http://evil:1',
+          '--',
+        ]) {
+          final result = EtcdCommandParser.validate('get /key $option');
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"${option.split('=').first}"'));
+        }
       });
     });
 
@@ -345,10 +368,10 @@ void main() {
         expect(result.parsedCommand?.arguments, ['/my key']);
       });
 
-      test('separators inside quotes are preserved', () {
+      test('separators inside quotes are denied', () {
         final result = EtcdCommandParser.validate('get "/key;with;semicolons"');
-        expect(result.isAllowed, isTrue);
-        expect(result.parsedCommand?.arguments, ['/key;with;semicolons']);
+        expect(result.isAllowed, isFalse);
+        expect(result.reason, contains('not inside quotes'));
       });
     });
 
@@ -374,7 +397,7 @@ void main() {
       });
 
       test('endpoint health check', () {
-        final result = EtcdCommandParser.validate('endpoint health --endpoints=etcd001:2379,etcd002:2379');
+        final result = EtcdCommandParser.validate('endpoint health --cluster');
         expect(result.isAllowed, isTrue);
       });
 
@@ -448,37 +471,17 @@ void main() {
     });
 
     group('buildCommand method', () {
-      test('builds valid get command', () {
-        final cmd = EtcdCommandParser.buildCommand(
-          command: 'get',
-          keys: ['/cluster/nodes'],
-          options: ['--prefix'],
-        );
-        expect(cmd, 'get /cluster/nodes --prefix');
+      List<String> build(String input) => EtcdCommandParser.buildCommand(
+          EtcdCommandParser.validate(input).parsedCommand!);
+
+      test('returns the checked arguments', () {
+        expect(build('get /cluster/nodes --prefix -w json --limit 5'),
+            ['get', '--prefix', '-w', 'json', '--limit=5', '/cluster/nodes']);
+        expect(build('MEMBER List'), ['member', 'list']);
       });
 
-      test('builds valid member list command', () {
-        final cmd = EtcdCommandParser.buildCommand(
-          command: 'member',
-          subcommand: 'list',
-        );
-        expect(cmd, 'member list');
-      });
-
-      test('returns null for invalid commands', () {
-        final cmd = EtcdCommandParser.buildCommand(
-          command: 'put',
-          keys: ['/key'],
-        );
-        expect(cmd, isNull);
-      });
-
-      test('returns null for keys with path traversal', () {
-        final cmd = EtcdCommandParser.buildCommand(
-          command: 'get',
-          keys: ['/cluster/../secrets'],
-        );
-        expect(cmd, isNull);
+      test('keeps an empty key', () {
+        expect(build('get "" --from-key'), ['get', '--from-key', '']);
       });
     });
 

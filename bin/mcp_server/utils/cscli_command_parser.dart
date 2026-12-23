@@ -1,20 +1,31 @@
-/// Parsed cscli command with validation support
-class ParsedCscliCommand {
-  final String? command;
-  final String? subcommand;
-  final List<String> options;
-  final String rawInput;
+import 'package:nix_infra/escape.dart';
 
-  ParsedCscliCommand({
-    this.command,
-    this.subcommand,
-    this.options = const [],
-    required this.rawInput,
+import 'strict_command.dart';
+
+/// A cscli command that [CscliCommandParser.validate] accepted
+class ParsedCscliCommand {
+  final String command;
+  final String? subcommand;
+  final List<CheckedOption> checkedOptions;
+
+  /// The words after the command that are not options, such as an alert id
+  final List<String> arguments;
+
+  // Private: only a checked command can reach buildCommand
+  ParsedCscliCommand._({
+    required this.command,
+    required this.subcommand,
+    required this.checkedOptions,
+    required this.arguments,
   });
+
+  /// The options as words for cscli
+  List<String> get options => [for (final o in checkedOptions) ...o.words];
 
   @override
   String toString() {
-    return 'ParsedCscliCommand(command: $command, subcommand: $subcommand, options: $options)';
+    return 'ParsedCscliCommand(command: $command, subcommand: $subcommand, '
+        'options: $options, arguments: $arguments)';
   }
 }
 
@@ -45,15 +56,13 @@ class CscliValidationResult {
 /// Only allows read-only, non-destructive commands using a whitelist approach
 class CscliCommandParser {
   /// Allowed command + subcommand pairs (whitelist)
-  /// Commands with empty sets are standalone (no subcommand required)
-  /// Commands with non-empty sets require one of the listed subcommands
+  /// Commands with empty sets have no subcommands
   static const Map<String, Set<String>> allowedCommands = {
     // Decision/alert queries
     'decisions': {'list'},
     'alerts': {'list', 'inspect'},
 
-    // Metrics (standalone)
-    'metrics': {},
+    'metrics': {'list', 'show'},
 
     // Hub queries
     'hub': {'list'},
@@ -79,6 +88,9 @@ class CscliCommandParser {
     'config': {'show'},
   };
 
+  /// Commands of [allowedCommands] that also run without a subcommand
+  static const Set<String> standaloneCommands = {'metrics', 'explain'};
+
   /// Explicitly denied destructive commands for clear error messages
   static const Map<String, Set<String>> deniedCommands = {
     'decisions': {'delete', 'add'},
@@ -96,277 +108,126 @@ class CscliCommandParser {
     'papi',
   };
 
-  /// Options that are safe for read operations
-  static const Set<String> safeOptions = {
-    '-o', '--output',
-    '--limit',
-    '--since', '--until',
-    '--type',
-    '--scope',
-    '--value',
-    '--scenario',
-    '-a', '--all',
-    '--no-pager',
-    '-d',
-    '--machine',
-    '--origin',
-    '--range',
-    '--ip',
-    '--reason',
-    '-h', '--help',
-    '--version',
-    '--color',
-    '--no-color',
+  // The options below are those of cscli 1.8. The same letter means other
+  // things in other commands (`-d` is --details or --dsn), so each command
+  // has its own list.
+
+  static const _help = OptionSpec.flag(['-h', '--help']);
+  static const _color = OptionSpec.value(['--color'], pattern: 'yes|no|auto');
+  static const _common = [
+    OptionSpec.value(['-o', '--output'], pattern: 'human|json|raw'),
+    _color,
+    _help,
+  ];
+
+  static const _filters = [
+    OptionSpec.flag(['-a', '--all']),
+    OptionSpec.value(['--since']),
+    OptionSpec.value(['--until']),
+    OptionSpec.value(['--scope']),
+    OptionSpec.value(['-v', '--value']),
+    OptionSpec.value(['-s', '--scenario']),
+    OptionSpec.value(['-i', '--ip']),
+    OptionSpec.value(['-r', '--range']),
+    OptionSpec.value(['--origin']),
+    OptionSpec.value(['-l', '--limit'], pattern: r'\d+'),
+    OptionSpec.flag(['-m', '--machine']),
+    OptionSpec.flag(['--contained']),
+  ];
+
+  static const _items = [
+    ..._common,
+    OptionSpec.flag(['-a', '--all']),
+  ];
+
+  /// The options that a caller may use with each command. A command that is
+  /// not here takes [_common].
+  static const Map<String, List<OptionSpec>> allowedOptions = {
+    'decisions list': [
+      ..._common,
+      ..._filters,
+      OptionSpec.value(['-t', '--type']),
+      OptionSpec.flag(['--no-simu']),
+    ],
+    'alerts list': [
+      ..._common,
+      ..._filters,
+      OptionSpec.value(['--type']),
+      OptionSpec.value(['--kind']),
+    ],
+    'alerts inspect': [
+      ..._common,
+      OptionSpec.flag(['-d', '--details']),
+    ],
+    'metrics': _metrics,
+    'metrics show': _metrics,
+    'hub list': _items,
+    'parsers list': _items,
+    'scenarios list': _items,
+    'postoverflows list': _items,
+    'collections list': _items,
+    'explain': [
+      ..._common,
+      OptionSpec.value(['-l', '--log']),
+      OptionSpec.value(['-t', '--type']),
+      OptionSpec.value(['--labels']),
+      OptionSpec.flag(['-v', '--verbose']),
+      OptionSpec.flag(['--failures']),
+      OptionSpec.flag(['--only-successful-parsers']),
+    ],
+    // No --output: json and raw print the whole configuration, with the
+    // password of the database.
+    'config show': [_color, _help],
   };
 
-  /// Options that could be dangerous
-  static const Set<String> dangerousOptions = {
-    '--remediation',
-    '--purge',
-    '--force',
+  static const _metrics = [
+    ..._common,
+    OptionSpec.flag(['--no-unit']),
+  ];
+
+  static const _callersFile = 'it reads a file of the caller\'s choice';
+
+  /// Why some options are not in [allowedOptions].
+  static const Map<String, String> refusedOptions = {
+    '-c': _callersFile,
+    '--config': _callersFile,
+    '-f': _callersFile,
+    '--file': _callersFile,
+    '--dsn': _callersFile,
+    '--url': 'it reaches an address of the caller\'s choice',
+    '--crowdsec': 'it names a program to run',
+    '--key': 'it can show secrets of the configuration',
   };
 
   /// Parses and validates a cscli command string
   /// Returns a validation result indicating if the command is allowed
+  ///
+  /// The command and its subcommand are the first words: the options that
+  /// are allowed depend on them.
   static CscliValidationResult validate(String input) {
-    final trimmed = input.trim();
-    if (trimmed.isEmpty) {
-      return CscliValidationResult.denied('Empty command');
+    try {
+      final words = splitStrict(input);
+      if (words.isEmpty) {
+        return CscliValidationResult.denied('Empty command');
+      }
+      return _validateWords(words);
+    } on StrictCommandException catch (e) {
+      return CscliValidationResult.denied(e.reason);
     }
+  }
 
-    // Check for command chaining attempts
-    if (_containsCommandChaining(trimmed)) {
+  static CscliValidationResult _validateWords(List<String> words) {
+    if (words.first.startsWith('-')) {
       return CscliValidationResult.denied(
-        'Command chaining (;, &&, ||, |) is not allowed for security reasons',
+        'No command specified: the command comes before the options. '
+        'Available commands: ${allowedCommands.keys.join(", ")}',
       );
     }
 
-    // Check for shell expansion attempts
-    if (_containsShellExpansion(trimmed)) {
-      return CscliValidationResult.denied(
-        'Shell expansion (\$, `, subshells) is not allowed for security reasons',
-      );
-    }
-
-    // Tokenize the command
-    final tokens = _tokenize(trimmed);
-    if (tokens.isEmpty) {
-      return CscliValidationResult.denied('Empty command after parsing');
-    }
-
-    // Parse into command, subcommand, and options
-    final parsed = _parseTokens(tokens, trimmed);
-
-    // Validate the command
-    return _validateParsedCommand(parsed);
-  }
-
-  /// Check for command chaining attempts
-  static bool _containsCommandChaining(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\') {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote) {
-        if (char == ';' || char == '|') return true;
-        if (char == '&' && next == '&') return true;
-        if (char == '|' && next == '|') return true;
-      }
-    }
-
-    return false;
-  }
-
-  /// Check for shell expansion attempts
-  static bool _containsShellExpansion(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      // Inside single quotes, no expansion occurs
-      if (inSingleQuote) continue;
-
-      // Check for expansion characters
-      if (char == '\$') return true;
-      if (char == '`') return true;
-      if (char == '(' && next == '(') return true;
-    }
-
-    return false;
-  }
-
-  /// Tokenize command string respecting quotes
-  static List<String> _tokenize(String input) {
-    List<String> tokens = [];
-    StringBuffer current = StringBuffer();
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    void addToken() {
-      if (current.isNotEmpty) {
-        tokens.add(current.toString());
-        current.clear();
-      }
-    }
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-
-      if (escaped) {
-        current.write(char);
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote && char.trim().isEmpty) {
-        addToken();
-        continue;
-      }
-
-      current.write(char);
-    }
-
-    addToken();
-    return tokens;
-  }
-
-  /// Parse tokens into structured command
-  static ParsedCscliCommand _parseTokens(List<String> tokens, String rawInput) {
-    String? command;
-    String? subcommand;
-    List<String> options = [];
-    bool expectingOptionValue = false;
-    String? currentOption;
-
-    // Options that expect a value
-    const optionsWithValues = {
-      '-o', '--output',
-      '--limit',
-      '--since', '--until',
-      '--type',
-      '--scope',
-      '--value',
-      '--scenario',
-      '-d',
-      '--machine',
-      '--origin',
-      '--range',
-      '--ip',
-      '--reason',
-      '--color',
-    };
-
-    for (final token in tokens) {
-      if (expectingOptionValue) {
-        options.add('$currentOption=$token');
-        expectingOptionValue = false;
-        currentOption = null;
-        continue;
-      }
-
-      if (token.startsWith('-')) {
-        // Handle combined option=value format
-        if (token.contains('=')) {
-          options.add(token);
-        } else if (optionsWithValues.contains(token)) {
-          expectingOptionValue = true;
-          currentOption = token;
-        } else {
-          options.add(token);
-        }
-      } else if (command == null) {
-        // First non-option token is the command
-        command = token.toLowerCase();
-      } else if (subcommand == null) {
-        // Second non-option token is the subcommand
-        subcommand = token.toLowerCase();
-      } else {
-        // Additional positional args treated as options (e.g. explain args)
-        options.add(token);
-      }
-    }
-
-    return ParsedCscliCommand(
-      command: command,
-      subcommand: subcommand,
-      options: options,
-      rawInput: rawInput,
-    );
-  }
-
-  /// Validate the parsed command
-  static CscliValidationResult _validateParsedCommand(ParsedCscliCommand parsed) {
-    if (parsed.command == null) {
-      return CscliValidationResult.denied(
-        'No command specified. Available commands: ${allowedCommands.keys.join(", ")}',
-      );
-    }
-
-    final command = parsed.command!;
+    final command = words.first.toLowerCase();
+    final second = words.length > 1 && !words[1].startsWith('-')
+        ? words[1].toLowerCase()
+        : null;
 
     // Check if entirely denied command
     if (deniedCommandsAll.contains(command)) {
@@ -376,82 +237,48 @@ class CscliCommandParser {
     }
 
     // Check if command is in the denied list with specific subcommand
-    if (deniedCommands.containsKey(command)) {
-      final deniedSubs = deniedCommands[command]!;
-      if (parsed.subcommand != null && deniedSubs.contains(parsed.subcommand)) {
-        return CscliValidationResult.denied(
-          'Command "$command ${parsed.subcommand}" is not allowed - it modifies system state',
-        );
-      }
+    if (deniedCommands[command]?.contains(second) ?? false) {
+      return CscliValidationResult.denied(
+        'Command "$command $second" is not allowed - it modifies system state',
+      );
     }
 
     // Check if command is in the allowed list
-    if (!allowedCommands.containsKey(command)) {
+    final allowedSubs = allowedCommands[command];
+    if (allowedSubs == null) {
       return CscliValidationResult.denied(
         'Command "$command" is not in the allowed list. '
         'Only read-only commands are permitted: ${allowedCommands.keys.join(", ")}',
       );
     }
 
-    final allowedSubs = allowedCommands[command]!;
-
-    // Standalone commands (empty subcommand set)
-    if (allowedSubs.isEmpty) {
-      // Validate options
-      final optionValidation = _validateOptions(parsed.options);
-      if (!optionValidation.isAllowed) {
-        return optionValidation;
-      }
-      return CscliValidationResult.allowed(parsed);
-    }
-
-    // Commands that require a subcommand
-    if (parsed.subcommand == null) {
+    // Without subcommands, the second word is an argument
+    final subcommand = allowedSubs.isEmpty ? null : second;
+    if (subcommand == null && !standaloneCommands.contains(command)) {
       return CscliValidationResult.denied(
         'Command "$command" requires a subcommand. '
         'Allowed subcommands: ${allowedSubs.join(", ")}',
       );
     }
-
-    if (!allowedSubs.contains(parsed.subcommand)) {
+    if (subcommand != null && !allowedSubs.contains(subcommand)) {
       return CscliValidationResult.denied(
-        'Subcommand "${parsed.subcommand}" is not allowed for "$command". '
+        'Subcommand "$subcommand" is not allowed for "$command". '
         'Allowed subcommands: ${allowedSubs.join(", ")}',
       );
     }
 
-    // Validate options
-    final optionValidation = _validateOptions(parsed.options);
-    if (!optionValidation.isAllowed) {
-      return optionValidation;
-    }
-
-    return CscliValidationResult.allowed(parsed);
-  }
-
-  /// Validate options
-  static CscliValidationResult _validateOptions(List<String> options) {
-    for (final option in options) {
-      // Only check options that start with -
-      if (!option.startsWith('-')) continue;
-
-      // Extract the option name (handle --option=value format)
-      String optionName;
-      if (option.contains('=')) {
-        optionName = option.split('=').first;
-      } else {
-        optionName = option;
-      }
-
-      // Check for dangerous options
-      if (dangerousOptions.contains(optionName)) {
-        return CscliValidationResult.denied(
-          'Option "$optionName" is not allowed for security reasons',
-        );
-      }
-    }
-
-    return CscliValidationResult.allowed(null);
+    final fullCommand = subcommand == null ? command : '$command $subcommand';
+    final checked = checkOptions(
+      words.sublist(subcommand == null ? 1 : 2),
+      allowedOptions[fullCommand] ?? _common,
+      refused: refusedOptions,
+    );
+    return CscliValidationResult.allowed(ParsedCscliCommand._(
+      command: command,
+      subcommand: subcommand,
+      checkedOptions: checked.options,
+      arguments: checked.operands,
+    ));
   }
 
   /// Convenience method to check if a command string is allowed
@@ -459,36 +286,15 @@ class CscliCommandParser {
     return validate(input).isAllowed;
   }
 
-  /// Build a safe cscli command string from validated components
-  static String? buildCommand({
-    required String? command,
-    String? subcommand,
-    List<String>? options,
-  }) {
-    if (command == null) return null;
-
-    final cmdLower = command.toLowerCase();
-
-    // Check if command is allowed
-    if (!allowedCommands.containsKey(cmdLower)) {
-      return null;
-    }
-
-    final allowedSubs = allowedCommands[cmdLower]!;
-    final parts = <String>[cmdLower];
-
-    // If subcommands are required, validate
-    if (allowedSubs.isNotEmpty) {
-      if (subcommand == null) return null;
-      final subLower = subcommand.toLowerCase();
-      if (!allowedSubs.contains(subLower)) return null;
-      parts.add(subLower);
-    }
-
-    if (options != null) {
-      parts.addAll(options);
-    }
-
-    return parts.join(' ');
-  }
+  /// The shell command for [parsed], with every word quoted. This, and not
+  /// the text of the caller, is what runs on a node.
+  static String buildCommand(ParsedCscliCommand parsed) => shellCommand([
+        // cscli typically needs sudo
+        'sudo',
+        'cscli',
+        parsed.command,
+        if (parsed.subcommand != null) parsed.subcommand!,
+        ...parsed.options,
+        ...parsed.arguments,
+      ]);
 }

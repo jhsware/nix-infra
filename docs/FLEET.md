@@ -98,10 +98,31 @@ During the install each node prints `NIX_INFRA_FACT` lines with its boot facts (
 | `--mutation` | No | For development: use a nixos-infect mutation for non-standard OS (e.g., VMware). Needs the two options below |
 | `--infect-commit` | No | For development: use this commit of [nixos-infect](https://github.com/jhsware/nixos-infect) (40 characters) instead of the one that the release of nix-infra pins. Needs `--infect-sha256` |
 | `--infect-sha256` | No | The SHA-256 of the script at `--infect-commit` |
+| `--batch` | No | List the existing machines and continue without asking, see below |
+| `--reinstall` | No | Also install over a machine that runs NixOS already, see below |
 
 *Required for cloud providers; ignored for self-hosted servers.
 
 The scripts that install NixOS are pinned: each node checks their SHA-256 before it runs them. The NixOS release itself is not: the install takes its newest state. See [Security — Install Scripts](./SECURITY.md#install-scripts).
+
+#### Existing machines
+
+Before it creates or changes anything, `provision` prints which servers it will create, and lists the machines that exist already with their address, provider and system (from `/etc/os-release`). NixOS replaces that system. What happens next depends on what a machine runs:
+
+| The machine runs | Without `--batch` | With `--batch` |
+|------------------|-------------------|----------------|
+| another system, such as Ubuntu | asks | installs |
+| NixOS | stops with exit code 1 | stops with exit code 1 |
+| NixOS, with `--reinstall` | asks | installs |
+| not known: it cannot be reached, or has no `/etc/os-release` | asks, and then checks it again | stops with exit code 1 |
+
+When it stops, no server is created, also not for the other names. When all servers are new, nothing is asked. A name that is not in `servers.yaml` is an error.
+
+To provision a machine that runs NixOS again, do not start with `--reinstall`. nixos-infect is not made for a machine that runs NixOS already: the install can fail, and it uses the old `hardware-configuration.nix` and `networking.nix` in `/etc/nixos` again. The safe way is:
+
+1. Rebuild the server with Ubuntu at the provider.
+2. Run `nix-infra ssh-key forget-host --target=<name>`, because its host key changes.
+3. Run `provision` without `--reinstall`.
 
 ### Step 3: Initialize Machines
 
@@ -163,6 +184,8 @@ nix-infra fleet destroy --target "web-2"
 ```
 
 Destroys cloud-provisioned machines. Only works with providers that support server destruction (e.g., Hetzner Cloud). For self-hosted servers, remove them from `servers.yaml` instead.
+
+The command lists the name, address and provider of each machine, and asks. `--batch` prints the list and does not ask. When one of the names does not exist, the command stops and no machine is destroyed.
 
 ### Upgrade NixOS
 
@@ -320,7 +343,7 @@ These options are available on all fleet subcommands:
 | `--ssh-key` | SSH key name (overrides `SSH_KEY` from `.env`) |
 | `--env` | Path to the `.env` file, absolute or relative to the working directory; a given file must exist (default: `.env` in the working directory, which may be missing). Values from the environment win. See [Configuration and `.env`](./ARCHITECTURE.md#configuration-and-env) |
 | `--debug` | Enable verbose debug logging (also accepted as a global option before the command group) |
-| `--batch` | Run non-interactively (skip confirmation prompts) |
+| `--batch` | Run non-interactively: skip the confirmation prompts, but still print what is affected. Only the commands that ask have it. Without `--batch` and without a terminal (a script, CI), a command that asks stops with exit code 1 before it changes anything. At a prompt only `y` or `yes` goes on |
 
 `SSH_KEY_MAP_PATH=<key map>` (in `.env` or the environment) names a key map: the machines that it names are reached with a key of the `ssh-agent` at `SSH_AUTH_SOCK`, and `SSH_KEY` and `--ssh-key` are then optional, except for `provision`. See [SSH keys](./ARCHITECTURE.md#ssh-keys).
 

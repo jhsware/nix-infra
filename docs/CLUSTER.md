@@ -112,8 +112,12 @@ During the install each node prints `NIX_INFRA_FACT` lines with its boot facts (
 | `--mutation` | No | For development: use a nixos-infect mutation for non-standard OS. Needs the two options below |
 | `--infect-commit` | No | For development: use this commit of [nixos-infect](https://github.com/jhsware/nixos-infect) (40 characters) instead of the one that the release of nix-infra pins. Needs `--infect-sha256` |
 | `--infect-sha256` | No | The SHA-256 of the script at `--infect-commit` |
+| `--batch` | No | List the existing machines and continue without asking |
+| `--reinstall` | No | Also install over a machine that runs NixOS already |
 
 *Required for cloud providers; ignored for self-hosted servers.
+
+When a machine with one of the names exists already, `provision` lists it with the system it runs, and asks before it installs NixOS over it. A machine that runs NixOS already stops the command, also with `--batch`, unless `--reinstall` is given; so leave the nodes of a running cluster out of `--node-names`. See the Fleet Guide, [Existing machines](./FLEET.md#existing-machines), for the rules and for the safe way to install a node again.
 
 The scripts that install NixOS are pinned: each node checks their SHA-256 before it runs them, and a wrong one is not tried again. The NixOS release itself is not pinned: the install takes its newest state. See [Security — Install Scripts](./SECURITY.md#install-scripts).
 
@@ -224,6 +228,10 @@ nix-infra cluster destroy \
 ```
 
 For cloud-provisioned nodes, this unregisters the node from etcd and destroys the server. For self-hosted servers, it unregisters from etcd only — you must remove the server from `servers.yaml` manually.
+
+The command lists the name, address and provider of each node, and asks. `--batch` prints the list and does not ask. When one of the names in `--target` or `--ctrl-nodes` does not exist, the command stops before it changes anything.
+
+A node that cannot be unregistered from etcd, for example because it does not answer, gives a warning. A cloud server is destroyed anyway; for a self-hosted server the command exits with code 1. Check with `cluster etcd nodes` whether the node is still registered.
 
 ### Upgrade NixOS
 
@@ -468,7 +476,7 @@ These options are available on all cluster subcommands:
 | `--ssh-key` | SSH key name (overrides `SSH_KEY` from `.env`) |
 | `--env` | Path to the `.env` file, absolute or relative to the working directory; a given file must exist (default: `.env` in the working directory, which may be missing). Values from the environment win. See [Configuration and `.env`](./ARCHITECTURE.md#configuration-and-env) |
 | `--debug` | Enable verbose debug logging (also accepted as a global option before the command group) |
-| `--batch` | Run non-interactively (skip confirmation prompts) |
+| `--batch` | Run non-interactively: skip the confirmation prompts, but still print what is affected. Only the commands that ask have it. Without `--batch` and without a terminal (a script, CI), a command that asks stops with exit code 1 before it changes anything. At a prompt only `y` or `yes` goes on |
 
 `SSH_KEY_MAP_PATH=<key map>` (in `.env` or the environment) names a key map: the nodes that it names are reached with a key of the `ssh-agent` at `SSH_AUTH_SOCK`, and `SSH_KEY` and `--ssh-key` are then optional, except for `provision`. See [SSH keys](./ARCHITECTURE.md#ssh-keys).
 

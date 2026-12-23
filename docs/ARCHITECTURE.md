@@ -63,7 +63,7 @@ Common options shared across command groups:
 - `--env` — Path to the `.env` file, absolute or relative to the working dir (`-d`); a given file must exist (default: `<working dir>/.env`, which may be missing). Values from the environment win; see [Configuration and `.env`](#configuration-and-env)
 - `--ssh-key` — SSH key name (overrides `SSH_KEY`; see [SSH keys](#ssh-keys) for `SSH_KEY_MAP_PATH`)
 - `--debug` — Verbose debug logging (global: `nix-infra --debug cluster ...`, or per command group)
-- `--batch` — Non-interactive mode (skips confirmations)
+- `--batch` — Non-interactive mode (skips confirmations, but still prints what is affected). Without it, a command that asks stops when there is no terminal
 
 ### Configuration and `.env`
 

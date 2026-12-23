@@ -123,7 +123,7 @@ A wrong entry stops every command with an error that names the server and the fi
 | Placement groups | ✗ |
 | SSH key management | ✗ (managed manually) |
 
-The `provision` command still works with self-hosted servers — it converts the existing OS to NixOS via nixos-infect. You just can't create or destroy servers through nix-infra.
+The `provision` command still works with self-hosted servers — it converts the existing OS to NixOS via nixos-infect. It lists the machines and asks first, and it stops when a machine runs NixOS already (see [Existing machines](./FLEET.md#existing-machines)). You just can't create or destroy servers through nix-infra.
 
 ## Hybrid Mode
 

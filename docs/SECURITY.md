@@ -211,12 +211,36 @@ A command of an MCP tool ends after 60 seconds and returns at most 1 MiB (stdout
 
 ### File Upload
 
-The MCP tool `file-upload` takes local paths inside the project folder (`--project-dir`) only. Without this limit an agent session with `file-upload` and `remote-command` could copy any file of the server user (a key file, `~/.ssh`, `.env`) to a machine and read it there.
+The MCP tool `file-upload` takes local paths inside the project folder (`--project-dir`) only, and writes only below one folder on the node. Without these limits an agent session could copy a key file of the server user or the project to a machine and read it there, or replace the system configuration of a node.
 
-- A path is relative to the project folder, not to the current folder of the MCP server. Absolute paths, `..`, hidden files and folders (`.env`, `.git`) and the folders `ssh/` (the key files) and `secrets/` at the top of the project are refused (`modules/ssh/` is allowed).
-- Paths are checked after the symbolic links are resolved, by path segments: a symbolic link that leads out of the project folder, to a hidden file, or into `ssh/` or `secrets/` is refused.
+**What may be uploaded** (`bin/mcp_server/utils/project_path.dart`)
+
+- A path is relative to the project folder, not to the current folder of the MCP server. Absolute paths, `..`, control characters, and hidden files and folders (`.env`, `.git`) are refused.
+- These files are refused, in any letter case:
+
+| Refused | Why |
+|---|---|
+| the folders `ssh/`, `secrets/` and `ca/` at the top of the project (`modules/ssh/` is allowed) | SSH keys, encrypted secrets, and the TLS keys of the nodes, which are not encrypted |
+| `servers.yaml`, `servers.yml` | the addresses and login names of the machines |
+| `env`, `*.env`, the file given with `--env` | passwords and tokens |
+| `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*` | keys |
+| the key map (`SSH_KEY_MAP_PATH`) | which key each machine uses |
+| a file with the header of a private key in it (`-----BEGIN ... PRIVATE KEY-----`), under any name | keys |
+
+- Paths are checked after the symbolic links are resolved, by path segments: a symbolic link that leads out of the project folder, to a hidden file, or to one of the refused files is refused.
 - In an uploaded folder every entry is checked: a hidden entry is skipped, any other refused entry refuses the whole call.
-- All paths are checked before a machine is looked up or contacted, and an error names only the path that the caller gave, or a path below it.
+
+**Where it is written** (`bin/mcp_server/utils/remote_path.dart`)
+
+- `remote_path` is the upload root or a folder below it, as an absolute path without `..`. The upload root is `/root/uploads`, or the folder that `nix-infra-machine-mcp` and `nix-infra-cluster-mcp` are started with: `--upload-root=<absolute path>`. A value that is not an absolute path, or is `/`, stops the start with `ERROR! ...` and exit code 2. The description of the tool names the upload root.
+- The real path of every folder and file is checked on the node before it is made or written: a symbolic link that leads out of the upload root stops the upload to that node. The upload root itself may be a symbolic link.
+- The CLI commands `fleet upload` and `cluster upload` do not have these limits.
+
+All paths are checked before a machine is looked up or contacted (except for the links on the node), and an error names only the path that the caller gave, or a path below it.
+
+### Configuration Files
+
+The MCP tool `configuration-files` lists, reads and searches `__test__/`, `app_modules/`, `modules/`, `node_types/`, `nodes/`, `cli/`, `configuration.nix` and `flake.nix` of the project folder. It follows the same rule as `file-upload` for local paths, and the real path must be in one of these places: a symbolic link that leads out of them is refused. `list-content` and `search-text` leave refused files out. The search pattern is always read as text or a regular expression, never as an option of `grep`.
 
 ### Known MCP Limitations
 
@@ -225,7 +249,8 @@ The MCP tool `file-upload` takes local paths inside the project folder (`--proje
 - `ping`, `dig` and `nslookup` send the name that the caller gives to a name server, so a caller can send data out of the network in such names.
 - The rules follow the manuals and the source of the programs; they were not all tried on a node.
 - The MCP servers are experimental and should not be considered production-hardened
-- `file-upload` checks its paths before it sends the files: a process that can write in the project folder could replace a checked file with a symbolic link in between. No MCP tool of nix-infra makes symbolic links.
+- `file-upload` checks its paths before it sends the files: a process that can write in the project folder could replace a checked file with a symbolic link in between, and a process on the node could do the same in the upload root. No MCP tool of nix-infra makes symbolic links.
+- `file-upload` and `configuration-files` know files with keys or passwords by their folder, their name and the header of a private key. They do not recognize a password in a file with an ordinary name, a key inside an archive or an encoded one, or a second hard link to such a file (except for the file of `--env` and the key map).
 
 ## Known Limitations
 

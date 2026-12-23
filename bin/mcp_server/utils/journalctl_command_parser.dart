@@ -1,14 +1,20 @@
-/// Parsed journalctl command with validation support
-class ParsedJournalctlCommand {
-  final List<String> options;
-  final List<String> matches;
-  final String rawInput;
+import 'package:nix_infra/escape.dart';
 
-  ParsedJournalctlCommand({
-    this.options = const [],
-    this.matches = const [],
-    required this.rawInput,
+import 'strict_command.dart';
+
+/// A journalctl command that [JournalctlCommandParser.validate] accepted
+class ParsedJournalctlCommand {
+  final List<CheckedOption> checkedOptions;
+  final List<String> matches;
+
+  // Private: only a checked command can reach buildCommand
+  ParsedJournalctlCommand._({
+    required this.checkedOptions,
+    required this.matches,
   });
+
+  /// The options as words for journalctl
+  List<String> get options => [for (final o in checkedOptions) ...o.words];
 
   @override
   String toString() {
@@ -42,417 +48,139 @@ class JournalctlValidationResult {
 /// Parser and validator for journalctl commands
 /// Only allows read-only, non-destructive options
 class JournalctlCommandParser {
-  /// Options that are safe (read-only operations)
-  static const Set<String> allowedOptions = {
+  /// The number of lines that is asked for when the caller gives no limit
+  static const defaultLines = 1000;
+
+  /// The options that a caller may use: they choose what is shown and how.
+  ///
+  /// `--no-tail` and `--lines=all` are left out because they undo the limit
+  /// of the lines.
+  static const List<OptionSpec> allowedOptions = [
     // Unit/service filtering
-    '-u', '--unit',
-    '-t', '--identifier',
-    '--user-unit',
+    OptionSpec.value(['-u', '--unit']),
+    OptionSpec.value(['--user-unit']),
+    OptionSpec.value(['-t', '--identifier']),
 
     // Priority/level filtering
-    '-p', '--priority',
+    OptionSpec.value(['-p', '--priority']),
+    OptionSpec.value(['--facility']),
 
     // Text filtering
-    '-g', '--grep',
-    '--case-sensitive',
+    OptionSpec.value(['-g', '--grep']),
+    OptionSpec.optionalValue(
+        ['--case-sensitive'], 'true|false|yes|no|on|off|1|0'),
 
     // Time filtering
-    '-S', '--since',
-    '-U', '--until',
-    '-b', '--boot',
+    OptionSpec.value(['-S', '--since']),
+    OptionSpec.value(['-U', '--until']),
+    OptionSpec.optionalValue(
+        ['-b', '--boot'], r'all|[0-9a-fA-F]{32}(?:[+-]\d+)?|[+-]?\d+'),
 
     // Output control
-    '-n', '--lines',
-    '-r', '--reverse',
-    '-o', '--output',
-    '-f', '--follow',
-    '-e', '--pager-end',
-    '--no-pager',
-    '-a', '--all',
-    '-q', '--quiet',
-    '--no-tail',
-    '--no-hostname',
-    '--no-full',
-    '--full',
-    '-l',
+    OptionSpec.value(['-n', '--lines'], pattern: r'\+?\d+'),
+    OptionSpec.flag(['-r', '--reverse']),
+    OptionSpec.value(['-o', '--output']),
+    OptionSpec.value(['--output-fields']),
+    OptionSpec.flag(['-e', '--pager-end']),
+    OptionSpec.flag(['--no-pager']),
+    OptionSpec.flag(['-a', '--all']),
+    OptionSpec.flag(['-q', '--quiet']),
+    OptionSpec.flag(['--no-hostname']),
+    OptionSpec.flag(['--no-full']),
+    OptionSpec.flag(['-l', '--full']),
+    OptionSpec.flag(['--utc']),
+    OptionSpec.flag(['-x', '--catalog']),
 
-    // Journal selection
-    '-m', '--merge',
-    '-k', '--dmesg',
-    '--system',
-    '--user',
-    '-D', '--directory',
-    '--file',
-    '--root',
-    '--namespace',
+    // Journal selection, all on the same machine
+    OptionSpec.flag(['-m', '--merge']),
+    OptionSpec.flag(['-k', '--dmesg']),
+    OptionSpec.flag(['--system']),
+    OptionSpec.flag(['--user']),
+    OptionSpec.value(['--namespace'], pattern: r'\*|\+?[a-zA-Z0-9._@:\-]+'),
 
     // Cursor control
-    '--cursor',
-    '--after-cursor',
-    '--show-cursor',
-    '--cursor-file',
+    OptionSpec.value(['-c', '--cursor']),
+    OptionSpec.value(['--after-cursor']),
+    OptionSpec.flag(['--show-cursor']),
 
     // Information/listing commands
-    '--list-boots',
-    '--disk-usage',
-    '--header',
-    '-F', '--field',
-    '-N', '--fields',
-    '-x', '--catalog',
+    OptionSpec.flag(['--list-boots']),
+    OptionSpec.flag(['--disk-usage']),
+    OptionSpec.flag(['--header']),
+    OptionSpec.value(['-F', '--field'], pattern: '[A-Z0-9_]+'),
+    OptionSpec.flag(['-N', '--fields']),
 
     // Verification (read-only check)
-    '--verify',
-    '--verify-key',
+    OptionSpec.flag(['--verify']),
 
     // Help
-    '-h', '--help',
-    '--version',
+    OptionSpec.flag(['-h', '--help']),
+    OptionSpec.flag(['--version']),
+  ];
 
-    // Output formatting
-    '--output-fields',
-    '--utc',
+  static const _modifies = 'it modifies journal state';
+  static const _endless = 'it does not end';
+  static const _otherJournal = 'it reads a journal of the caller\'s choice';
 
-    // Filtering by various fields
-    '--facility',
-    '_SYSTEMD_UNIT',
-    '_PID',
-    '_UID',
-    '_GID',
-    '_COMM',
-    '_EXE',
-    '_CMDLINE',
-    '_MACHINE_ID',
-    '_HOSTNAME',
-    '_TRANSPORT',
-    'SYSLOG_IDENTIFIER',
-    'SYSLOG_FACILITY',
-    'SYSLOG_PID',
-    'MESSAGE',
-    'PRIORITY',
+  /// Why some options are not in [allowedOptions].
+  static const Map<String, String> refusedOptions = {
+    '--flush': _modifies,
+    '--relinquish-var': _modifies,
+    '--smart-relinquish-var': _modifies,
+    '--rotate': _modifies,
+    '--vacuum-size': _modifies,
+    '--vacuum-time': _modifies,
+    '--vacuum-files': _modifies,
+    '--sync': _modifies,
+    '--setup-keys': _modifies,
+    '--force': _modifies,
+    '--interval': _modifies,
+    '--update-catalog': _modifies,
+    '--cursor-file': 'it writes a file',
+    '-f': _endless,
+    '--follow': _endless,
+    '--no-tail': 'it undoes the limit of the lines',
+    '-D': _otherJournal,
+    '--directory': _otherJournal,
+    '-i': _otherJournal,
+    '--file': _otherJournal,
+    '--root': _otherJournal,
+    '--image': _otherJournal,
+    '-M': _otherJournal,
+    '--machine': _otherJournal,
   };
 
-  /// Options that are dangerous (modify journal state)
-  static const Set<String> deniedOptions = {
-    // These modify or delete journal data
-    '--flush',
-    '--relinquish-var',
-    '--smart-relinquish-var',
-    '--rotate',
-    '--vacuum-size',
-    '--vacuum-time',
-    '--vacuum-files',
-    '--sync',
-
-    // Key management
-    '--setup-keys',
-    '--force',
-    '--interval',
-  };
+  /// A field match like `_SYSTEMD_UNIT=nginx.service`.
+  static final _matchPattern = RegExp(r'^[A-Z0-9_]+=.*$');
 
   /// Parses and validates a journalctl command string (options + matches)
   /// Returns a validation result indicating if the command is allowed
+  ///
+  /// Empty input is allowed: it shows the last [defaultLines] lines.
   static JournalctlValidationResult validate(String input) {
-    final trimmed = input.trim();
-    
-    // Empty input is allowed (just runs journalctl with defaults)
-    if (trimmed.isEmpty) {
-      return JournalctlValidationResult.allowed(
-        ParsedJournalctlCommand(rawInput: trimmed),
-      );
-    }
-
-    // Check for command chaining attempts
-    if (_containsCommandChaining(trimmed)) {
-      return JournalctlValidationResult.denied(
-        'Command chaining (;, &&, ||, |) is not allowed for security reasons',
-      );
-    }
-
-    // Check for shell expansion attempts
-    if (_containsShellExpansion(trimmed)) {
-      return JournalctlValidationResult.denied(
-        'Shell expansion (\$, `, subshells) is not allowed for security reasons',
-      );
-    }
-
-    // Tokenize the command
-    final tokens = _tokenize(trimmed);
-    if (tokens.isEmpty) {
-      return JournalctlValidationResult.allowed(
-        ParsedJournalctlCommand(rawInput: trimmed),
-      );
-    }
-
-    // Parse into options and matches
-    final parsed = _parseTokens(tokens, trimmed);
-
-    // Validate options
-    return _validateParsedCommand(parsed);
-  }
-
-  /// Check for command chaining attempts
-  static bool _containsCommandChaining(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\') {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote) {
-        if (char == ';' || char == '|') return true;
-        if (char == '&' && next == '&') return true;
-        if (char == '|' && next == '|') return true;
-      }
-    }
-
-    return false;
-  }
-
-  /// Check for shell expansion attempts
-  static bool _containsShellExpansion(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      // Inside single quotes, no expansion occurs
-      if (inSingleQuote) continue;
-
-      // Check for expansion characters
-      if (char == '\$') return true;
-      if (char == '`') return true;
-      if (char == '(' && next == '(') return true;
-    }
-
-    return false;
-  }
-
-  /// Tokenize command string respecting quotes
-  static List<String> _tokenize(String input) {
-    List<String> tokens = [];
-    StringBuffer current = StringBuffer();
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    void addToken() {
-      if (current.isNotEmpty) {
-        tokens.add(current.toString());
-        current.clear();
-      }
-    }
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-
-      if (escaped) {
-        current.write(char);
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote && char.trim().isEmpty) {
-        addToken();
-        continue;
-      }
-
-      current.write(char);
-    }
-
-    addToken();
-    return tokens;
-  }
-
-  /// Options that expect a value
-  static const Set<String> optionsWithValues = {
-    '-u', '--unit',
-    '-t', '--identifier',
-    '--user-unit',
-    '-p', '--priority',
-    '-g', '--grep',
-    '-S', '--since',
-    '-U', '--until',
-    '-b', '--boot',
-    '-n', '--lines',
-    '-o', '--output',
-    '-D', '--directory',
-    '--file',
-    '--root',
-    '--namespace',
-    '--cursor',
-    '--after-cursor',
-    '--cursor-file',
-    '-F', '--field',
-    '--output-fields',
-    '--facility',
-    '--verify-key',
-    '--vacuum-size',
-    '--vacuum-time',
-    '--vacuum-files',
-    '--interval',
-  };
-
-  /// Parse tokens into structured command
-  static ParsedJournalctlCommand _parseTokens(List<String> tokens, String rawInput) {
-    List<String> options = [];
-    List<String> matches = [];
-    bool expectingOptionValue = false;
-
-    for (final token in tokens) {
-      if (expectingOptionValue) {
-        options.add(token);
-        expectingOptionValue = false;
-        continue;
-      }
-
-      if (token.startsWith('-')) {
-        // Handle combined option=value format
-        if (token.contains('=')) {
-          options.add(token);
-        } else if (optionsWithValues.contains(token)) {
-          options.add(token);
-          expectingOptionValue = true;
-        } else {
-          options.add(token);
+    try {
+      final checked = checkOptions(splitStrict(input), allowedOptions,
+          refused: refusedOptions);
+      for (final match in checked.operands) {
+        if (!_matchPattern.hasMatch(match)) {
+          return JournalctlValidationResult.denied(
+            'The match "$match" is not allowed. '
+            'A match has the form FIELD=value, such as _PID=1',
+          );
         }
-      } else if (token.contains('=')) {
-        // Field matches like _SYSTEMD_UNIT=nginx.service
-        matches.add(token);
-      } else {
-        // Could be a match pattern or a value
-        matches.add(token);
+        if (match.contains('..')) {
+          return JournalctlValidationResult.denied(
+            'Path traversal ("..") is not allowed in match patterns',
+          );
+        }
       }
+      return JournalctlValidationResult.allowed(ParsedJournalctlCommand._(
+        checkedOptions: checked.options,
+        matches: checked.operands,
+      ));
+    } on StrictCommandException catch (e) {
+      return JournalctlValidationResult.denied(e.reason);
     }
-
-    return ParsedJournalctlCommand(
-      options: options,
-      matches: matches,
-      rawInput: rawInput,
-    );
-  }
-
-  /// Validate the parsed command
-  static JournalctlValidationResult _validateParsedCommand(ParsedJournalctlCommand parsed) {
-    // Check each option
-    for (final option in parsed.options) {
-      final validation = _validateOption(option);
-      if (!validation.isAllowed) {
-        return validation;
-      }
-    }
-
-    // Validate matches (field filters)
-    for (final match in parsed.matches) {
-      final validation = _validateMatch(match);
-      if (!validation.isAllowed) {
-        return validation;
-      }
-    }
-
-    return JournalctlValidationResult.allowed(parsed);
-  }
-
-  /// Validate a single option
-  static JournalctlValidationResult _validateOption(String option) {
-    // Extract the option name (handle --option=value format)
-    String optionName;
-    if (option.contains('=')) {
-      optionName = option.split('=').first;
-    } else {
-      optionName = option;
-    }
-
-    // Check if option starts with - (it should)
-    if (!optionName.startsWith('-')) {
-      // This is likely an option value, not the option itself
-      return JournalctlValidationResult.allowed(null);
-    }
-
-    // Check for explicitly denied options
-    if (deniedOptions.contains(optionName)) {
-      return JournalctlValidationResult.denied(
-        'Option "$optionName" is not allowed - it modifies journal state',
-      );
-    }
-
-    // Check if it's in the allowed list or is an option value
-    // We're lenient here - if it starts with - and isn't denied, we allow it
-    // This is because journalctl has many options and we want to be flexible
-    // while blocking the dangerous ones
-
-    return JournalctlValidationResult.allowed(null);
-  }
-
-  /// Validate a match pattern
-  static JournalctlValidationResult _validateMatch(String match) {
-    // Check for path traversal in directory-like matches
-    if (match.contains('..')) {
-      return JournalctlValidationResult.denied(
-        'Path traversal ("..") is not allowed in match patterns',
-      );
-    }
-
-    return JournalctlValidationResult.allowed(null);
   }
 
   /// Convenience method to check if a command string is allowed
@@ -460,39 +188,15 @@ class JournalctlCommandParser {
     return validate(input).isAllowed;
   }
 
-  /// Build a safe journalctl command string from validated components
-  static String? buildCommand({
-    List<String>? options,
-    List<String>? matches,
-  }) {
-    final parts = <String>[];
-
-    if (options != null) {
-      for (final option in options) {
-        // Extract option name for validation
-        String optionName;
-        if (option.contains('=')) {
-          optionName = option.split('=').first;
-        } else {
-          optionName = option;
-        }
-
-        if (deniedOptions.contains(optionName)) {
-          return null;
-        }
-        parts.add(option);
-      }
-    }
-
-    if (matches != null) {
-      for (final match in matches) {
-        if (match.contains('..')) {
-          return null;
-        }
-        parts.add(match);
-      }
-    }
-
-    return parts.join(' ');
-  }
+  /// The shell command for [parsed], with every word quoted. This, and not
+  /// the text of the caller, is what runs on a node.
+  static String buildCommand(ParsedJournalctlCommand parsed) => shellCommand([
+        'journalctl',
+        '--no-pager',
+        if (!parsed.checkedOptions.any((o) => o.isNamed('--lines')))
+          '--lines=$defaultLines',
+        for (final option in parsed.checkedOptions)
+          if (!option.isNamed('--no-pager')) ...option.words,
+        ...parsed.matches,
+      ]);
 }

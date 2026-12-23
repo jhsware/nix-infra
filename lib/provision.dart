@@ -422,7 +422,19 @@ Future<void> rebuildNixos(Directory workingDir,
   await Future.wait(rebuild);
 }
 
-/// Runs `nixos-rebuild switch` on all [nodes] in parallel and prints the
+/// The command that builds and activates the configuration in /etc/nixos.
+///
+/// With [reexec], nixos-rebuild first builds the nixos-rebuild of the new
+/// configuration and continues with that one: for a change to another
+/// release. Without it, the installed nixos-rebuild does the work.
+///
+/// `--fast` turns the re-exec off. Its newer name `--no-reexec` is refused by
+/// the nixos-rebuild of 24.05, 24.11 and 25.05. `--fast` works from 24.05 up
+/// to 26.11; from 25.11 on it prints a deprecation warning.
+String nixosRebuildCommand({bool reexec = false}) =>
+    'nixos-rebuild switch${reexec ? '' : ' --fast'} --impure';
+
+/// Runs [nixosRebuildCommand] on all [nodes] in parallel and prints the
 /// output of each node.
 ///
 /// When every node has finished, throws one [Exception] that names each node
@@ -432,10 +444,9 @@ Future<void> nixosRebuild(
     Directory workingDir, Iterable<ClusterNode> nodes) async {
   final failed = await runOnNodes(
       nodes,
-      (node) => runCommandOverSshWithStatus(
-          workingDir, node, 'nixos-rebuild switch --fast --impure'));
+      (node) =>
+          runCommandOverSshWithStatus(workingDir, node, nixosRebuildCommand()));
   if (failed.isNotEmpty) {
     throw Exception('nixos-rebuild failed on ${failed.join(', ')}');
   }
 }
-

@@ -465,6 +465,10 @@ The MCP servers take their SSH keys as the CLI does (see [SSH keys](#ssh-keys)):
 
 The dev MCP tools `test-runner` and `test-environment` take an optional `target`: `test-runner` for `run` and `reset`, `test-environment` for `create` and `status`. It is passed to `__test__/run-tests.sh` as the environment variable `TARGET`, never on the command line. Only letters, digits, `-` and `_` are accepted (at most 63 characters, the first a letter or digit); other values are refused, and no script is started. Without a target the tool does not set `TARGET` and the default of the script applies. `destroy` of `test-environment` takes no target. It refuses one, also a valid one, with `destroy takes no target: it always uses the default node of run-tests.sh`, and starts no script. So `destroy` always tears down the default node of the script. The responses of these operations, `get_output` and `list_sessions` show the target (null without one). A project's `run-tests.sh` must read the variable, for example `TARGET="${TARGET:-testnode001}"` instead of a fixed `TARGET=testnode001`.
 
+The scripts of these two tools get a chosen set of variables, not the whole environment of the server; `--pass-env=<NAME,...>` at the start of `nix-infra-dev-mcp` adds names. `HCLOUD_TOKEN` and the passwords are not in the set: keep them in the `.env` of the project, or name them. See [Test Scripts](./SECURITY.md#test-scripts). The tool `nix-prefetch-url` downloads only `https` URLs from public addresses, at most 500 MiB in 5 minutes. See [`nix-prefetch-url`](./SECURITY.md#nix-prefetch-url).
+
+All three servers write one line of JSON for each tool call to stderr, and with `--call-log=<file>` also to a file: the time, the server, the tool, `target`, `operation`, the outcome and the duration, but no command, path or answer. See [Call Log](./SECURITY.md#call-log). Only the protocol goes to stdout: `bin/mcp_server/utils/stdio_server.dart` sends every other output of the process, also of a package, to stderr. So start a server with `runMcpServer`, and do not make a transport of your own.
+
 ## Node Lifecycle
 
 1. **Provision** — Create server and install NixOS

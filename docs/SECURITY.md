@@ -13,7 +13,7 @@ This means:
 - All remote operations are performed as root over SSH
 - There is no multi-user access control — a single operator (or CI pipeline) manages the fleet
 
-This is appropriate for small-to-medium self-hosted infrastructure. If you need multi-tenant access control, audit logging, or role-based permissions, you'll need additional tooling on top of nix-infra.
+This is appropriate for small-to-medium self-hosted infrastructure. If you need multi-tenant access control, audit logging, or role-based permissions, you'll need additional tooling on top of nix-infra. The MCP servers write a line for each tool call (see [Call Log](#call-log)); the CLI keeps no record.
 
 ## Transport Security
 
@@ -314,6 +314,49 @@ All paths are checked before a machine is looked up or contacted (except for the
 ### Configuration Files
 
 The MCP tool `configuration-files` lists, reads and searches `__test__/`, `app_modules/`, `modules/`, `node_types/`, `nodes/`, `cli/`, `configuration.nix` and `flake.nix` of the project folder. It follows the same rule as `file-upload` for local paths, and the real path must be in one of these places: a symbolic link that leads out of them is refused. `list-content` and `search-text` leave refused files out. The search pattern is always read as text or a regular expression, never as an option of `grep`.
+
+### `nix-prefetch-url`
+
+The tool `nix-prefetch-url` of `nix-infra-dev-mcp` downloads a URL that the caller chooses (`bin/mcp_server/utils/https_download.dart`):
+
+- Only `https` URLs without a user name or password. It follows at most 5 redirects, and checks the target of each one in the same way.
+- Only public addresses: a host with an address of this computer, of a private or link-local network, or of another reserved range is refused. The name is looked up once, and the tool connects to the address that it checked. It therefore uses no proxy (`https_proxy` has no effect).
+- At most 500 MiB and 5 minutes. With `unpack`, the content of the archive may have at most 2 GiB. The time limit is for the download, not for the unpacking.
+- The body is hashed as it arrives, or written to a temporary folder for `unpack`, which is removed afterwards. While an archive is hashed, each of its files is read into memory, one at a time.
+
+The caller sees the hashes, the size and the error, not the content. The URL itself reaches the server that it names, so a caller can send data out in it.
+
+### Test Scripts
+
+`test-runner` and `test-environment` of `nix-infra-dev-mcp` run `__test__/run-tests.sh` of the project as your user, and the caller reads its output. The script does not get the whole environment of the server, only these variables (`bin/mcp_server/utils/script_environment.dart`):
+
+- `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `TERM`, `SSH_AUTH_SOCK`, and `NIX_*` (`NIX_INFRA` included);
+- settings that are not secret: `WORK_DIR`, `NIXOS_VERSION`, `TEMPLATE_REPO`, `TEMPLATE_REPO_BRANCH`, `SSH_KEY`, `SSH_KEY_MAP_PATH`, `SSH_EMAIL`, `CTRL_NODES`, `CERT_*`;
+- `TARGET`, when the caller gives a target;
+- those that you name at the start of the server: `--pass-env=<NAME,...>`, for example `--pass-env=HCLOUD_TOKEN`. A name that is not set in the environment of the server is left out. A value that is not a list of names stops the start with `ERROR! ...` and exit code 2.
+
+Tokens and passwords such as `HCLOUD_TOKEN` and `SECRETS_PASS` are not on the list. The CLI reads them from the `.env` of the project; a script that needs one itself must read that file, or you pass the variable. `NIX_CONFIG` is passed: when it holds an access token, the script gets it.
+
+This keeps other secrets of your session out of the output. It is no sandbox: the script can read every file that you can read.
+
+### Call Log
+
+Each of the three MCP servers writes one line for each tool call, when the call ends, to stderr:
+
+```json
+{"time":"2026-12-23T10:15:30.123456Z","server":"nix-infra-machine-mcp","tool":"systemctl","target":"web-1","operation":null,"outcome":"ok","ms":412}
+```
+
+- `time` is the start of the call in UTC, `ms` how long it took.
+- `target` and `operation` are the arguments of these names, cut after 200 characters, or `null`. A line is JSON in plain ASCII, so a caller cannot write a line of their own.
+- `outcome` is `ok`; `refused`, when a check of the server refused the call or a part of it; or `error`, when the call or a part of it failed. A command that ran on the node counts as `ok`, whatever its exit code.
+- **Not logged**, because it can hold secrets: the command, paths, URLs, search patterns, the name of a test, and the answer. A call of a tool that does not exist has no line. The test scripts run on after the call that starts them: `ms` and `outcome` are of the start.
+
+**A file.** `--call-log=<file>` also adds the lines to a file, which only you can read (mode 0600, also set on a file that exists). A relative path is taken from the folder in which the server starts, and `~` is not expanded. Several servers can use the same file. A file that cannot be opened stops the start with `ERROR! ...` and exit code 2. The server keeps the file open: restart it after you moved or deleted the file.
+
+**Where stderr goes** depends on the MCP client: many write it to a log file of their own, some drop it. Other messages are there too, and a line can follow the progress characters of a connection (`:`) without a line break. Use `--call-log` when a program reads the lines, or when you want to keep them.
+
+The log is a record for you, not a protection: a process of your user can change the file.
 
 ### Known MCP Limitations
 

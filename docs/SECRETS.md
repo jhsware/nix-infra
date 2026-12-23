@@ -99,6 +99,8 @@ nix-infra fleet action \
 
 The action's stdout output is captured, encrypted, and stored as a secret. This only works with a single target node (you cannot save multiple secrets at once).
 
+When the action fails (`action.sh` exits with another status than 0), nothing is saved and the command exits with code 1: `ERROR! The action failed on <node> (exit <n>); nothing was saved.` The output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
+
 ## Encryption
 
 Secrets are encrypted locally, in the nix-infra process (OpenSSL is no longer used), and written to `secrets/<name>` as `nix-infra-secret/v2` files. The value is never passed to a child process and never written to disk in plaintext.
@@ -272,8 +274,8 @@ When `deploy-apps` runs, the deployment pipeline handles secrets automatically. 
 2. **Check and read the secrets locally** — `prepareAppDeployment()` checks each name, and `loadSecretsForDeploy()` processes each expected secret once, before anything is written to a node:
    - Reads and decrypts the secret locally using `SECRETS_PASS`
    - Applies variable substitutions (node IPs, overlay IPs, etc.)
-3. **Deploy secrets** — `deploySecretsOnNode()` encrypts each secret on the remote node with `systemd-creds encrypt` into `/root/secrets/`.
-4. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` (chmod 0400) on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build.
+3. **Deploy secrets** — `deploySecretsOnNode()` encrypts each secret on the remote node with `systemd-creds encrypt` into `/root/secrets/`. When that fails, the command stops with `ERROR: Encrypting the secret "<name>" failed on <node> (exit <n>)`.
+4. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` (chmod 0400) on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build. When a step fails (such as a secret that the node cannot decrypt), the command stops with `ERROR: The netrc bootstrap failed on <node> (exit <n>)`, before the app modules and the node config of that node are written. A netrc secret that is missing locally and on the node is skipped (see the warning below).
 5. **App modules and node config** — `app_modules/` is copied to the node, then the node config file. The node config is written after the modules it imports.
 6. **Garbage collect** — `removeUnusedSecretsOnNode()` removes the secrets on the remote node that are not in the expected list. This is the last step, so the secrets of the previous configuration stay until the new configuration is in place.
 

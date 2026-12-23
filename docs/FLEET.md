@@ -107,7 +107,7 @@ nix-infra fleet init-machine \
   --nixos-version 24.11
 ```
 
-This deploys the machine configuration and application modules, then rebuilds NixOS. It performs three steps internally: deploy the machine configuration (`deployMachine`), deploy application configurations (`deployAppsOnNode`), and trigger a `nixos-rebuild switch`.
+This deploys the machine configuration and application modules, then rebuilds NixOS. It performs three steps internally: deploy the machine configuration (`deployMachine`), deploy application configurations (`deployAppsOnNode`), and trigger a `nixos-rebuild switch`. It exits with code 1 when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -122,7 +122,7 @@ nix-infra fleet deploy-apps \
   --target "web-1 web-2"
 ```
 
-Deploys or updates application configurations on target nodes. Each node's `nodes/<name>/apps.nix` determines which `app_modules/` are deployed. nix-infra first prepares every target locally (node configuration, secret names, secrets), so an invalid secret name or a secret that cannot be read stops the command before any node is changed. See [SECRETS.md](./SECRETS.md) "Deployment Flow".
+Deploys or updates application configurations on target nodes. Each node's `nodes/<name>/apps.nix` determines which `app_modules/` are deployed. nix-infra first prepares every target locally (node configuration, secret names, secrets), so an invalid secret name or a secret that cannot be read stops the command before any node is changed. See [SECRETS.md](./SECRETS.md) "Deployment Flow". Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -142,7 +142,7 @@ nix-infra fleet update \
   --rebuild
 ```
 
-Updates the base machine configuration. Use this when you've changed a node module and want to apply it.
+Updates the base machine configuration. Use this when you've changed a node module and want to apply it. Exits with code 1 when `nixos-rebuild` fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -175,7 +175,7 @@ Performs a NixOS version upgrade. For major version changes (e.g., 24.11 → 25.
 nix-infra fleet rollback --target "web-1"
 ```
 
-Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rollback`. This is useful if a deployment caused issues.
+Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rollback`. This is useful if a deployment caused issues. Exits with code 1 when the rollback fails on any node (see [Exit Codes](#exit-codes)).
 
 ### Garbage Collect
 
@@ -183,7 +183,7 @@ Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rol
 nix-infra fleet gc --target "web-1"
 ```
 
-Runs `nix-collect-garbage -d` on target nodes to free disk space by removing old system generations. **Warning:** This clears rollback history — you won't be able to roll back to previous configurations after garbage collection.
+Runs `nix-collect-garbage -d` on target nodes to free disk space by removing old system generations. **Warning:** This clears rollback history — you won't be able to roll back to previous configurations after garbage collection. Exits with code 1 when it fails on any node (see [Exit Codes](#exit-codes)).
 
 ### SSH Access
 
@@ -195,7 +195,7 @@ nix-infra fleet ssh --target "web-1"
 nix-infra fleet cmd --target "web-1 web-2" -- uptime
 ```
 
-`ssh` opens an interactive terminal session on a single node. `cmd` runs a command on one or more nodes and returns the output.
+`ssh` opens an interactive terminal session on a single node. `cmd` runs a command on one or more nodes and returns the output. It exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
 
 ### Port Forwarding
 
@@ -228,7 +228,9 @@ Executes an action script (`app_modules/<app-module>/action.sh`) on target nodes
 | `--env-vars` | No | Comma-separated environment variables |
 | `--save-as-secret` | No | Save the action output as an encrypted secret |
 
-The `--save-as-secret` option is useful for actions that generate credentials or tokens — the output is captured and stored as an encrypted secret that can be referenced in configurations with `[%%secrets/<name>%%]`.
+The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).
+
+The `--save-as-secret` option is useful for actions that generate credentials or tokens — the output is captured and stored as an encrypted secret that can be referenced in configurations with `[%%secrets/<name>%%]`. When the action fails, nothing is saved and the command exits with code 1. Its output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
 
 ### Upload Files
 
@@ -276,6 +278,18 @@ These options are available on all fleet subcommands:
 | `--batch` | Run non-interactively (skip confirmation prompts) |
 
 `SSH_KEY_MAP_PATH=<key map>` (in `.env` or the environment) names a key map: the machines that it names are reached with a key of the `ssh-agent` at `SSH_AUTH_SOCK`, and `SSH_KEY` and `--ssh-key` are then optional, except for `provision`. See [SSH keys](./ARCHITECTURE.md#ssh-keys).
+
+## Exit Codes
+
+A command that runs something on the nodes exits with code 1 when the remote command fails on any node, so a script can stop at the failed step:
+
+| Command | Fails when |
+|---------|------------|
+| `init-machine`, `update --rebuild`, `deploy-apps --rebuild` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on web-1 (exit 1)` |
+| `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: web-1 (exit 1), web-2 (exit 3)` |
+| `action --save-as-secret` | `action.sh` fails; nothing is saved |
+
+The command still runs on every target, and the output of every node is printed before the error. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback` and `action` exit with code 2 when no target exists.
 
 ## MCP Integration
 

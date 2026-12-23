@@ -157,6 +157,8 @@ This:
 6. Triggers confd to update HAProxy configuration
 7. Registers the node with etcd (stores node metadata and service group information)
 
+When `nixos-rebuild` fails on any node, the command stops after step 5 and exits with code 1: no node of the call is registered with etcd. Fix the error and run the command again.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `--target` | Yes | Space-separated list of worker node names |
@@ -172,7 +174,7 @@ nix-infra cluster deploy-apps \
   --target "worker-1 worker-2"
 ```
 
-Deploys or updates application configurations on target nodes. In cluster mode, secrets are deployed using overlay network IPs and variable substitutions include overlay addresses.
+Deploys or updates application configurations on target nodes. In cluster mode, secrets are deployed using overlay network IPs and variable substitutions include overlay addresses. Exits with code 1 when a secret cannot be encrypted on a node, or when `nixos-rebuild` (with `--rebuild`) fails on any node (see [Exit Codes](#exit-codes)).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -205,7 +207,7 @@ nix-infra cluster update-node \
   --rebuild
 ```
 
-Updates a worker node's base configuration. Use `--rebuild` to trigger `nixos-rebuild switch` and a confd update immediately.
+Updates a worker node's base configuration. Use `--rebuild` to trigger `nixos-rebuild switch` and a confd update immediately. When `nixos-rebuild` fails on any node, the command stops before the confd update and exits with code 1 (see [Exit Codes](#exit-codes)).
 
 ### Destroy Nodes
 
@@ -233,7 +235,7 @@ Performs a NixOS version upgrade. For major version changes, this updates the ni
 nix-infra cluster rollback --target "worker-1"
 ```
 
-Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rollback`.
+Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rollback`. Exits with code 1 when the rollback fails on any node (see [Exit Codes](#exit-codes)).
 
 ### Garbage Collect
 
@@ -241,7 +243,7 @@ Rolls back to the previous NixOS configuration using `nixos-rebuild switch --rol
 nix-infra cluster gc --target "worker-1 worker-2"
 ```
 
-Runs `nix-collect-garbage -d` to free disk space. **Warning:** This clears rollback history.
+Runs `nix-collect-garbage -d` to free disk space. **Warning:** This clears rollback history. Exits with code 1 when it fails on any node (see [Exit Codes](#exit-codes)).
 
 ### SSH Access
 
@@ -252,6 +254,8 @@ nix-infra cluster ssh --target "worker-1"
 # Run a command on multiple nodes
 nix-infra cluster cmd --target "worker-1 worker-2" -- systemctl status etcd
 ```
+
+`cmd` exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
 
 ### Port Forwarding
 
@@ -276,7 +280,9 @@ nix-infra cluster action \
 
 Action scripts in cluster mode have access to overlay IP variable substitutions (`[%%<node>.overlayIp%%]`), making it easy to reference other nodes by their overlay addresses.
 
-The `--save-as-secret` option captures the action output and stores it as an encrypted secret.
+The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).
+
+The `--save-as-secret` option captures the action output and stores it as an encrypted secret. When the action fails, nothing is saved and the command exits with code 1. Its output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
 
 ### Upload Files
 
@@ -446,6 +452,19 @@ These options are available on all cluster subcommands:
 | `--batch` | Run non-interactively (skip confirmation prompts) |
 
 `SSH_KEY_MAP_PATH=<key map>` (in `.env` or the environment) names a key map: the nodes that it names are reached with a key of the `ssh-agent` at `SSH_AUTH_SOCK`, and `SSH_KEY` and `--ssh-key` are then optional, except for `provision`. See [SSH keys](./ARCHITECTURE.md#ssh-keys).
+
+## Exit Codes
+
+A command that runs something on the nodes exits with code 1 when the remote command fails on any node, so a script can stop at the failed step:
+
+| Command | Fails when |
+|---------|------------|
+| `init-ctrl`, `init-node`, and with `--rebuild` `update-ctrl`, `update-node`, `deploy-apps` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on worker-1 (exit 1)`. `init-node` and `update-node` then stop before the confd update, and `init-node` before the registration with etcd |
+| `init-node` | the registration with etcd fails |
+| `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: worker-1 (exit 1), worker-2 (exit 3)` |
+| `action --save-as-secret` | `action.sh` fails; nothing is saved |
+
+The command still runs on every target, and the output of every node is printed before the error. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback` and `action` exit with code 2 when no target exists.
 
 ## MCP Integration
 

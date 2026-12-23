@@ -129,6 +129,19 @@ With a key map, `SSH_KEY` is optional for the commands that only connect (`cmd`,
 | The machine does not accept the agent key | `Machine "<name>" does not accept its key (<fingerprint>).` |
 | The key file is missing, cannot be read, has a passphrase, or is not a private key | `The SSH key file of machine "<name>" does not exist.`, `... cannot be read.`, `... has a passphrase; nix-infra cannot use it.`, `... is not a private key that nix-infra can read.` |
 
+### Remote commands and exit codes
+
+A command that runs something on the nodes exits with code 1 when the remote command fails on any node. It still runs on every target and prints the output of every node first. A missing exit status (the remote command was killed by a signal, or the server sent none) counts as a failure. The rule is implemented in `lib/ssh.dart`:
+
+| Function | On a failed remote command | Used by |
+|---|---|---|
+| `runCommandOverSshWithStatus`, `runActionScriptOverSsh` | return the output and the exit status (`SshCommandResult`) | through `runOnNodes`: `nixosRebuild` (the deploy commands), `cmd`, `gc`, `rollback`, `action`; directly: `action --save-as-secret`, which then saves nothing |
+| `runOnNodes` | runs on all nodes in parallel, prints each output, and returns the nodes that failed as `<name> (exit <n>)` | the commands above |
+| `runOrThrow` | throws an error that names the step, the node, the exit status and the output | the netrc bootstrap, the registration with etcd |
+| `runCommandOverSsh` | returns the output only; the exit status is not reported | the MCP tools and `etcd`, which show the output also when the status is not 0 (`systemctl status` exits 3 for a stopped service) |
+
+See the "Exit Codes" of the [Fleet Guide](./FLEET.md#exit-codes) and the [Cluster Guide](./CLUSTER.md#exit-codes).
+
 ## Provider Abstraction
 
 nix-infra uses a provider abstraction layer so the same CLI commands work with different infrastructure backends.

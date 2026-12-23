@@ -42,6 +42,14 @@ class NodeFacts {
 bool isNixosRelease(String version) =>
     RegExp(r'^\d{2}\.\d{2}$').hasMatch(version);
 
+/// Compares two NixOS releases (see [isNixosRelease]), the year first and
+/// then the month: negative when [a] is older than [b], 0 when they are equal.
+int compareNixosReleases(String a, String b) {
+  // Both parts have two digits, so the order of the text is that order.
+  assert(isNixosRelease(a) && isNixosRelease(b));
+  return a.compareTo(b);
+}
+
 /// The Nix `system` of [machine], the output of `uname -m`. Throws a
 /// [FormatException] for a machine type that nix-infra does not support.
 String nixSystemFromUname(String machine) =>

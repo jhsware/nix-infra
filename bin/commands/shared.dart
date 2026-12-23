@@ -3,10 +3,11 @@ import 'package:args/command_runner.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/nixos_upgrade.dart';
+import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/provision.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh.dart';
-import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_map.dart';
 import 'package:nix_infra/types.dart';
 import 'package:nix_infra/providers/providers.dart';
@@ -235,91 +236,96 @@ class GCCommand extends Command {
   }
 }
 
+/// `fleet upgrade-nixos` and `cluster upgrade-nixos`. The plan and the steps
+/// are in lib/nixos_upgrade.dart.
 class UpgradeNixOsCommand extends Command {
   @override
   final name = 'upgrade-nixos';
   @override
-  final description = 'Upgrade cluster node';
+  final description = 'Upgrade NixOS on the nodes, one node at a time';
 
   UpgradeNixOsCommand() {
     argParser
       ..addFlag('batch', defaultsTo: false)
-      ..addOption('nixos-version', mandatory: false)
+      ..addOption('nixos-version',
+          mandatory: false,
+          help: 'The NixOS release to change to, such as 26.05. Without it, '
+              'the packages are updated within the release each node runs.')
+      ..addFlag('allow-downgrade',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Allow a --nixos-version older than the release a node runs')
+      ..addFlag('force',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Change the release also when configuration.nix or flake.nix '
+              'on a node differs from the project')
       ..addOption('target', mandatory: true);
   }
 
   @override
   void run() async {
+    final String? nixVersion = argResults!['nixos-version'];
+    if (nixVersion != null && !isNixosRelease(nixVersion)) {
+      usageException('Invalid --nixos-version "$nixVersion": expected a NixOS '
+          'release such as 26.05.');
+    }
+
     final workingDir =
         await getWorkingDirectory(parent?.argResults!['working-dir']);
     final env = await loadEnv(parent?.argResults!['env'], workingDir);
 
     final bool batch = argResults!['batch'];
-    final String? nixVersion = argResults!['nixos-version'];
+    final bool allowDowngrade = argResults!['allow-downgrade'];
+    final bool force = argResults!['force'];
     final sshKeyName = resolveSshKeyName(parent?.argResults, env);
     final List<String> targets = argResults!['target'].split(' ');
 
-    areYouSure('Are you sure you want to upgrade to NixOS $nixVersion?', batch);
-
     final provider = await getProvider(workingDir, env, sshKeyName);
 
-    final nodes = await provider.getServers(only: targets);
+    // In the order of --target: the first node shows whether the upgrade works.
+    final nodes = (await provider.getServers(only: targets)).toList()
+      ..sort((a, b) =>
+          targets.indexOf(a.name).compareTo(targets.indexOf(b.name)));
     if (nodes.isEmpty) {
       echo('ERROR! Nodes not found in cluster: $targets');
       exit(2);
     }
 
-    await Future.wait(nodes.map((node) async {
-      String outp;
+    // Every node is read and planned before one is changed.
+    final upgrades = await Future.wait(nodes.map((node) async => NodeUpgrade(
+        node, await readNodeFacts(workingDir, node),
+        target: nixVersion, allowDowngrade: allowDowngrade)));
+    echo('Upgrade plan:');
+    for (final upgrade in upgrades) {
+      echo('  $upgrade');
+    }
 
-      outp = await runCommandOverSsh(workingDir, node, 'nixos-version');
-      echoFromNode(node.name, 'Current NixOS version: $outp');
+    final refused = upgrades.where((u) => u.kind == UpgradeKind.refused);
+    if (refused.isNotEmpty) {
+      echo('ERROR! NixOS $nixVersion is older than the release these nodes '
+          'run: ${refused.map((u) => u.node.name).join(', ')}. No node was '
+          'changed. Pass --allow-downgrade to downgrade them.');
+      exit(1);
+    }
 
-      // If we do a major upgrade we need to perform some extra steps
-      if (nixVersion != null && !outp.startsWith(nixVersion)) {
-        final authorizedKey = await publicKeyOf(workingDir, node);
+    areYouSure(
+        nixVersion == null
+            ? 'Update the packages on these nodes, each within the release it '
+                'runs, one node at a time?'
+            : 'Upgrade these nodes as planned above, one node at a time?',
+        batch);
 
-        final SSHSocket connection = await waitAndGetSshConnection(node);
-        final SSHClient sshClient =
-            await getSshClient(workingDir, node, connection);
-        final sftp = await sshClient.sftp();
-
-        await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-            '/etc/nixos/configuration.nix',
-            substitutions: {
-              'sshKey': authorizedKey,
-              'nodeName': node.name,
-              'nixVersion': nixVersion,
-            });
-
-        await sftpSend(
-            sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-            substitutions: {
-              'nixVersion':
-                  nixVersion, // This is neither a secret or a node specific value, should probably not be a variable
-              'nodeName': node.name,
-              'hwArch':
-                  'x86_64-linux', // QUESTION: Should we read variables from target node?
-            });
-
-        await closeSshQuietly(sshClient, sftp: sftp);
-
-        outp = await runCommandOverSsh(workingDir, node,
-            'nix-channel --add https://nixos.org/channels/nixos-$nixVersion nixos');
-        echoFromNode(node.name, outp);
-      }
-
-      // Now perform the actual update
-      outp = await runCommandOverSsh(workingDir, node, 'nix-channel --update');
-      echoFromNode(node.name, outp);
-
-      outp = await runCommandOverSsh(
-          workingDir, node, 'nixos-rebuild switch --fast');
-      echoFromNode(node.name, outp);
-
-      outp = await runCommandOverSsh(workingDir, node, 'nixos-version');
-      echoFromNode(node.name, 'Upgraded NixOS version: $outp');
-    }));
+    final succeeded = await upgradeNodes(
+        upgrades,
+        (upgrade) => upgradeNode(
+              upgrade,
+              SshNodeAccess(workingDir, upgrade.node),
+              render: (release) => renderBaseNixFiles(workingDir, upgrade.node,
+                  nixVersion: release, facts: upgrade.facts),
+              force: force,
+            ));
+    if (!succeeded) exit(1);
   }
 }
 

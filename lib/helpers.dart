@@ -166,6 +166,22 @@ Future<void> sftpWrite(
   await remote.writeBytes(Uint8List.fromList(utf8.encode(contents)));
 }
 
+/// Reads the text file [remotePath]. Null when it does not exist.
+Future<String?> sftpReadString(SftpClient sftp, String remotePath) async {
+  final SftpFile remote;
+  try {
+    remote = await sftp.open(remotePath);
+  } on SftpStatusError catch (e) {
+    if (e.code == 2) return null; // 2 = file not found
+    rethrow;
+  }
+  try {
+    return utf8.decode(await remote.readBytes(), allowMalformed: true);
+  } finally {
+    await remote.close();
+  }
+}
+
 Future<bool> sftpExists(
   SftpClient sftp,
   String remotePath,

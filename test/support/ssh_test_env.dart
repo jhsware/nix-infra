@@ -354,8 +354,8 @@ class _Sshd {
 /// of nix-infra: no agent. Needs [tools].
 ///
 /// The temporary folder [dir] is also the project folder of the test: the
-/// key files are `ssh/<name>` and `ssh/<name>.pub`, made by
-/// `ssh-keygen -t rsa -b 2048 -N ''` as `nix-infra init` makes them.
+/// key files are `ssh/<name>` and `ssh/<name>.pub`, RSA keys of 2048 bits as
+/// `nix-infra init` made them up to 0.18.0-beta.
 class SshdKeyFileTestEnv {
   SshdKeyFileTestEnv._(this.dir, this.user, this._sshd, this._start);
 

@@ -34,20 +34,21 @@ class CreateSshKeyCommand extends Command {
   @override
   final name = 'create';
   @override
-  final description = 'Create a new SSH key pair';
+  final description = 'Create a new SSH key pair (Ed25519). The private key '
+      'file has no passphrase.';
 
   CreateSshKeyCommand() {
     argParser
       ..addOption('name', help: 'SSH key name')
       ..addOption('email', help: 'SSH e-mail')
-      ..addFlag('batch', defaultsTo: false);
+      ..addFlag('batch',
+          defaultsTo: false, help: 'Has no effect: the command asks nothing');
   }
 
   @override
   void run() async {
     final workingDir = await getWorkingDirectory(parent?.argResults!['working-dir']);
 
-    final bool batch = argResults!['batch'];
     final String sshKeyName = argResults!['name'];
     final String sshEmail = argResults!['email'];
 
@@ -56,7 +57,6 @@ class CreateSshKeyCommand extends Command {
       sshEmail,
       sshKeyName,
       debug: false,
-      batch: batch,
     );
   }
 }

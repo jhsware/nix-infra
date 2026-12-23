@@ -412,7 +412,7 @@ const List<(String file, String inside, String code, String why)> _reviewed = [
   (
     'lib/ssh.dart',
     'createSshKeyPair',
-    r"runLocal('ssh-keygen', ['-t', 'rsa', '-b', '2048', '-C', email, '-f', sshKeyFile.path, if (batch) ...['-N', ''], if (!debug) '-q'])",
+    r"runLocal('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', email, '-f', sshKeyFile.path, if (!debug) '-q'])",
     '$_noShell; each value is the value of an option',
   ),
   (

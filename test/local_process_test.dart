@@ -46,19 +46,49 @@ void main() {
   });
 
   group('createSshKeyPair', () {
+    final noSshKeygen =
+        findSshTool('ssh-keygen') == null ? 'no ssh-keygen' : false;
+
     test('in a folder and with a name and e-mail that need no quotes',
         () async {
-      await createSshKeyPair(dir, r"me 'x' $HOME", 'my key', batch: true);
+      await expectLater(
+          () => createSshKeyPair(dir, r"me 'x' $HOME", 'my key'),
+          prints(allOf(contains('ssh/my key is not encrypted'),
+              contains('SSH agent'))));
       final key = File(path.join(dir.path, 'ssh', 'my key'));
       expect(key.statSync().modeString(), 'rw-------');
       expect(File('${key.path}.pub').readAsStringSync(),
-          allOf(startsWith('ssh-rsa '), endsWith(" me 'x' \$HOME\n")));
+          allOf(startsWith('ssh-ed25519 '), endsWith(" me 'x' \$HOME\n")));
       expect(key.parent.statSync().modeString(), 'rwx------');
-    }, skip: findSshTool('ssh-keygen') == null ? 'no ssh-keygen' : false);
+      // No passphrase: ssh-keygen -y reads the key with an empty one.
+      final read = await Process.run(
+          findSshTool('ssh-keygen')!, ['-y', '-P', '', '-f', key.path]);
+      expect(read.exitCode, 0, reason: '${read.stderr}');
+    }, skip: noSshKeygen);
+
+    test('keeps a key that exists', () async {
+      final key = File(path.join(dir.path, 'ssh', 'k'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('mine');
+      await expectLater(
+          () => createSshKeyPair(dir, 'me', 'k'), prints(contains('k exists')));
+      expect(key.readAsStringSync(), 'mine');
+      expect(File('${key.path}.pub').existsSync(), isFalse);
+    });
+
+    test('refuses to replace a public key without its private key', () async {
+      final pub = File(path.join(dir.path, 'ssh', 'k.pub'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('mine');
+      await expectLater(createSshKeyPair(dir, 'me', 'k'),
+          _throwsText(contains('ssh/k.pub exists without its private key')));
+      expect(pub.readAsStringSync(), 'mine');
+      expect(File(path.join(dir.path, 'ssh', 'k')).existsSync(), isFalse);
+    });
 
     test('refuses a name that is not a file name', () async {
       for (final name in ['../x', '', 'a\nb']) {
-        await expectLater(createSshKeyPair(dir, 'me', name, batch: true),
+        await expectLater(createSshKeyPair(dir, 'me', name),
             _throwsText(startsWith('Unsafe value for SSH key name ')));
       }
       expect(dir.listSync(), isEmpty);

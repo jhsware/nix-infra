@@ -91,7 +91,6 @@ class InitCommand extends Command {
       sshEmail,
       sshKeyName,
       debug: false,
-      batch: batch,
     );
 
     exit(0);

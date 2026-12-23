@@ -941,9 +941,17 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
   }
 }
 
+/// Makes the Ed25519 key pair `ssh/<sshKeyName>` and `ssh/<sshKeyName>.pub`
+/// in [workingDir], with the comment [email], unless the private key exists.
+///
+/// The private key has no passphrase, because nix-infra cannot use a key with
+/// one: a text about this is printed. No file is overwritten: an
+/// `<sshKeyName>.pub` without its private key throws an [Exception].
+///
+/// [batch] has no effect: `ssh-keygen` asks nothing.
 Future<void> createSshKeyPair(
     Directory workingDir, String email, String sshKeyName,
-    {bool debug = false, required bool batch}) async {
+    {bool debug = false, bool batch = false}) async {
   // It becomes the name of a file in `ssh/`.
   checkPathSegment(sshKeyName, 'SSH key name');
   checkNoControlChars(email, 'SSH e-mail');
@@ -957,18 +965,26 @@ Future<void> createSshKeyPair(
 
   final sshKeyFile = File('${sshKeysDir.path}/$sshKeyName');
   if (!sshKeyFile.existsSync()) {
+    if (File('${sshKeyFile.path}.pub').existsSync()) {
+      // ssh-keygen would replace it without a question.
+      throw Exception('ssh/$sshKeyName.pub exists without its private key '
+          'ssh/$sshKeyName. Move it away, or choose another key name.');
+    }
     echo('Creating SSH key $sshKeyName...');
-    // Without --batch, ssh-keygen asks for a passphrase on the terminal.
     await runLocal(
         'ssh-keygen',
         [
-          '-t', 'rsa', '-b', '2048', //
+          '-t', 'ed25519', //
+          '-N', '',
           '-C', email,
           '-f', sshKeyFile.path,
-          if (batch) ...['-N', ''],
           if (!debug) '-q',
         ],
         debug: debug);
+    echo('The private key file ssh/$sshKeyName is not encrypted: whoever can '
+        'read it can log in to the machines.\n'
+        'To keep the key out of a file, use an SSH agent and a key map '
+        '(SSH_KEY_MAP_PATH).');
     if (debug) echoDebug('Created $sshKeyName ($email)');
   } else {
     echo('SSH key $sshKeyName exists');

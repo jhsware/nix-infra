@@ -69,8 +69,6 @@ void resetLegacySecretWarning() {
   _legacyWarningShown = false;
 }
 
-final _random = Random.secure();
-
 Directory _secretsDir(Directory workingDir) =>
     Directory('${workingDir.path}/secrets');
 
@@ -122,10 +120,6 @@ Future<void> _chmod(String mode, String path) async {
     throw FileSystemException('chmod $mode failed: ${res.stderr}', path);
   }
 }
-
-String _randomHex(int bytes) => List.generate(
-        bytes, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-    .join();
 
 /// Encrypts [secret] with [secretsPassword] (the files key or a password)
 /// and writes it as a `nix-infra-secret/v2` file to `secrets/<name>`.
@@ -185,7 +179,7 @@ Future<void> _writeSecretAtomic(
   void Function()? beforeRename,
 }) async {
   final target = File('${secretsDir.path}/$name');
-  final tmpFile = File('${secretsDir.path}/.tmp-${_randomHex(8)}');
+  final tmpFile = File('${secretsDir.path}/.tmp-${randomHex(8)}');
   try {
     // Created empty and restricted before any content is written.
     await tmpFile.create(exclusive: true);
@@ -566,6 +560,15 @@ Future<String?> loadSecretForDeploy(
   }
 }
 
+/// The command that encrypts its stdin on a node into
+/// `/root/secrets/<secretName>`.
+String encryptSecretCommand(String secretName) {
+  _checkSecretName(secretName);
+  final remotePath =
+      shellQuote('/root/secrets/$secretName', what: 'secret name');
+  return 'systemd-creds encrypt - $remotePath';
+}
+
 /// Encrypts [secret] on [node] into `/root/secrets/<secretName>`. The value
 /// goes to `systemd-creds` on stdin, never on a command line.
 Future<void> deploySecretOnRemote(
@@ -576,14 +579,11 @@ Future<void> deploySecretOnRemote(
   required SSHClient sshClient,
   bool debug = false,
 }) async {
-  _checkSecretName(secretName);
-  final remotePath =
-      shellQuote('/root/secrets/$secretName', what: 'secret name');
   final errors = StringBuffer();
   final exitCode = await runSsh(
     workingDir,
     node,
-    'systemd-creds encrypt - $remotePath',
+    encryptSecretCommand(secretName),
     stdin: Stream.value(utf8.encode(secret)),
     onStdout: debug ? stdout.write : null,
     onStderr: errors.write,

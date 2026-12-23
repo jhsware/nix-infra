@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/provision.dart';
@@ -89,8 +90,12 @@ List<(String step, String command)> upgradeCommands(NodeUpgrade upgrade) {
     if (changesRelease) ...[
       (
         'nix-channel --add',
-        'nix-channel --add '
-            'https://nixos.org/channels/nixos-${upgrade.target} nixos',
+        shellCommand([
+          'nix-channel',
+          '--add',
+          'https://nixos.org/channels/nixos-${upgrade.target}',
+          'nixos',
+        ]),
       ),
       updateChannel,
       updateLock,

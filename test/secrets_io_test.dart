@@ -390,8 +390,8 @@ void main() {
       expect(
           cmds.split('\n'),
           equals([
-            'systemd-creds decrypt /root/secrets/github-netrc - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc',
-            'systemd-creds decrypt /root/secrets/gitlab-netrc - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc',
+            "systemd-creds decrypt '/root/secrets/github-netrc' - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc",
+            "systemd-creds decrypt '/root/secrets/gitlab-netrc' - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc",
           ]));
     });
   });

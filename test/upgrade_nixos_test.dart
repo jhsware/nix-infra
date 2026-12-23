@@ -23,8 +23,8 @@ const flakePath = '/etc/nixos/flake.nix';
 
 const updateLock = 'nix flake update nixpkgs --flake /etc/nixos';
 const updateChannel = 'nix-channel --update';
-const addChannel =
-    'nix-channel --add https://nixos.org/channels/nixos-26.11 nixos';
+const addChannel = "'nix-channel' '--add' "
+    "'https://nixos.org/channels/nixos-26.11' 'nixos'";
 
 NodeUpgrade plan(String name, String running,
         {String? target, bool allowDowngrade = false}) =>

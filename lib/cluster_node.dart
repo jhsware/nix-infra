@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:nix_infra/control_node.dart' show etcdClusterExpression;
 import 'package:nix_infra/escape.dart';
+import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/secrets.dart';
@@ -66,9 +67,14 @@ List<String> scanForNetrcSecrets(String filePath) {
 String buildNetrcDecryptCommands(List<String> netrcSecretNames) =>
     netrcSecretNames
         .map((name) =>
-            'systemd-creds decrypt /root/secrets/$name - >> /run/keys/combined-netrc'
+            'systemd-creds decrypt ${_remoteSecretPath(name)} -'
+            ' >> /run/keys/combined-netrc'
             ' && echo >> /run/keys/combined-netrc')
         .join('\n');
+
+/// The path of the secret [name] on a node, as one word of the shell.
+String _remoteSecretPath(String name) =>
+    shellQuote('/root/secrets/$name', what: 'secret name');
 
 /// The shell script of [bootstrapNetrcOnRemote] for [netrcSecretNames].
 ///
@@ -79,7 +85,7 @@ String buildNetrcBootstrapScript(List<String> netrcSecretNames) {
   // `set -e` does not stop at a failure before the `&&` of the decrypt
   // commands, so each of them has its own `|| exit 1`.
   final decryptCmds = netrcSecretNames.map((name) => '''
-    if [ -e "/root/secrets/$name" ]; then
+    if [ -e ${_remoteSecretPath(name)} ]; then
       ${buildNetrcDecryptCommands([name])} || exit 1
     fi''').join('\n');
   return '''
@@ -186,7 +192,9 @@ Future<void> deployMachine(
   await Future.wait(deployments);
 }
 
-
+/// Sends the base configuration, the node type and the modules to [nodes].
+///
+/// [cluster] is not used: the node type has no placeholders for addresses.
 Future<void> deployClusterNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
@@ -196,14 +204,6 @@ Future<void> deployClusterNode(
   required Iterable<ClusterNode> ctrlNodes,
   required String secretsPwd,
 }) async {
-  // Create list of variable substitutions
-  final substitutions = Map.fromEntries(
-      cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
-  final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
-  for (final entry in overlayMeshIps.entries) {
-    substitutions['${entry.key}.overlayIp'] = entry.value;
-  }
-
   // Placeholders of the node type that are Nix code.
   final nixExpressions = {
     'etcdCluster': etcdClusterExpression(ctrlNodes),
@@ -465,6 +465,24 @@ Future<void> deployAppsOnNode(
   }));
 }
 
+/// The command that registers [node], with the names of its [services], in
+/// etcd on [ctrlNode]. It runs on [node].
+String registerNodeCommand(
+  ClusterNode node, {
+  required ClusterNode ctrlNode,
+  required List<String> services,
+}) =>
+    etcdctlCommand(node.name, [
+      etcdEndpointOption(ctrlNode),
+      'put',
+      '/cluster/nodes/${node.name}',
+      jsonEncode({
+        'name': node.name,
+        'ipv4': node.ipAddr,
+        'services': services,
+      }),
+    ]);
+
 Future<void> registerClusterNode(
   Directory workingDir,
   Iterable<ClusterNode> nodes, {
@@ -472,26 +490,14 @@ Future<void> registerClusterNode(
   required List<String> services,
 }) async {
   final registrations = nodes.map((node) async {
+    final command = registerNodeCommand(node,
+        ctrlNode: ctrlNodes.first, services: services);
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
-
-    final payload = {
-      "name": node.name,
-      "ipv4": node.ipAddr,
-      "services": services
-    };
-
-    final jsonPayload = jsonEncode(payload).replaceAll('"', '\\"');
     try {
-      await runOrThrow(sshClient, '''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/${node.name}-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/${node.name}-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${ctrlNodes.first.ipAddr}:2379 put /cluster/nodes/${node.name} "$jsonPayload"
-    ''', nodeName: node.name, step: 'The registration with etcd');
+      await runOrThrow(sshClient, command,
+          nodeName: node.name, step: 'The registration with etcd');
     } finally {
       await closeSshQuietly(sshClient);
     }
@@ -501,24 +507,29 @@ Future<void> registerClusterNode(
   await Future.wait(registrations);
 }
 
+/// The script that removes [node] from etcd on [ctrlNode] and stops its
+/// overlay network. It runs on [node].
+String unregisterNodeScript(ClusterNode node,
+    {required ClusterNode ctrlNode}) {
+  final delete = etcdctlCommand(node.name, [
+    etcdEndpointOption(ctrlNode),
+    'del',
+    '/cluster/nodes/${node.name}',
+  ]);
+  return '$delete\nsystemctl stop flannel';
+}
+
 Future<void> unregisterClusterNode(
     Directory workingDir, Iterable<ClusterNode> nodes,
     {required Iterable<ClusterNode> ctrlNodes}) async {
   final registrations = nodes.map((node) async {
+    final script = unregisterNodeScript(node, ctrlNode: ctrlNodes.first);
     final SSHSocket connection =
         await waitAndGetSshConnection(node, maxTries: 5);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
 
-    await sshClient.run('''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/\$(hostname)-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/\$(hostname)-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${ctrlNodes.first.ipAddr}:2379 del /cluster/nodes/\$(hostname)
-      systemctl stop flannel
-    ''');
+    await sshClient.run(script);
     await closeSshQuietly(sshClient);
     echo('Unregistered ${node.name} from etcd');
   });

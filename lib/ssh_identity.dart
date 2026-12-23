@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:dartssh2/dartssh2.dart' show SSHIdentity, SSHKeyPair;
 import 'package:path/path.dart' as p;
 
-import 'package:nix_infra/escape.dart' show UnsafeValueException;
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart' show getSshKeyAsPemFromNode;
 import 'package:nix_infra/ssh_agent.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -188,13 +188,16 @@ const _publicKeyFileName = 'key.pub';
 ///   file; prefer [withSshCommand] or [runSsh], which always do.
 /// - Not available: a [NodeKeyException], and no file is written.
 ///
-/// Throws an [UnsafeValueException] for a path that `ssh` would change:
-/// it has its own expansion of `%` and `${`.
+/// Throws an [UnsafeValueException] for an address of [node] that is neither
+/// an IP address nor a host name, and for a path that `ssh` would change: it
+/// has its own expansion of `%` and `${`.
 Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
     {String? agentSocket}) async {
+  final address = checkHost(
+      node.ipAddr, 'the address of ${quoteForMessage(node.name)}');
   final target = [
     '-o', 'StrictHostKeyChecking=no', //
-    'root@${node.ipAddr}',
+    'root@$address',
   ];
   if (node.keySource is KeyFileSource) {
     final keyFile = node.getEffectiveSshKeyPath(workingDir.path);

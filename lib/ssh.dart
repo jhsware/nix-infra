@@ -484,6 +484,23 @@ Future<void> forwardLocalPort(SSHClient sshClient, ServerSocket serverSocket,
   }
 }
 
+final _envVarName = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+
+/// The names of [envVars], entries `<name>=<value>` of `action --env-vars`,
+/// for a debug message. Never holds a value.
+///
+/// An entry without `=`, or with something else than a variable name before
+/// it, is shown as `(no name)` and not as it is: `--env-vars` is split at
+/// commas, so it can be the rest of a value that holds a comma.
+List<String> actionEnvVarNames(Iterable<String> envVars) => [
+      for (final envVar in envVars)
+        if (envVar.split('=') case [final name, _, ...]
+            when _envVarName.hasMatch(name))
+          name
+        else
+          '(no name)',
+    ];
+
 /// Uploads `app_modules/<appModule>/action.sh` to [target], runs it with
 /// [cmd] and [envVars], and returns its output and exit status.
 ///
@@ -533,13 +550,15 @@ Future<SshCommandResult> runActionScriptOverSsh(
           .join(' ')
       : '';
   // final envVarsToRemote = Map.fromEntries(enviromentVariables.split('\n').map((e) => MapEntry(e.split('=')[0], e.split('=')[1])));
+
+  // Never print the values of the variables, [cmd] or the command line that
+  // is built from them, also not with [debug]: users pass secrets in both,
+  // and the output ends up in terminals and CI logs.
   if (debug) {
     echoDebug(jsonEncode(nodeSubstitutions));
-    echoDebug("env-vars: $envVarsToRemote");
-    echoDebug("Command to run: $remoteScriptPath $cmd");
+    echoDebug('Script: app_modules/$appModule/action.sh');
+    echoDebug('Variables: ${actionEnvVarNames(envVars).join(', ')}');
   }
-  // Don't print this on debug. There is a risk that user passes secrets that are left in the logs
-  // print('$envVarsToRemote bash /root/action.sh $cmd');
 
   final SSHSocket connection =
       await waitAndGetSshConnection(target, port: port);
@@ -550,7 +569,6 @@ Future<SshCommandResult> runActionScriptOverSsh(
     sftp = await sshClient.sftp();
     await sftpSend(sftp, script.path, remoteScriptPath);
 
-    echoDebug('$envVarsToRemote bash $remoteScriptPath $cmd');
     return await runWithStatus(
       sshClient,
       // '$envVarsToRemote bash -s < /root/action.sh -- $cmd',

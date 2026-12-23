@@ -240,7 +240,8 @@ class SshNodeAccess implements NodeAccess {
 
   Future<T> _withSftp<T>(Future<T> Function(SftpClient sftp) body) async {
     final connection = await waitAndGetSshConnection(node, port: port);
-    final sshClient = await getSshClient(workingDir, node, connection);
+    final sshClient =
+        await getSshClient(workingDir, node, connection, port: port);
     SftpClient? sftp;
     try {
       sftp = await sshClient.sftp();

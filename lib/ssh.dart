@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:nix_infra/action_script.dart';
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/local_process.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -469,8 +470,9 @@ typedef RemoteCommandRunner = Future<String> Function(
 /// a signal, or that the server sent no status; it counts as a failure.
 ///
 /// The identities of [node] are resolved first ([identitiesOf]): a machine
-/// whose key is not available is not contacted. Every error is thrown as an
-/// [Exception] with the text of [sshCommandErrorMessage].
+/// whose key is not available is not contacted. A host key that is refused
+/// is thrown as a [HostKeyException], before the login; every other error as
+/// an [Exception] with the text of [sshCommandErrorMessage].
 ///
 /// [connectTimeout], when given, bounds the TCP connect, the SSH handshake
 /// and the login, each of them (the MCP tools pass `--ssh-timeout`), and
@@ -499,18 +501,8 @@ Future<SshCommandResult> runCommandOverSshWithStatus(
     socket =
         await SSHSocket.connect(node.ipAddr, port, timeout: connectTimeout);
 
-    sshClient = SSHClient(
-      socket,
-      username: node.username,
-      // algorithms: SSHAlgorithms(
-      //   kex: const [SSHKexType.x25519],
-      //   cipher: const [SSHCipherType.aes256ctr, ],
-      //   // mac: const [SSHMacType.hmacSha1],
-      // ),
-      identities: identities,
-      handshakeTimeout: connectTimeout,
-      authTimeout: connectTimeout,
-    );
+    sshClient = _newSshClient(workingDir, node, socket,
+        identities: identities, timeout: connectTimeout, port: port);
 
     if (runTimeout == null && maxOutputBytes == null) {
       final res = await runWithStatus(sshClient, cmd);
@@ -527,6 +519,7 @@ Future<SshCommandResult> runCommandOverSshWithStatus(
   } catch (e) {
     socket?.destroy();
     await closeSshQuietly(sshClient);
+    if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
     throw Exception(sshCommandErrorMessage(node, e));
   }
 }
@@ -688,7 +681,7 @@ Future<SshCommandResult> runActionScriptOverSsh(
   final SSHSocket connection =
       await waitAndGetSshConnection(target, port: port);
   final SSHClient sshClient =
-      await getSshClient(workingDir, target, connection);
+      await getSshClient(workingDir, target, connection, port: port);
   SftpClient? sftp;
   try {
     // The files exist with their mode before anything is written to them.
@@ -778,9 +771,77 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
   throw Exception(sshConnectErrorMessage(node, lastError));
 }
 
-/// An SSH client on [connection] that logs in to [node] with its key
+/// The only place that creates an [SSHClient], so that no connection is made
+/// without a check of the host key ([checkHostKey]).
+///
+/// The client logs in after the check. When the check fails, `authenticated`
+/// and the first use of the client throw an error that [hostKeyErrorOf]
+/// reads. [onHostKey] replaces the check: the client goes on when it returns
+/// true.
+SSHClient _newSshClient(
+  Directory workingDir,
+  ClusterNode node,
+  SSHSocket socket, {
+  required List<SSHIdentity> identities,
+  String? username,
+  Duration? timeout,
+  int port = 22,
+  bool Function(Uint8List hostKey)? onHostKey,
+}) =>
+    SSHClient(
+      socket,
+      username: username ?? node.username,
+      identities: identities,
+      algorithms: SSHAlgorithms(
+          hostkey: hostKeyAlgorithmsFor(workingDir, node, port: port)),
+      onVerifyHostKeyBlob: (type, fingerprint, hostKey) async {
+        if (onHostKey != null) return onHostKey(hostKey);
+        await checkHostKey(workingDir, node, hostKey, port: port);
+        return true;
+      },
+      handshakeTimeout: timeout,
+      authTimeout: timeout,
+    );
+
+/// The host key (its blob) that [node] offers now, without a check and
+/// without a login.
+///
+/// [timeout] bounds the TCP connect and the SSH handshake, each of them.
+/// [port] is a seam for the tests; nix-infra always uses 22. Throws an
+/// [Exception] with the text of [sshCommandErrorMessage] when the machine
+/// cannot be reached.
+Future<Uint8List> fetchHostKey(Directory workingDir, ClusterNode node,
+    {Duration timeout = const Duration(seconds: 10), int port = 22}) async {
+  SSHSocket? socket;
+  SSHClient? sshClient;
+  Uint8List? offered;
+  try {
+    socket = await SSHSocket.connect(node.ipAddr, port, timeout: timeout);
+    sshClient = _newSshClient(workingDir, node, socket,
+        identities: const [], timeout: timeout, port: port, onHostKey: (key) {
+      offered = key;
+      return false; // Ends the connection.
+    });
+    await sshClient.authenticated;
+  } catch (e) {
+    if (offered == null) {
+      if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
+      throw Exception(sshCommandErrorMessage(node, e));
+    }
+  } finally {
+    await closeSshQuietly(sshClient);
+    socket?.destroy();
+  }
+  return offered!;
+}
+
+/// An SSH client on [connection] that is logged in to [node] with its key
 /// ([identitiesOf]: the key file, or the key of the ssh-agent that the key
 /// map gives [node]).
+///
+/// The host key of [node] is checked before the login ([checkHostKey]): when
+/// it is refused, [connection] is closed and a [HostKeyException] is thrown.
+/// Another error of the login is thrown at the first use of the client.
 ///
 /// [identities], when given, are used as they are: a caller that resolved
 /// them before it connected (so a machine whose key is not available is not
@@ -791,24 +852,35 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
 /// them (dartssh2 `handshakeTimeout` and `authTimeout`), and each request to
 /// the ssh-agent. The MCP tools pass `--ssh-timeout`; the CLI passes nothing
 /// and waits as it always did.
+///
+/// [username] replaces the one of [node]. [port] is the port of [connection],
+/// a seam for the tests against a local `sshd`; nix-infra always uses 22.
 Future<SSHClient> getSshClient(
     Directory workingDir, ClusterNode node, connection,
-    {Duration? timeout, List<SSHIdentity>? identities}) async {
-  final List<SSHIdentity> keys;
+    {Duration? timeout,
+    List<SSHIdentity>? identities,
+    String? username,
+    int port = 22}) async {
+  final SSHClient sshClient;
   try {
-    keys = identities ??
-        await identitiesOf(workingDir, node, agentTimeout: timeout);
+    sshClient = _newSshClient(workingDir, node, connection as SSHSocket,
+        identities: identities ??
+            await identitiesOf(workingDir, node, agentTimeout: timeout),
+        username: username,
+        timeout: timeout,
+        port: port);
   } catch (_) {
     if (connection is SSHSocket) connection.destroy();
     rethrow;
   }
-  final sshClient = SSHClient(
-    connection,
-    username: node.username,
-    identities: keys,
-    handshakeTimeout: timeout,
-    authTimeout: timeout,
-  );
+  try {
+    await sshClient.authenticated;
+  } catch (e) {
+    if (hostKeyErrorOf(e) case final hostKeyError?) {
+      await closeSshQuietly(sshClient);
+      throw hostKeyError;
+    }
+  }
   return sshClient;
 }
 
@@ -837,16 +909,7 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
 
     socket = await SSHSocket.connect(node.ipAddr, 22);
 
-    sshClient = SSHClient(
-      socket,
-      username: node.username,
-      // algorithms: SSHAlgorithms(
-      //   kex: const [SSHKexType.x25519],
-      //   cipher: const [SSHCipherType.aes256ctr, ],
-      //   // mac: const [SSHMacType.hmacSha1],
-      // ),
-      identities: identities,
-    );
+    sshClient = _newSshClient(workingDir, node, socket, identities: identities);
 
     shell = await sshClient.shell(
         pty: SSHPtyConfig(
@@ -880,6 +943,7 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
     await closeSshQuietly(sshClient);
     socket?.destroy();
 
+    if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
     throw Exception(sshShellErrorMessage(node, e));
   }
 }

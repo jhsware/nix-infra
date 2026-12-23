@@ -10,6 +10,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:nix_infra/known_hosts.dart' show hostKeySink;
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import 'package:path/path.dart' as path;
@@ -66,6 +67,8 @@ void main() {
     late ClusterNode node;
 
     setUpAll(() async {
+      // The line of the first connection: known_hosts_ssh_test.dart.
+      hostKeySink = (_) {};
       env = await SshdKeyFileTestEnv.start();
       node = ClusterNode('local', '127.0.0.1', 1, 'test-key')
         ..username = env.user;

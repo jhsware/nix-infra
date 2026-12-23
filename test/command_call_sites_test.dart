@@ -564,6 +564,20 @@ void main() {
     }
   });
 
+  // A client that is created elsewhere accepts every host key.
+  test('an SSHClient is only created where the host key is checked', () {
+    final uses = [
+      for (final folder in ['lib', 'bin'])
+        for (final entity in Directory(folder).listSync(recursive: true))
+          if (entity is File && entity.path.endsWith('.dart'))
+            for (final line in entity.readAsLinesSync())
+              if (RegExp(r'\bSSHClient(\(|\.new)').hasMatch(line))
+                '${path.posix.joinAll(path.split(entity.path))}: '
+                    '${line.trim()}',
+    ];
+    expect(uses, ['lib/ssh.dart: SSHClient(']);
+  });
+
   test('the calls are found in every form, but not in comments', () {
     List<String> codes(String source) => [
       for (final site in _callSites('a.dart', source)) site.code,

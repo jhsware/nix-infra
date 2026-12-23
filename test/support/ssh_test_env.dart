@@ -278,22 +278,32 @@ class _Sshd {
   final StringBuffer log;
   final int port;
 
-  /// Makes a host key in [dir], writes [authorizedKeys] (public key files)
-  /// to `authorized_keys` and starts `sshd` with [logLevel]. The config
+  /// The private host key file of the type [type] in [dir].
+  static String hostKeyPath(Directory dir, String type) =>
+      path.join(dir.path, 'host_$type');
+
+  /// Makes the host keys of the types [hostKeys] in [dir] that are not there
+  /// yet, writes [authorizedKeys] (public key files) to `authorized_keys` and
+  /// starts `sshd` with [logLevel] on [port], or on a free port. The config
   /// allows the SFTP subsystem and (the default) TCP forwarding.
   static Future<_Sshd> start(
     Directory dir, {
     required String sshKeygen,
     required String sshd,
     required Iterable<String> authorizedKeys,
+    List<String> hostKeys = const ['ed25519'],
+    int? port,
     String logLevel = 'DEBUG2',
     String? commandPath,
   }) async {
-    final hostKey = path.join(dir.path, 'host_ed25519');
-    await SshTestEnv._run(sshKeygen, [
-      '-q', '-t', 'ed25519', '-N', '', '-C', 'nix-infra-test-host', //
-      '-f', hostKey,
-    ]);
+    for (final type in hostKeys) {
+      if (File(hostKeyPath(dir, type)).existsSync()) continue;
+      await SshTestEnv._run(sshKeygen, [
+        '-q', ...sshTestKeyTypes[type]!, '-N', '', //
+        '-C', 'nix-infra-test-host',
+        '-f', hostKeyPath(dir, type),
+      ]);
+    }
 
     final authorizedKeysFile = File(path.join(dir.path, 'authorized_keys'));
     authorizedKeysFile.writeAsStringSync(
@@ -303,13 +313,13 @@ class _Sshd {
       ].join('\n'),
     );
 
-    final port = await freeLocalPort();
+    port ??= await freeLocalPort();
     final config = File(path.join(dir.path, 'sshd_config'));
     config.writeAsStringSync(
       [
         'Port $port',
         'ListenAddress 127.0.0.1',
-        'HostKey $hostKey',
+        for (final type in hostKeys) 'HostKey ${hostKeyPath(dir, type)}',
         'AuthorizedKeysFile ${authorizedKeysFile.path}',
         'PidFile ${path.join(dir.path, 'sshd.pid')}',
         'StrictModes no',
@@ -347,7 +357,7 @@ class _Sshd {
 /// key files are `ssh/<name>` and `ssh/<name>.pub`, made by
 /// `ssh-keygen -t rsa -b 2048 -N ''` as `nix-infra init` makes them.
 class SshdKeyFileTestEnv {
-  SshdKeyFileTestEnv._(this.dir, this.port, this.user, this._sshd);
+  SshdKeyFileTestEnv._(this.dir, this.user, this._sshd, this._start);
 
   /// The tools that [start] needs.
   static const tools = ['ssh-keygen', 'sshd'];
@@ -356,28 +366,38 @@ class SshdKeyFileTestEnv {
   /// of `sshd`.
   final Directory dir;
 
-  /// The port of `sshd` on 127.0.0.1.
-  final int port;
+  /// The port of `sshd` on 127.0.0.1. [restart] keeps it.
+  int get port => _sshd.port;
 
   /// The current user, the only user `sshd` can log in.
   final String user;
 
-  final _Sshd _sshd;
+  _Sshd _sshd;
+  final Future<_Sshd> Function(
+      {required List<String> hostKeys,
+      required String logLevel,
+      int? port}) _start;
 
-  /// Everything `sshd` wrote so far (`-e`, `LogLevel INFO`).
+  /// Everything `sshd` wrote since its start (`-e`, `LogLevel INFO`).
   String get sshdLog => _sshd.log.toString();
 
   /// The private key file of the key [name]: `<dir>/ssh/<name>`.
   String keyFile(String name) => path.join(dir.path, 'ssh', name);
 
+  /// The public host key file of the type [type] (of [sshTestKeyTypes]).
+  File hostKeyFile(String type) =>
+      File('${_Sshd.hostKeyPath(dir, type)}.pub');
+
   /// Makes the key files of [keys] in `<dir>/ssh/`, and starts `sshd` with
-  /// the public keys of [authorized] (all of [keys] when null). A command
+  /// the public keys of [authorized] (all of [keys] when null) and a host key
+  /// of each type of [hostKeys] (names of [sshTestKeyTypes]). A command
   /// gets the PATH [commandPath], or the default PATH of `sshd` when null.
   ///
   /// Throws a [StateError] with the output of the tool when a step fails.
   static Future<SshdKeyFileTestEnv> start({
     List<String> keys = const ['test-key'],
     List<String>? authorized,
+    List<String> hostKeys = const ['ed25519'],
     String? commandPath,
   }) async {
     final missing = missingSshTools(tools);
@@ -398,34 +418,67 @@ class SshdKeyFileTestEnv {
         ]);
       }
 
-      final sshd = await _Sshd.start(
-        dir,
-        sshKeygen: sshKeygen,
-        sshd: sshdTool,
-        commandPath: commandPath,
-        // Not DEBUG2: at DEBUG2 the session process of sshd writes lines
-        // such as "debug2: do_setup_env: set TMPDIR" into the stderr of the
-        // command, which runCommandOverSsh returns with its stdout.
-        logLevel: 'INFO',
-        authorizedKeys: [
-          for (final name in authorized ?? keys)
-            '${path.join(sshDir.path, name)}.pub',
-        ],
-      );
+      Future<_Sshd> startSshd(
+              {required List<String> hostKeys,
+              required String logLevel,
+              int? port}) =>
+          _Sshd.start(
+            dir,
+            sshKeygen: sshKeygen,
+            sshd: sshdTool,
+            commandPath: commandPath,
+            hostKeys: hostKeys,
+            port: port,
+            logLevel: logLevel,
+            authorizedKeys: [
+              for (final name in authorized ?? keys)
+                '${path.join(sshDir.path, name)}.pub',
+            ],
+          );
 
+      // Not DEBUG2: at DEBUG2 the session process of sshd writes lines
+      // such as "debug2: do_setup_env: set TMPDIR" into the stderr of the
+      // command, which runCommandOverSsh returns with its stdout.
+      final sshd = await startSshd(hostKeys: hostKeys, logLevel: 'INFO');
       return SshdKeyFileTestEnv._(
-          dir, sshd.port, SshTestEnv._currentUser(), sshd);
+          dir, SshTestEnv._currentUser(), sshd, startSshd);
     } catch (_) {
       SshTestEnv._deleteDir(dir);
       rethrow;
     }
   }
 
-  /// Stops `sshd` and deletes the temporary folder.
-  Future<void> stop() async {
+  /// Starts `sshd` again on the same port, with the host keys of the types
+  /// [hostKeys]: with [newKeys] new ones, as after a new installation.
+  Future<void> restart({
+    List<String> hostKeys = const ['ed25519'],
+    bool newKeys = false,
+    String logLevel = 'INFO',
+  }) async {
+    await _stopSshd();
+    if (newKeys) {
+      for (final type in sshTestKeyTypes.keys) {
+        for (final file in [
+          File(_Sshd.hostKeyPath(dir, type)),
+          hostKeyFile(type),
+        ]) {
+          if (file.existsSync()) file.deleteSync();
+        }
+      }
+    }
+    _sshd = await _start(
+        hostKeys: hostKeys, logLevel: logLevel, port: _sshd.port);
+  }
+
+  Future<void> _stopSshd() async {
     _sshd.process.kill();
     await _sshd.process.exitCode
         .timeout(const Duration(seconds: 5), onTimeout: () => -1);
+  }
+
+  /// Stops `sshd` and deletes the temporary folder.
+  Future<void> stop() async {
+    await _stopSshd();
     SshTestEnv._deleteDir(dir);
   }
 }

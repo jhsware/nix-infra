@@ -373,11 +373,9 @@ Future<void> deployEtcdCertsOnClusterNode(
     }
     echo('Deploying certs to ${node.name} (${node.ipAddr})');
     final identities = await identitiesOf(workingDir, node);
-    final sshClient = SSHClient(
-      await SSHSocket.connect(node.ipAddr, 22),
-      username: 'root',
-      identities: identities,
-    );
+    final sshClient = await getSshClient(
+        workingDir, node, await SSHSocket.connect(node.ipAddr, 22),
+        username: 'root', identities: identities);
     final sftp = await sshClient.sftp();
     final stat =
         await sftp.stat('/root/certs').catchError((err) => SftpFileAttrs());

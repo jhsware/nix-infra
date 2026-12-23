@@ -4,7 +4,11 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart'
-    show SSHKnownHosts, SSHKnownHostsEntry, SSHKnownHostStatus;
+    show
+        SSHHostkeyType,
+        SSHKnownHosts,
+        SSHKnownHostsEntry,
+        SSHKnownHostStatus;
 import 'package:path/path.dart' as p;
 
 import 'package:nix_infra/escape.dart';
@@ -220,6 +224,21 @@ List<HostKeyInfo> _recordedIn(SSHKnownHosts hosts, String host, int port) => [
 List<HostKeyInfo> recordedHostKeys(Directory workingDir, ClusterNode node,
         {int port = 22}) =>
     _recordedIn(readKnownHosts(workingDir), _hostOf(node), port);
+
+/// The host key algorithms to ask [node] for: the types of its recorded keys
+/// first, so that a machine with several keys offers a recorded one, then
+/// Ed25519, ECDSA and RSA.
+List<SSHHostkeyType> hostKeyAlgorithmsFor(
+        Directory workingDir, ClusterNode node, {int port = 22}) =>
+    readKnownHosts(workingDir)
+        .hostKeyAlgorithms(_hostOf(node), port: port, algorithms: const [
+      SSHHostkeyType.ed25519,
+      SSHHostkeyType.ecdsa256,
+      SSHHostkeyType.ecdsa384,
+      SSHHostkeyType.ecdsa521,
+      SSHHostkeyType.rsaSha512,
+      SSHHostkeyType.rsaSha256,
+    ]);
 
 /// Whether [hostKey] is the recorded key of [node]; false when none is
 /// recorded. Throws a [HostKeyMismatchException] when another key is.

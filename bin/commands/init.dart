@@ -53,11 +53,17 @@ class InitCommand extends Command {
     final noCertAuth = argResults!['no-cert-auth'] as bool;
 
     if (!noCertAuth) {
-      // Generate certificate authority if not disabled
-      final pwdCa =
-          env['CA_PASS'] ?? readPassword(ReadPasswordEnum.caRoot, batch);
+      // Generate certificate authority if not disabled. A key that exists is
+      // kept, so its password is not a new one.
+      String askPassword(ReadPasswordEnum type, String keyFile) =>
+          File('${workingDir.path}/ca/$keyFile').existsSync()
+              ? readPassword(type, batch)
+              : readNewPassword(type, batch);
+      final pwdCa = env['CA_PASS'] ??
+          askPassword(ReadPasswordEnum.caRoot, 'private/ca.key.pem');
       final pwdCaInt = env['INTERMEDIATE_CA_PASS'] ??
-          readPassword(ReadPasswordEnum.caIntermediate, batch);
+          askPassword(ReadPasswordEnum.caIntermediate,
+              'intermediate/private/intermediate.key.pem');
       final certEmail =
           env['CERT_EMAIL'] ?? readInput('certificate e-mail', batch);
       final certCountryCode = env['CERT_COUNTRY_CODE'] ?? 'SE';

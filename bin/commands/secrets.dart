@@ -167,7 +167,8 @@ class MigrateCommand extends Command {
 
     if (dryRun) return;
 
-    final oldKey = getSecretsPassword(env, batch);
+    final oldKey = getSecretsPassword(env, batch,
+        isNew: isNewSecretsPassword(workingDir));
     if (newKey != null && newKey == oldKey) {
       echo('ERROR! $newKeyEnv holds the same key as SECRETS_PASS');
       exit(2);
@@ -252,7 +253,8 @@ class StoreCommand extends Command {
       secretFilePath: secretFilePath,
     );
 
-    final secretsPwd = getSecretsPassword(env, batch);
+    final secretsPwd = getSecretsPassword(env, batch,
+        isNew: isNewSecretsPassword(workingDir));
 
     try {
       await saveSecret(workingDir, secretsPwd, secretName, secret,

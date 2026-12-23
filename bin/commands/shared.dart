@@ -558,8 +558,8 @@ class ActionCommand extends Command {
     final String? secretNamespace = argResults?['save-as-secret'];
     final List<String> envVars = argResults?['env-vars']?.split(',') ?? [];
 
-    final String secretsPwd = getSecretsPassword(env, batch);
-
+    final String secretsPwd = getSecretsPassword(env, batch,
+        isNew: secretNamespace != null && isNewSecretsPassword(workingDir));
 
     final provider = await getProvider(workingDir, env, sshKeyName);
 

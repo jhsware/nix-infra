@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart' show getSshKeyAsPemFromNode;
+import 'package:nix_infra/key_file_mode.dart';
 import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/ssh_agent.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -266,8 +267,9 @@ Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
       ], tempDir, workingDir, node, isRecorded: isRecorded);
 
   if (node.keySource is KeyFileSource) {
-    return command(node.getEffectiveSshKeyPath(workingDir.path), null,
-        identityAgent: 'none');
+    final keyPath = node.getEffectiveSshKeyPath(workingDir.path);
+    _warnAboutKeyFile(node, keyPath);
+    return command(keyPath, null, identityAgent: 'none');
   }
   final (_, socket) = _agentKeyOf(node, agentSocket);
   final identityAgent = _sshConfigPath(socket, 'the socket of the SSH agent');
@@ -417,6 +419,12 @@ class _SshErrorOutput {
       KeyFileSource() => throw StateError('${node.name} uses a key file'),
     };
 
+/// Warns once when other users can access the private key file [keyPath] of
+/// [node]. `ssh` refuses such a file; dartssh2 does not look.
+void _warnAboutKeyFile(ClusterNode node, String keyPath) =>
+    warnIfOthersHaveAccess(
+        keyPath, 'SSH key file of machine ${quoteForMessage(node.name)}');
+
 /// The key pairs of the private key file of [node].
 Future<List<SSHIdentity>> _keyFileIdentities(
     Directory workingDir, ClusterNode node) async {
@@ -433,6 +441,7 @@ Future<List<SSHIdentity>> _keyFileIdentities(
             ? NodeKeyFileProblem.unreadable
             : NodeKeyFileProblem.missing);
   }
+  _warnAboutKeyFile(node, keyPath);
   try {
     return [...SSHKeyPair.fromPem(pem)];
   } catch (_) {

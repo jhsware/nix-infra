@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:dotenv/dotenv.dart';
+import 'package:nix_infra/key_file_mode.dart';
 import 'package:nix_infra/ssh_key_map.dart';
 
 // The key settings of the three MCP servers (docs/design/ssh_agent_keys.md
@@ -65,8 +66,10 @@ McpKeySettings mcpKeySettings(DotEnv env, Directory workingDir) {
   );
 }
 
-/// [mcpKeySettings], or `ERROR! <text>` on stderr and exit code 2.
+/// [mcpKeySettings], or `ERROR! <text>` on stderr and exit code 2. From here
+/// on, no warning about a key file names its path.
 McpKeySettings mcpKeySettingsOrExit(DotEnv env, Directory workingDir) {
+  keyFileWarningNamesPath = false;
   try {
     return mcpKeySettings(env, workingDir);
   } on McpStartException catch (e) {

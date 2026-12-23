@@ -64,6 +64,9 @@ void main() {
       'version': 1,
       'default': {'agent_key': 'SHA256:u2l0c8QfR1vN0mJ5rT8hD4kX9aYb3Wq7eZs6PpLo1Hg'},
     }));
+    final mode =
+        await Process.run('chmod', ['644', '${dir.path}/keys/map.json']);
+    expect(mode.exitCode, 0);
     final process = await Process.start(
         Platform.resolvedExecutable, serverArgs(),
         workingDirectory: Directory.current.path,
@@ -98,6 +101,15 @@ void main() {
       expect(line, contains('"result"'), reason: '$stderrText');
       expect(line, contains('nix-infra-machine-mcp'));
       expect(stderrText.toString(), isNot(contains('SSH_KEY is missing')));
+      // The warning about the mode of the key map: on stderr, without a path.
+      expect(
+          LineSplitter.split('$stderrText')
+              .where((line) => line.contains('WARNING')),
+          [
+            'WARNING: Other users of this computer have access to the key map '
+                '(SSH_KEY_MAP_PATH). Run: chmod 600 on that file',
+          ]);
+      expect('$stderrText', isNot(contains(dir.path)));
     } finally {
       process.kill();
       await process.exitCode;

@@ -72,6 +72,8 @@ Required environment variables (in `.env` or shell; a value set in the shell win
 | `SSH_KEY` | Name for the SSH key pair |
 | `SSH_EMAIL` | Email address for the SSH key |
 
+The later steps also need the files key `SECRETS_PASS`: `init-machine`, `update`, `deploy-apps` and `action` ask for it, also when no secret is used. With `--batch` and no `SECRETS_PASS` they stop with exit code 2. See [The key](./SECRETS.md#the-key-secrets_pass).
+
 ### Step 2: Provision Nodes
 
 ```bash
@@ -348,7 +350,7 @@ These options are available on all fleet subcommands:
 
 ## Exit Codes
 
-A command that runs something on the nodes exits with code 1 when the remote command fails on any node, so a script can stop at the failed step:
+These commands exit with code 1 when a remote command fails on any node, so a script can stop at the failed step:
 
 | Command | Fails when |
 |---------|------------|
@@ -357,7 +359,9 @@ A command that runs something on the nodes exits with code 1 when the remote com
 | `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: web-1 (exit 1), web-2 (exit 3)` |
 | `action --save-as-secret` | `action.sh` fails; nothing is saved |
 
-The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` is the exception: it takes one node at a time and stops at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
+The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` is the exception: it takes one node at a time and stops at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached, and when a name in `--target` does not exist; then nothing runs on the other nodes either.
+
+`provision` exits with code 2 when a machine does not run NixOS after the retries, and with code 3 after `--debug --batch`. With `--mutation` it does not check this (see [How Mutations Work](./PROVIDERS.md#how-mutations-work)).
 
 ## MCP Integration
 

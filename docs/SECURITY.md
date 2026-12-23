@@ -241,7 +241,7 @@ A mutation (`--mutation=<name>`, the file `mutations/<name>`) is not part of the
 
 ## Releases
 
-The README shows [how to check a download](../README.md#check-a-download). Releases after 0.17.0-beta have all of these; 0.17.0-beta and earlier have only the signature of the macOS package.
+The README shows [how to check a download](../README.md#check-a-download). This section describes the releases after 0.17.0-beta. On 2026-12-23 there is none yet, and the workflow that makes `SHA256SUMS` and the build provenance is not in the repository yet. 0.17.0-beta and earlier have only the signature of the macOS package.
 
 | Check | Proves | Does not prove |
 |---|---|---|
@@ -345,7 +345,7 @@ All paths are checked before a machine is looked up or contacted (except for the
 
 ### Configuration Files
 
-The MCP tool `configuration-files` lists, reads and searches `__test__/`, `app_modules/`, `modules/`, `node_types/`, `nodes/`, `cli/`, `configuration.nix` and `flake.nix` of the project folder. It follows the same rule as `file-upload` for local paths, and the real path must be in one of these places: a symbolic link that leads out of them is refused. `list-content` and `search-text` leave refused files out. The search pattern is always read as text or a regular expression, never as an option of `grep`.
+The MCP tool `configuration-files` lists, reads and searches `__test__/`, `app_modules/`, `modules/`, `node_types/`, `nodes/`, `cli/`, `configuration.nix` and `flake.nix` of the project folder. It follows the same rule as `file-upload` for local paths, and the real path must be in one of these places: a symbolic link that leads out of them is refused. `list-content` and `search-text` leave refused files out, with one exception: `list-content` shows the name and the size of a file that is refused only because of the private key in it. The search pattern is always read as text or a regular expression, never as an option of `grep`.
 
 ### `nix-prefetch-url`
 

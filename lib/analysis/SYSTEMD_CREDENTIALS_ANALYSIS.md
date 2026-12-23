@@ -3,7 +3,7 @@
 **Date**: January 2026  
 **Task**: Analysis of systemd credentials support in nix-infra
 
-> **Status on 2026-12-23.** The section "Current Implementation Overview" is corrected. The rest is the analysis of January 2026, and one statement in it is no longer right for every project: "services don't use `LoadCredentialEncrypted=`". nix-infra still makes no service configuration, but the netrc module in [SECRETS.md](../../docs/SECRETS.md#setup) and the container module of the template nix-infra-ha-cluster use it. The container module then gives the value to `podman run -e`. How secrets are protected now is described in [SECURITY.md](../../docs/SECURITY.md#secrets-at-runtime).
+> **Status on 2026-12-23.** The section "Current Implementation Overview" is corrected. The rest is the analysis of January 2026, and two statements in it are not right. Binary credentials are not supported: a secret must be UTF-8 text. And "services don't use `LoadCredentialEncrypted=`" does not hold for every project: nix-infra still makes no service configuration, but the netrc module in [SECRETS.md](../../docs/SECRETS.md#setup) and the container module of the template nix-infra-ha-cluster use it. The container module then gives the value to `podman run -e`. How secrets are protected now is described in [SECURITY.md](../../docs/SECURITY.md#secrets-at-runtime).
 
 ## Executive Summary
 
@@ -62,7 +62,7 @@ The `secrets.dart` module provides:
 1. **Local encryption**: Secrets are stored locally as `nix-infra-secret/v2` files (AES-256-GCM)
 2. **Remote encryption**: Uses `systemd-creds encrypt` on remote for TPM/host-bound encryption ✅
 3. **Variable substitution**: Dynamic values like IPs can be injected at deployment time
-4. **Binary support**: Can handle credentials up to 1MB
+4. **Text only**: A secret must be UTF-8 text. Binary data must be encoded first, for example with base64
 5. **Cleanup**: `deploy-apps` removes the secrets that a node no longer uses, after a successful `nixos-rebuild`
 
 ## Gap Analysis: systemd Credentials Features

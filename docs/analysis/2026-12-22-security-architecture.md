@@ -420,7 +420,7 @@ The commits are on the branch `feat/security-actions`, which is in no release ye
 | F-16 | In part. The MCP servers write a line for each tool call (`b3f057b`). **Open:** the CLI keeps no record |
 | F-17 | In the code (`6ecdcc7`, `8269f46`, `49d54ad`). Not yet confirmed on a real server |
 | F-18 | In part. In the code: the check for a clean, tagged tree (`0ac9d1a`) and the pages (`ea7d75d`). **Open:** the new workflow, which writes `SHA256SUMS` and the build provenance, is not yet in `.github/workflows/`; whether the macOS programs need the entitlement is not tested; no release was made this way yet |
-| F-19 | Fixed (`ea7b74f` and the commits in §11), except for one row of §11 |
+| F-19 | Fixed for the rows of §11 (`ea7b74f` and the commits named there), except for one row that is still open |
 | F-20 | In the code (`8d188bc`, `233bd8e`). Not yet confirmed on a real node |
 | F-21 | **Open.** It belongs to the cluster template |
 | F-22 | **Open.** It belongs to the cluster template |
@@ -489,7 +489,7 @@ The first three columns are the state at `16f0a4f`. "Now" is the state of the pa
 | `docs/SECURITY.md:171` | `file-upload` refuses `ssh/` and `secrets/` | true; the page does not say that `ca/` is accepted and that the remote path is free | corrected, and the code was changed (`f69a82b`, `8093420`) |
 | `docs/SECURITY.md:178, 225` | `systemctl` still needs sub-command limits | done for the `systemctl` tool; still true for `systemctl` inside `remote-command` | corrected, and the code was changed (`233bd8e`, `f80bfdc`) |
 | `docs/SECURITY.md:200` | rotate certificates by regenerating them | no command does it, and existing files are reused silently | corrected, and the code was changed (`7131924`, `2708523`) |
-| `docs/SECURITY.md:214` | the missing host key check is mitigated by trusted networks | Hetzner nodes are reached on public addresses | corrected, and the code was changed (`6a7f6fc`) |
+| `docs/SECURITY.md:214` | the missing host key check is mitigated by trusted networks | Hetzner nodes are reached on public addresses | corrected (`6a7f6fc`), and the code was changed (the commits of F-02) |
 | `docs/SECRETS.md:282` | on an unreadable secret no node has been changed | true for `deploy-apps`, not for `cluster init-node` | true now: the code was changed (`0ad2bde`, `99c9e54`) |
 | `docs/SECRETS.md:450` | `secrets/` is mode 0700 | only when nix-infra created it | corrected (`ea7b74f`) |
 | `lib/secrets.dart:559` (a printed hint) | `nix-infra store-secret --secret=… --store-as-secret=…` | the command is `nix-infra secrets store --name=…` | corrected (`5bf3ff1`) |

@@ -8,7 +8,7 @@ The CLI is built with Dart's `args` package and organized into command groups:
 
 ```
 nix-infra
-├── init                    # Initialize a new project (creates config folder, SSH keys, CA)
+├── init                    # Initialize an existing folder as a project (SSH keys, CA)
 ├── fleet                   # Fleet management (standalone machines)
 │   ├── provision           # Create and install NixOS on machines
 │   ├── init-machine        # Initialize machine with base config
@@ -65,7 +65,7 @@ nix-infra
     └── network             # List the overlay network
 ```
 
-Common options shared across command groups:
+Common options (not every command group has all of them; `--help` shows which):
 
 - `--working-dir` / `-d` — Project directory (default: `.`)
 - `--env` — Path to the `.env` file, absolute or relative to the working dir (`-d`); a given file must exist (default: `<working dir>/.env`, which may be missing). Values from the environment win; see [Configuration and `.env`](#configuration-and-env)
@@ -170,13 +170,13 @@ The host keys of the machines are in `<project>/known_hosts` (`lib/known_hosts.d
 
 ### Remote commands and exit codes
 
-A command that runs something on the nodes exits with code 1 when the remote command fails on any node. It still runs on every target and prints the output of every node first; only `upgrade-nixos` takes one node at a time and stops at the first failure (`lib/nixos_upgrade.dart`). A missing exit status (the remote command was killed by a signal, or the server sent none) counts as a failure. The rule is implemented in `lib/ssh.dart`:
+The commands in the "Exit Codes" of the guides (below) exit with code 1 when the remote command fails on any node. They still run on every target and print the output of every node first; only `upgrade-nixos` (`lib/nixos_upgrade.dart`) and `cluster certs renew` (`lib/certificate_renewal.dart`) take one node at a time and stop at the first failure. A missing exit status (the remote command was killed by a signal, or the server sent none) counts as a failure. The rule is implemented in `lib/ssh.dart`:
 
 | Function | On a failed remote command | Used by |
 |---|---|---|
-| `runCommandOverSshWithStatus`, `runActionScriptOverSsh` | return the output and the exit status (`SshCommandResult`) | through `runOnNodes`: `nixosRebuild` (the deploy commands), `cmd`, `gc`, `rollback`, `action`; directly: `upgrade-nixos`, and `action --save-as-secret`, which then saves nothing |
+| `runCommandOverSshWithStatus`, `runActionScriptOverSsh` | return the output and the exit status (`SshCommandResult`) | through `runOnNodes`: `nixosRebuild` (the deploy commands), `cmd`, `gc`, `rollback`, `action`; directly: `upgrade-nixos`, `certs renew`, the facts of a node, and `action --save-as-secret`, which then saves nothing |
 | `runOnNodes` | runs on all nodes in parallel, prints each output, and returns the nodes that failed as `<name> (exit <n>)` | the commands above |
-| `runOrThrow` | throws an error that names the step, the node, the exit status and the output | the netrc bootstrap, the registration with etcd |
+| `runOrThrow` | throws an error that names the step, the node, the exit status and the output | the netrc bootstrap, the registration with etcd, the folder of an action |
 | `runCommandOverSsh` | returns the output only; the exit status is not reported | the MCP tools and `etcd`, which show the output also when the status is not 0 (`systemctl status` exits 3 for a stopped service) |
 
 See the "Exit Codes" of the [Fleet Guide](./FLEET.md#exit-codes) and the [Cluster Guide](./CLUSTER.md#exit-codes).
@@ -262,6 +262,17 @@ Config files use a placeholder syntax `[%%key%%]` that gets replaced at deploy t
 | Overlay IPs | `[%%worker001.overlayIp%%]` | The WireGuard overlay IP of the named node (cluster mode) |
 | Secrets | `[%%secrets/api-key%%]` | The secret name (file deployed separately via systemd-creds) |
 | Netrc secrets | `[%%secrets.netrc/github-netrc%%]` | The secret name (deployed via systemd-creds AND pre-decrypted into combined-netrc before rebuild) |
+
+Which placeholders are replaced depends on the file:
+
+| File | Placeholders |
+|---|---|
+| `configuration.nix`, `flake.nix` | the simple variables and the facts of the node |
+| The node type | of a control node `[%%etcdCluster%%]` and `[%%etcdClusterToken%%]`; of a cluster node `[%%etcdCluster%%]` and `[%%nix-store.trusted-public-keys%%]`; of a fleet machine none |
+| `nodes/<node_name>.nix` | the addresses, `[%%localhost.hostname%%]`, `[%%localhost.ipv4%%]` and `[%%localhost.overlayIp%%]`, the secrets, and `[%%nix-store.trusted-public-keys%%]` |
+| The value of a secret | the addresses of named nodes |
+| The values of `action --env-vars` | the addresses and `localhost` |
+| `modules/`, `app_modules/` | none: the files are sent as they are. From `modules/` only the files at the top are sent, not its folders |
 
 The substitution is performed by the `substitute()` function in `lib/helpers.dart`. When a `[%%secrets/...%%]` placeholder is encountered, the secret name is added to a list of expected secrets that the deployment pipeline then provisions on the target node. In the `.nix` files that nix-infra sends, placeholders in Nix comments (`#` and `/* */`, found by `lib/nix_comments.dart`) are left as they are and are not taken for secrets.
 
@@ -461,7 +472,7 @@ state ingress {
 nix-infra includes three experimental MCP (Model Context Protocol) servers for AI-assisted infrastructure management:
 
 - **nix-infra-cluster-mcp** — Inspects cluster infrastructure (node stats, systemd units, journalctl logs, etcd queries) and uploads files to the upload folder of a node
-- **nix-infra-machine-mcp** — The same for standalone machine fleets
+- **nix-infra-machine-mcp** — The same for standalone machine fleets, with CrowdSec (`cscli`) instead of the etcd queries
 - **nix-infra-dev-mcp** — Project development (run tests, manage test environments, hash downloads)
 
 The tools of the infrastructure MCPs that run a command on a node (`remote-command`, `systemctl`, `journalctl`, `cscli`, `etcd`) accept read-only commands only: each has a list of what it accepts, and the command is built from the checked words, never from the text of the caller. A command ends after 60 seconds (`--command-timeout=<seconds>`) and returns at most 1 MiB for each node (`--max-output=<bytes>`); the last line of the answer says when it was cut. See [MCP Server Safety](./SECURITY.md#mcp-server-safety).

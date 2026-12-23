@@ -62,25 +62,29 @@ nix-infra init --batch
 
 This creates SSH keys and a full certificate authority (root CA + intermediate CA) for etcd TLS communication.
 
-Required environment variables (in `.env` or shell; a value set in the shell wins over `.env`):
+Environment variables (in `.env` or shell; a value set in the shell wins over `.env`):
 
-| Variable | Description |
-|----------|-------------|
-| `SSH_KEY` | Name for the SSH key pair |
-| `SSH_EMAIL` | Email address for the SSH key |
-| `CA_PASS` | Password for the root CA private key |
-| `INTERMEDIATE_CA_PASS` | Password for the intermediate CA private key |
-| `CERT_EMAIL` | Email for certificates |
-| `CERT_COUNTRY_CODE` | Country code for certificates (e.g., `SE`) |
-| `CERT_STATE_PROVINCE` | State/province for certificates |
-| `CERT_COMPANY` | Organization name for certificates |
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `SSH_KEY` | Yes | Name for the SSH key pair |
+| `SSH_EMAIL` | Yes | Email address for the SSH key |
+| `CA_PASS` | Yes | Password for the root CA private key |
+| `INTERMEDIATE_CA_PASS` | Yes | Password for the intermediate CA private key |
+| `CERT_EMAIL` | Yes | Email for certificates |
+| `CERT_COUNTRY_CODE` | No | Country code for certificates (default: `SE`) |
+| `CERT_STATE_PROVINCE` | No | State/province for certificates (default: `unknown`) |
+| `CERT_COMPANY` | No | Organization name for certificates (default: `unknown`) |
+
+Without `--batch`, `init` asks for a required value that is not set.
+
+The later steps also need the files key `SECRETS_PASS`: `init-node`, `update-node`, `deploy-apps` and `action` ask for it, also when no secret is used. With `--batch` and no `SECRETS_PASS` they stop with exit code 2. See [The key](./SECRETS.md#the-key-secrets_pass).
 
 ### Step 2: Provision Nodes
 
 ```bash
 # Provision control nodes
 nix-infra cluster provision \
-  --node-names "ctrl-1 ctrl-2 ctrl-3" \
+  --node-names "etcd001 etcd002 etcd003" \
   --nixos-version 24.11 \
   --machine-type cx22 \
   --location fsn1 \
@@ -93,6 +97,8 @@ nix-infra cluster provision \
   --machine-type cx32 \
   --location fsn1
 ```
+
+**One control node must have the name `etcd001`.** nix-infra reads the overlay addresses from etcd on that node. Without it `init-node`, `deploy-apps`, `port-forward`, `action` and `registry` stop with `The cluster has no node "etcd001"`. The other names are free.
 
 This creates cloud servers, waits for them to be ready, and converts them to NixOS via nixos-infect. The provisioning process includes retry logic — if a node fails to convert to NixOS, it will retry up to 3 times.
 
@@ -121,7 +127,7 @@ The scripts that install NixOS are pinned: each node checks their SHA-256 before
 
 ```bash
 nix-infra cluster init-ctrl \
-  --target "ctrl-1 ctrl-2 ctrl-3" \
+  --target "etcd001 etcd002 etcd003" \
   --nixos-version 24.11 \
   --cluster-uuid my-cluster-01
 ```
@@ -146,7 +152,7 @@ The `--cluster-uuid` is a unique identifier for the etcd cluster. Use a consiste
 ```bash
 nix-infra cluster init-node \
   --target "worker-1 worker-2" \
-  --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3" \
+  --ctrl-nodes "etcd001 etcd002 etcd003" \
   --node-module node_types/cluster_node.nix \
   --service-group "web database" \
   --nixos-version 24.11
@@ -154,7 +160,7 @@ nix-infra cluster init-node \
 
 This:
 
-1. Reads the node configurations (`nodes/<name>.nix`) and decrypts the secrets they refer to, on your computer. A secret that is missing or cannot be read stops the command here, before anything is changed
+1. Reads the node configurations (`nodes/<name>.nix`) and decrypts the secrets they refer to, on your computer, and then reads the overlay addresses from etcd on `etcd001`. A secret that is missing or cannot be read stops the command here, before anything is changed
 2. Generates TLS certificates for each worker node (client certificates only, no peer certs needed). As for control nodes, certificates that exist are used again, or refused
 3. Deploys certificates to the node
 4. Deploys the cluster node configuration with etcd endpoints pointing to the control nodes
@@ -194,7 +200,7 @@ Deploys or updates application configurations on target nodes. The placeholders 
 
 ```bash
 nix-infra cluster update-ctrl \
-  --target "ctrl-1 ctrl-2 ctrl-3" \
+  --target "etcd001 etcd002 etcd003" \
   --nixos-version 24.11 \
   --cluster-uuid my-cluster-01 \
   --rebuild
@@ -207,7 +213,7 @@ Updates the control plane configuration without regenerating certificates.
 ```bash
 nix-infra cluster update-node \
   --target "worker-1" \
-  --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3" \
+  --ctrl-nodes "etcd001 etcd002 etcd003" \
   --node-module node_types/cluster_node.nix \
   --nixos-version 24.11 \
   --rebuild
@@ -220,7 +226,7 @@ Updates a worker node's base configuration. Use `--rebuild` to trigger `nixos-re
 ```bash
 nix-infra cluster destroy \
   --target "worker-2" \
-  --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3"
+  --ctrl-nodes "etcd001 etcd002 etcd003"
 ```
 
 For cloud-provisioned nodes, this unregisters the node from etcd and destroys the server. For self-hosted servers, it unregisters from etcd only — you must remove the server from `servers.yaml` manually.
@@ -334,15 +340,15 @@ nix-infra does not renew a certificate by itself. When the certificates of the c
 
 ```bash
 nix-infra cluster certs list
-nix-infra cluster certs list --target "ctrl-1 worker-1"
+nix-infra cluster certs list --target "etcd001 worker-1"
 ```
 
 ```
 NODE             TYPE    ADDRESS       END DATE    DAYS LEFT
 root CA          ca      -             2046-12-18  7300
 intermediate CA  ca      -             2036-12-20  3650
-ctrl-1           client  192.0.2.11    2032-01-01  1835
-ctrl-1           peer    192.0.2.11    2032-01-01  1835
+etcd001          client  192.0.2.11    2032-01-01  1835
+etcd001          peer    192.0.2.11    2032-01-01  1835
 worker-1         client  192.0.2.21    2027-02-11  50         expires soon
 ```
 
@@ -359,8 +365,8 @@ The command reads the files in `ca/` and does not connect to a node, so it does 
 
 ```bash
 nix-infra cluster certs renew \
-  --target "ctrl-1 ctrl-2 ctrl-3 worker-1 worker-2" \
-  --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3"
+  --target "etcd001 etcd002 etcd003 worker-1 worker-2" \
+  --ctrl-nodes "etcd001 etcd002 etcd003"
 ```
 
 | Parameter | Required | Description |
@@ -398,9 +404,9 @@ nix-infra cluster init-node --target "worker-1" ...
 `certs renew` needs a healthy etcd, so it cannot replace the certificates of control nodes that have expired. Issue new ones for all control nodes, and set them up again with the same `--cluster-uuid`:
 
 ```bash
-nix-infra cluster certs renew --issue-only --target "ctrl-1 ctrl-2 ctrl-3"
-nix-infra cluster init-ctrl --target "ctrl-1 ctrl-2 ctrl-3" ...
-nix-infra cluster certs renew --target "worker-1 worker-2" --ctrl-nodes "ctrl-1 ctrl-2 ctrl-3"
+nix-infra cluster certs renew --issue-only --target "etcd001 etcd002 etcd003"
+nix-infra cluster init-ctrl --target "etcd001 etcd002 etcd003" ...
+nix-infra cluster certs renew --target "worker-1 worker-2" --ctrl-nodes "etcd001 etcd002 etcd003"
 ```
 
 If a worker is refused because `flannel` or `confd` is not active, use `--issue-only` and `init-node` for it. This way has not been tried on a real cluster: make a backup of etcd first, and renew before the end date instead.
@@ -421,13 +427,13 @@ Old keys also stay in some places: on your computer in `ca/intermediate/private/
 
 nix-infra provides convenience commands for inspecting the etcd cluster state. All etcd commands require `--target` pointing to a control node.
 
-`-d`, `--ssh-key` and `--env` can be given to `cluster` (before `etcd`), to `etcd`, or after the subcommand, for example `nix-infra cluster -d ./my-cluster etcd nodes --target "ctrl-1"`. When the same option is given more than once, the one closest to the subcommand wins.
+`-d`, `--ssh-key` and `--env` can be given to `cluster` (before `etcd`), to `etcd`, or after the subcommand, for example `nix-infra cluster -d ./my-cluster etcd nodes --target "etcd001"`. When the same option is given more than once, the one closest to the subcommand wins.
 
 ### Direct etcdctl Access
 
 ```bash
 nix-infra cluster etcd ctl \
-  --target "ctrl-1" \
+  --target "etcd001" \
   -- get / --prefix --keys-only
 ```
 
@@ -436,7 +442,7 @@ Runs any `etcdctl` command with the correct TLS configuration (certificates, API
 ### List Registered Nodes
 
 ```bash
-nix-infra cluster etcd nodes --target "ctrl-1"
+nix-infra cluster etcd nodes --target "etcd001"
 ```
 
 Shows all nodes registered under `/cluster/nodes` in etcd.
@@ -444,7 +450,7 @@ Shows all nodes registered under `/cluster/nodes` in etcd.
 ### List Services
 
 ```bash
-nix-infra cluster etcd services --target "ctrl-1"
+nix-infra cluster etcd services --target "etcd001"
 ```
 
 Shows all services registered under `/cluster/services` in etcd.
@@ -452,7 +458,7 @@ Shows all services registered under `/cluster/services` in etcd.
 ### List Backends
 
 ```bash
-nix-infra cluster etcd backends --target "ctrl-1"
+nix-infra cluster etcd backends --target "etcd001"
 ```
 
 Shows HAProxy backend configurations under `/cluster/backends` in etcd.
@@ -460,7 +466,7 @@ Shows HAProxy backend configurations under `/cluster/backends` in etcd.
 ### List Frontends
 
 ```bash
-nix-infra cluster etcd frontends --target "ctrl-1"
+nix-infra cluster etcd frontends --target "etcd001"
 ```
 
 Shows HAProxy frontend configurations under `/cluster/frontends` in etcd.
@@ -468,7 +474,7 @@ Shows HAProxy frontend configurations under `/cluster/frontends` in etcd.
 ### Show Network
 
 ```bash
-nix-infra cluster etcd network --target "ctrl-1"
+nix-infra cluster etcd network --target "etcd001"
 ```
 
 Shows Flanneld overlay network configuration under `/coreos.com` in etcd, including subnet allocations.
@@ -514,6 +520,7 @@ Uploads a container image to the registry running on the target node.
 | `--image-name` | Yes | Name for the image |
 | `--image-tag` | Yes | Tag for the image (e.g., version) |
 | `--use-localhost` | No | Registry listens on localhost (default: `false`) |
+| `--batch` | No | Do not ask for a confirmation |
 
 ### List Images
 
@@ -561,7 +568,7 @@ Cluster mode adds overlay network substitutions beyond what fleet mode provides:
 | `[%%secrets/<name>%%]` | Secret name (deployed encrypted via systemd-creds) |
 | `[%%secrets.netrc/<name>%%]` | Secret name (deployed encrypted AND pre-decrypted into combined-netrc before rebuild) |
 
-These substitutions are applied when deploying configuration files and secrets to nodes.
+All of them are replaced in `nodes/<name>.nix`. In the value of a secret only the addresses of named nodes are replaced (`[%%<node>.ipv4%%]`, `[%%<node>.overlayIp%%]`), and in `action --env-vars` also the `localhost` ones. The files in `modules/` and `app_modules/` are sent as they are. See [Variable Substitution](./ARCHITECTURE.md#variable-substitution).
 
 ## Global Options
 
@@ -579,19 +586,21 @@ These options are available on all cluster subcommands:
 
 ## Exit Codes
 
-A command that runs something on the nodes exits with code 1 when the remote command fails on any node, so a script can stop at the failed step:
+These commands exit with code 1 when a remote command fails on any node, so a script can stop at the failed step:
 
 | Command | Fails when |
 |---------|------------|
-| `init-ctrl`, `init-node`, and with `--rebuild` `update-ctrl`, `update-node`, `deploy-apps` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on worker-1 (exit 1)`. `init-node` and `update-node` then stop before the confd update, and `init-node` before the registration with etcd |
+| `init-ctrl`, `init-node`, and with `--rebuild` `update-ctrl`, `update-node`, `deploy-apps` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on worker-1 (exit 1)`. `init-node` and `update-node` then stop before the confd update, and `init-node` before the registration with etcd. A restart of confd that fails is not noticed |
 | `init-node` | the registration with etcd fails |
 | `upgrade-nixos` | a node is refused, or a step or the check afterwards fails on a node: `Failed: worker-1 (nixos-rebuild, exit 1)` |
 | `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: worker-1 (exit 1), worker-2 (exit 3)` |
 | `action --save-as-secret` | `action.sh` fails; nothing is saved |
 | `certs list` | a certificate has expired |
-| `certs renew` | a node is not healthy before, or a step or the check afterwards fails on a node: `Failed: ctrl-2`. The nodes after it are not started |
+| `certs renew` | a node is not healthy before, or a step or the check afterwards fails on a node: `Failed: etcd002`. The nodes after it are not started |
 
-The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` and `certs renew` are the exceptions: they take one node at a time and stop at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
+The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` and `certs renew` are the exceptions: they take one node at a time and stop at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached, and when a name in `--target` does not exist; then nothing runs on the other nodes either.
+
+`provision` exits with code 2 when a node does not run NixOS after the retries, and with code 3 after `--debug --batch`.
 
 ## MCP Integration
 

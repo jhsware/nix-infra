@@ -113,7 +113,7 @@ nix-infra fleet action \
   --save-as-secret="pg-credentials"
 ```
 
-The action's stdout output is captured, encrypted, and stored as a secret. This only works with a single target node (you cannot save multiple secrets at once).
+The output of the action is encrypted and stored as a secret: stdout and stderr together, so `action.sh` must print nothing but the secret, also no warning. This only works with a single target node (you cannot save multiple secrets at once).
 
 When the action fails (`action.sh` exits with another status than 0), nothing is saved and the command exits with code 1: `ERROR! The action failed on <node> (exit <n>); nothing was saved.` The output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
 

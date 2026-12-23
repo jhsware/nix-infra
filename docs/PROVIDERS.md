@@ -98,6 +98,7 @@ servers:
 | `ssh_key` | Yes | Path to SSH private key (relative to working directory or absolute). Its public key is `<ssh_key>.pub`, else derived from the private key. An entry of the key map (`SSH_KEY_MAP_PATH`, by name or `default`; see [SSH keys](./ARCHITECTURE.md#ssh-keys)) wins over `ssh_key`: the server is then reached with the key of the `ssh-agent` that the entry names, or not at all (an `unavailable` entry), and the file is not read. The field is still required. |
 | `description` | No | Human-readable server description |
 | `username` | No | Login name of the SSH connections that nix-infra makes itself (defaults to `root`). Leave it out: another name does not work for every command. The commands need root on the server and do not use `sudo`, and `provision`, `registry`, the deployment of secrets and the certificates of a cluster always log in as `root`. |
+| `vpn` | No | Name of the VPN that you need to reach the server, or `true`. nix-infra does not connect to it; the MCP servers show it in the list of nodes. |
 | `metadata` | No | Key-value pairs for your own organisation |
 | `provider` | No* | Cloud provider name for dynamic IP resolution (e.g., `hetzner`). Mutually exclusive with `ip`. |
 
@@ -112,7 +113,7 @@ servers:
 - The server name must be usable as a file name (no `/`, not `..`), and it, `username` and `ssh_key` cannot contain control characters
 - Names and text fields must be text: put a value that YAML reads as a number or as `true`/`false` in quotes, such as `"001"`
 
-A wrong entry stops every command with an error that names the server and the field. The address that the Hetzner API returns for a server is checked too: it must be an IP address.
+A wrong entry stops every command with an error that names the server and the field. A server from the Hetzner API is checked too: it must have a public IPv4 address, and a name that is usable as a file name.
 
 ### Capabilities
 
@@ -191,7 +192,7 @@ During normal provisioning, `installNixos()` downloads the pinned nixos-infect s
 
 The mutation script is applied with the `--apply` flag, which modifies the nixos-infect behavior for the target environment (e.g., VMware-specific disk layout, drivers, or boot configuration).
 
-**Important:** When using mutations, the provisioning command returns early after the install script completes. You must manually reboot the server to complete the NixOS conversion. This is because custom environments may require manual verification before rebooting.
+**Important:** With a mutation, `provision` does not check afterwards whether the servers run NixOS, and it does not try again. The install script reboots a server when every step worked (not with `--debug`). When the install failed, the command prints an error but exits with code 0, except after a wrong SHA-256. So look for `NIX_INFRA_OK <node>` in the output, and check the server yourself before you go on.
 
 ## Supported Base Images
 

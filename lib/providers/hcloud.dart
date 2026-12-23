@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/http.dart';
@@ -193,11 +194,25 @@ class HetznerCloud implements InfrastructureProvider {
   /// The [ClusterNode] of one server object of the Hetzner API
   /// (`GET /v1/servers`). [keySource] is the key source of the node
   /// (default: a key file); [nodesFromApiServers] takes it from the key map.
+  ///
+  /// Throws an [Exception] that names the server when its name cannot be a
+  /// file name, or when it has no public IPv4 address.
   ClusterNode nodeFromApiServer(dynamic server,
-          {NodeKeySource keySource = const KeyFileSource()}) =>
-      ClusterNode(server['name'], server['public_net']['ipv4']['ip'],
-          server['id'], _sshKey!,
-          keySource: keySource, cloudProvider: 'hetzner');
+      {NodeKeySource keySource = const KeyFileSource()}) {
+    final String name = server['name'];
+    final address = server['public_net']?['ipv4']?['ip'];
+    if (address is! String) {
+      throw serverEntryException(name,
+          'it has no public IPv4 address at Hetzner. nix-infra needs one.');
+    }
+    return ClusterNode(
+        checkServerField(name, 'name', name, checkPathSegment),
+        checkServerField(name, 'public IPv4 address', address, checkIpAddress),
+        server['id'],
+        _sshKey!,
+        keySource: keySource,
+        cloudProvider: 'hetzner');
+  }
 
   @override
   Future<void> createServer(String name, String machineType, String location,

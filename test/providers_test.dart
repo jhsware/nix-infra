@@ -527,6 +527,86 @@ servers:
       
       expect(provider.getServerConfig('non-existent'), isNull);
     });
+
+    Future<SelfHosting> load(String servers) async {
+      await File('${tempDir.path}/servers.yaml').writeAsString(servers);
+      return SelfHosting.load(tempDir);
+    }
+
+    Future<ClusterNode> loadOne({
+      String name = 'web',
+      String ip = '192.168.1.10',
+      String more = '',
+    }) async {
+      final provider = await load(
+          'servers:\n  $name:\n    ip: $ip\n    ssh_key: ./ssh/key\n$more');
+      return (await provider.getServers()).single;
+    }
+
+    test('load accepts IP addresses and host names', () async {
+      expect((await loadOne(ip: 'web-1.example.com')).ipAddr,
+          'web-1.example.com');
+      expect((await loadOne(ip: '"2001:db8::1"')).ipAddr, '2001:db8::1');
+      expect((await loadOne(ip: '10.0.0.5')).ipAddr, '10.0.0.5');
+    });
+
+    test('load accepts a name with a space or a quote', () async {
+      expect((await loadOne(name: '"my web"')).name, 'my web');
+      expect((await loadOne(name: '"it\'s"')).name, "it's");
+    });
+
+    void refuses(String what, Future<Object?> Function() run, String text) {
+      test('load refuses $what', () async {
+        await expectLater(
+            run(),
+            throwsA(isA<Exception>().having(
+                (e) => '$e',
+                'message',
+                allOf(contains(text),
+                    isNot(matches(RegExp(r'[\x00-\x1F\x7F]')))))));
+      });
+    }
+
+    refuses('a command in ip', () => loadOne(ip: '1.2.3.4; id'),
+        'Server "web": ip "1.2.3.4; id": it is not an IP address');
+    refuses('an option in ip', () => loadOne(ip: '-oProxyCommand=id'),
+        'Server "web": ip ');
+    refuses('a number in ip', () => loadOne(ip: '10'),
+        'Server "web": ip must be text. Put it in quotes');
+    refuses('a name with "/"', () => loadOne(name: '../web'),
+        'Server "../web": name: ');
+    refuses('a line break in the name', () => loadOne(name: r'"a\nb"'),
+        r'Server "a\nb": name: ');
+    refuses('a line break in username',
+        () => loadOne(more: '    username: "a\\nb"\n'),
+        r'Server "web": username "a\nb": it contains a control character');
+    refuses('a number in username', () => loadOne(more: '    username: 7\n'),
+        'Server "web": username must be text');
+    refuses(
+        'a line break in ssh_key',
+        () => load(
+            'servers:\n  web:\n    ip: 10.0.0.5\n    ssh_key: "a\\nb"\n'),
+        'Server "web": ssh_key: it contains a control character');
+    refuses('metadata that is not a map',
+        () => loadOne(more: '    metadata: [a]\n'), 'Server "web": metadata ');
+    refuses('a name that is not text', () => loadOne(name: '10'),
+        'The server name "10" in servers.yaml must be text');
+    refuses('a server without fields', () => load('servers:\n  web: x\n'),
+        'Server "web": it must have fields');
+    refuses('servers as a list', () => load('servers: [web]\n'),
+        '"servers" in servers.yaml must hold');
+    refuses('a file that is a list', () => load('- web\n'),
+        'must contain a "servers" key');
+
+    test('getReferencedCloudProviders names a server with a wrong type',
+        () async {
+      await File('${tempDir.path}/servers.yaml')
+          .writeAsString('servers:\n  web:\n    provider: 7\n');
+      await expectLater(
+          SelfHosting.getReferencedCloudProviders(tempDir),
+          throwsA(isA<Exception>().having((e) => '$e', 'message',
+              contains('Server "web": provider must be text'))));
+    });
   });
 
   group('ProviderType', () {
@@ -974,6 +1054,37 @@ servers:
       expect(node.sshKeyPath, isNull);
       expect(node.getEffectiveSshKeyPath('/project'),
           equals('/project/ssh/my-key'));
+    });
+
+    Map<String, Object?> apiServerWith({String name = 'web001', Object? ipv4}) =>
+        {
+          'name': name,
+          'id': 42,
+          'public_net': {'ipv4': ipv4},
+        };
+
+    void expectRefused(Map<String, Object?> server, Object text) {
+      final provider = HetznerCloud(token: 'test-token', sshKey: 'my-key');
+      expect(() => provider.nodeFromApiServer(server),
+          throwsA(isA<Exception>().having((e) => '$e', 'message', text)));
+    }
+
+    test('nodeFromApiServer refuses what is not an IP address', () {
+      for (final address in ['1.2.3.4; id', 'web001.example.com', '']) {
+        expectRefused(apiServerWith(ipv4: {'ip': address}),
+            contains('Server "web001": public IPv4 address "$address"'));
+      }
+    });
+
+    test('nodeFromApiServer names a server without an IPv4 address', () {
+      expectRefused(apiServerWith(ipv4: null),
+          contains('Server "web001": it has no public IPv4 address'));
+    });
+
+    test('nodeFromApiServer refuses a name that is not a file name', () {
+      expectRefused(
+          apiServerWith(name: '../x', ipv4: {'ip': '203.0.113.7'}),
+          contains('Server "../x": name'));
     });
 
     test('publicKeyForRegistration reads ssh/<name>.pub', () async {

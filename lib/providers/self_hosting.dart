@@ -1,10 +1,20 @@
 import 'dart:io';
 import 'package:yaml/yaml.dart';
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh_key_map.dart';
 import 'package:nix_infra/types.dart';
 import 'provider.dart';
+
+/// The text of [field] in [fields], the entry of the server [name] in
+/// servers.yaml, or null when the field is not there.
+String? _textField(String name, Map<dynamic, dynamic> fields, String field) {
+  final value = fields[field];
+  if (value is String?) return value;
+  throw serverEntryException(name,
+      '$field must be text${value is Map || value is List ? '' : '. Put it in quotes'}');
+}
 
 /// Configuration for a self-hosted server loaded from servers.yaml
 class SelfHostedServerConfig {
@@ -32,18 +42,43 @@ class SelfHostedServerConfig {
   bool get isCloudManaged => provider != null;
 
   /// Create from a YAML map entry
+  ///
+  /// Throws an [Exception] that names the server and the field when a value
+  /// cannot be used: `ip` must be an IP address or a host name, the name
+  /// must be usable as a file name, and `username` and `ssh_key` cannot
+  /// contain control characters.
   factory SelfHostedServerConfig.fromYaml(String name, Map<dynamic, dynamic> yaml) {
+    checkServerField(name, 'name', name, checkPathSegment, showValue: false);
+
+    String? checked(
+        String field, String Function(String value, String what) check,
+        {bool showValue = true}) {
+      final value = _textField(name, yaml, field);
+      return value == null
+          ? null
+          : checkServerField(name, field, value, check, showValue: showValue);
+    }
+
+    final metadata = yaml['metadata'];
+    if (metadata != null &&
+        (metadata is! Map || metadata.keys.any((key) => key is! String))) {
+      throw serverEntryException(
+          name, 'metadata must be a map with text as keys');
+    }
+
     return SelfHostedServerConfig(
       name: name,
-      ipAddr: yaml['ip'] as String?,
-      sshKeyPath: yaml['ssh_key'] as String,
-      description: yaml['description'] as String?,
-      username: yaml['username'] as String?,
-      provider: yaml['provider'] as String?,
+      ipAddr: checked('ip', checkHost),
+      // An error about a key names no path.
+      sshKeyPath: checked('ssh_key', checkNoControlChars, showValue: false) ??
+          (throw Exception('Server "$name" is missing required field "ssh_key"')),
+      description: _textField(name, yaml, 'description'),
+      username: checked('username', checkNoControlChars),
+      provider: _textField(name, yaml, 'provider'),
       vpn: _vpnFromYaml(yaml['vpn']),
-      metadata: yaml['metadata'] != null 
-          ? Map<String, dynamic>.from(yaml['metadata'] as Map)
-          : null,
+      metadata: metadata == null
+          ? null
+          : Map<String, dynamic>.from(metadata as Map),
     );
   }
 
@@ -123,51 +158,35 @@ class SelfHosting implements InfrastructureProvider {
       throw Exception('servers.yaml not found in ${workingDir.path}');
     }
 
-    final content = await configFile.readAsString();
-    final yaml = loadYaml(content);
-
-    if (yaml == null || yaml['servers'] == null) {
+    final entries = await _readEntries(configFile);
+    if (entries == null) {
       throw Exception('servers.yaml must contain a "servers" key');
     }
 
-    final serversYaml = yaml['servers'] as YamlMap;
     final servers = <String, SelfHostedServerConfig>{};
     final providers = cloudProviders ?? {};
 
-    for (final entry in serversYaml.entries) {
-      final name = entry.key as String;
-      final config = entry.value as YamlMap;
-      
-      // Validate required fields
-      final hasIp = config['ip'] != null;
-      final hasProvider = config['provider'] != null;
-      
-      if (!hasIp && !hasProvider) {
+    for (final MapEntry(key: name, value: fields) in entries.entries) {
+      final config = SelfHostedServerConfig.fromYaml(name, fields);
+      final provider = config.provider;
+
+      if (config.ipAddr == null && provider == null) {
         throw Exception('Server "$name" must have either "ip" or "provider" (found neither)');
       }
-      if (hasIp && hasProvider) {
+      if (config.ipAddr != null && provider != null) {
         throw Exception('Server "$name" cannot have both "ip" and "provider"');
       }
-      if (config['ssh_key'] == null) {
-        throw Exception('Server "$name" is missing required field "ssh_key"');
-      }
-      
+
       // Validate that cloud provider is available if specified
-      if (hasProvider) {
-        final providerName = config['provider'] as String;
-        if (!providers.containsKey(providerName)) {
-          throw Exception(
-            'Server "$name" references cloud provider "$providerName" '
-            'but it is not configured. Ensure the required credentials are set '
-            '(e.g., HCLOUD_TOKEN for hetzner).',
-          );
-        }
+      if (provider != null && !providers.containsKey(provider)) {
+        throw Exception(
+          'Server "$name" references cloud provider ${quoteForMessage(provider)} '
+          'but it is not configured. Ensure the required credentials are set '
+          '(e.g., HCLOUD_TOKEN for hetzner).',
+        );
       }
 
-      servers[name] = SelfHostedServerConfig.fromYaml(
-        name, 
-        Map<dynamic, dynamic>.from(config),
-      );
+      servers[name] = config;
     }
 
     return SelfHosting._internal(
@@ -188,22 +207,37 @@ class SelfHosting implements InfrastructureProvider {
     final configFile = File('${workingDir.path}/servers.yaml');
     if (!await configFile.exists()) return {};
 
-    final content = await configFile.readAsString();
-    final yaml = loadYaml(content);
-    if (yaml == null || yaml['servers'] == null) return {};
+    final entries = await _readEntries(configFile) ?? {};
+    return {
+      for (final MapEntry(key: name, value: fields) in entries.entries)
+        ?_textField(name, fields, 'provider'),
+    };
+  }
 
-    final serversYaml = yaml['servers'] as YamlMap;
-    final providers = <String>{};
-    
-    for (final entry in serversYaml.entries) {
-      final config = entry.value as YamlMap;
-      final provider = config['provider'];
-      if (provider != null) {
-        providers.add(provider as String);
-      }
+  /// The fields of each server in [configFile], by server name, or null
+  /// when the file has no `servers` key.
+  static Future<Map<String, YamlMap>?> _readEntries(File configFile) async {
+    final yaml = loadYaml(await configFile.readAsString());
+    final servers = yaml is YamlMap ? yaml['servers'] : null;
+    if (servers == null) return null;
+    if (servers is! YamlMap) {
+      throw Exception('"servers" in servers.yaml must hold a name and fields '
+          'for each server');
     }
-    
-    return providers;
+
+    final entries = <String, YamlMap>{};
+    for (final MapEntry(key: name, value: fields) in servers.entries) {
+      if (name is! String) {
+        throw Exception('The server name ${quoteForMessage('$name')} in '
+            'servers.yaml must be text. Put it in quotes.');
+      }
+      if (fields is! YamlMap) {
+        throw serverEntryException(name, 'it must have fields such as "ip" '
+            'and "ssh_key" in servers.yaml');
+      }
+      entries[name] = fields;
+    }
+    return entries;
   }
 
   @override

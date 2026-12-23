@@ -1,3 +1,7 @@
+import 'package:nix_infra/escape.dart';
+
+/// The OpenSSL config of the root CA in the folder [dir]. The values are
+/// escaped here.
 String openSslCnfCaOrig(String dir, {
   required String certEmail,
   required String certCountryCode,
@@ -5,6 +9,13 @@ String openSslCnfCaOrig(String dir, {
   required String certCompany,
 }) {
   // Dir is the path to the root CA directory.
+  dir = opensslConfigValue(dir, what: 'the path of the CA folder');
+  certEmail = opensslConfigValue(certEmail, what: 'certificate e-mail');
+  certCountryCode =
+      opensslConfigValue(certCountryCode, what: 'certificate country code');
+  certStateProvince = opensslConfigValue(certStateProvince,
+      what: 'certificate state or province');
+  certCompany = opensslConfigValue(certCompany, what: 'certificate company');
   return """# OpenSSL root CA configuration file.
 [ ca ]
 # `man ca`

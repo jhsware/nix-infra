@@ -1,5 +1,6 @@
-// Helpers that turn a value into a safe part of a shell command or a Nix
-// file, or check that it has the form of an address, a host or a file name.
+// Helpers that turn a value into a safe part of a shell command, a Nix file
+// or an OpenSSL config, or check that it has the form of an address, a host
+// or a file name.
 //
 // Escape a value where the string is built, not where the value is read:
 // only that place knows the context. A value that is escaped twice, or for
@@ -12,7 +13,8 @@
 //   never put it between quotes. When the command text is itself an argument
 //   of a shell (`ssh host <command>`, `sh -c <command>`), quote that text
 //   once more as a whole. A local program that is started with an argument
-//   list, without a shell, needs no quoting.
+//   list, without a shell, needs no quoting (`runLocal` in
+//   lib/local_process.dart, `runSsh` in lib/ssh_identity.dart).
 // - A value that is an argument of its own and may start with `-`:
 //   `checkOperand` as well, unless the program supports `--` and the call
 //   uses it. A quoted `'-x'` is still an option. A value after a fixed
@@ -23,6 +25,8 @@
 // - A value in Nix code that nix-infra builds: `nixStringLiteral`. A value
 //   for a placeholder in a `.nix` file needs none of these: `substitute`
 //   (lib/helpers.dart) escapes it.
+// - A field of a certificate: `opensslSubjectValue` in the text of `-subj`,
+//   `opensslConfigValue` in an OpenSSL config file.
 //
 // Every helper refuses control characters. Pass `secret: true` for a value
 // that may be a secret: then the error does not show it.
@@ -196,3 +200,27 @@ String nixStringLiteral(
   String what = 'Nix string',
   bool secret = false,
 }) => '"${escapeNixString(value, what: what, secret: secret)}"';
+
+/// [value] as one value in the text of `openssl req -subj`, such as
+/// `/C=SE/O=<value>/CN=<value>`: there `/` and `+` start the next field, and
+/// `\` escapes a character.
+String opensslSubjectValue(String value, {String what = 'subject field'}) {
+  checkNoControlChars(value, what);
+  return value.replaceAllMapped(RegExp(r'[\\/+=]'), (m) => '\\${m[0]}');
+}
+
+/// [value] as a value, or a part of one, in an OpenSSL config file, after
+/// `<name> = `. There `$` starts a variable, `#` a comment, a quote a quoted
+/// text, and `\` escapes a character.
+///
+/// Blanks at the start and the end of a line are dropped by OpenSSL.
+String opensslConfigValue(
+  String value, {
+  String what = 'OpenSSL config value',
+}) {
+  checkNoControlChars(value, what);
+  return value.replaceAllMapped(
+    RegExp(r'''[\\$#"'`]'''),
+    (m) => '\\${m[0]}',
+  );
+}

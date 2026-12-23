@@ -5,14 +5,33 @@ import 'dart:typed_data';
 import 'package:nix_infra/ssh.dart';
 import 'package:dartssh2/dartssh2.dart';
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/local_process.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
-import 'package:process_run/shell.dart';
 
 import 'templates/openssl_cnf_ca_orig.dart';
 import 'templates/open_ssl_cnf_inter_orig.dart';
 
+/// The value of `openssl req -subj` for a certificate of [commonName].
+String _subject({
+  required String certEmail,
+  required String certCountryCode,
+  required String certStateProvince,
+  required String certCompany,
+  required String commonName,
+}) =>
+    [
+      for (final (type, value, what) in [
+        ('C', certCountryCode, 'certificate country code'),
+        ('ST', certStateProvince, 'certificate state or province'),
+        ('O', certCompany, 'certificate company'),
+        ('CN', commonName, 'certificate common name'),
+        ('emailAddress', certEmail, 'certificate e-mail'),
+      ])
+        '/$type=${opensslSubjectValue(value, what: what)}'
+    ].join();
 
 Future<void> createCertificateAuthority(
   Directory workingDir,
@@ -31,47 +50,40 @@ Future<void> createCertificateAuthority(
   echo('*** Create Local Certificate Authority ***');
   echo('******************************************');
 
-  final controller = StreamController<List<int>>();
-  controller.stream.listen((inp) {
-    final str = utf8.decode(inp);
-    if (debug) {
-      stdout.write(str);
-    } else {
-      stdout.write('§');
-    }
-  }, onError: (inp) {
-    final str = utf8.decode(inp);
-    stderr.write('ERROR: $str');
-  }, onDone: () {
-    stdout.write('!');
-  });
-
-  final shell = Shell(
-    environment: {
-      'CA_PASS': passwordCa,
-      'INTERMEDIATE_CA_PASS': passwordIntermediateCa,
-    },
-    runInShell: true,
-    stdout: controller.sink,
-    verbose: debug,
-  );
+  Future<void> run(String program, List<String> arguments) =>
+      runLocal(program, arguments, debug: debug, environment: {
+        'CA_PASS': passwordCa,
+        'INTERMEDIATE_CA_PASS': passwordIntermediateCa,
+      });
+  // Built first: a value that cannot be used stops the command before a file
+  // is made.
+  String subjectOf(String ca) => _subject(
+        certEmail: certEmail,
+        certCountryCode: certCountryCode,
+        certStateProvince: certStateProvince,
+        certCompany: certCompany,
+        commonName: '$certCompany $ca',
+      );
+  final rootSubject = subjectOf('Root CA');
+  final intermediateSubject = subjectOf('Intermediate CA');
 
   final caDir = Directory('${workingDir.path}/ca');
   if (caDir.existsSync()) {
     echo('CA already exists, skipping creation');
   } else {
     echo('Creating CA');
-    mkdir(caDir.path, names: ['certs', 'crl', 'newcerts', 'private']);
-    File('${caDir.path}/index.txt').writeAsStringSync('');
-    File('${caDir.path}/serial').writeAsStringSync('1000');
-    File('${caDir.path}/openssl.cnf').writeAsStringSync(openSslCnfCaOrig(
+    final config = openSslCnfCaOrig(
       caDir.path,
       certEmail: certEmail,
       certCountryCode: certCountryCode,
       certStateProvince: certStateProvince,
       certCompany: certCompany,
-    ));
-    await shell.run('chmod 700 ${caDir.path}/private');
+    );
+    mkdir(caDir.path, names: ['certs', 'crl', 'newcerts', 'private']);
+    File('${caDir.path}/index.txt').writeAsStringSync('');
+    File('${caDir.path}/serial').writeAsStringSync('1000');
+    File('${caDir.path}/openssl.cnf').writeAsStringSync(config);
+    await run('chmod', ['700', '${caDir.path}/private']);
   }
 
   final caKeyFile = File('${caDir.path}/private/ca.key.pem');
@@ -79,9 +91,11 @@ Future<void> createCertificateAuthority(
     echo('Root CA key already exists, skipping creation');
   } else {
     echo('Creating root CA key');
-    await shell.run(
-        'openssl genrsa -aes256 -passout env:CA_PASS -out ${caKeyFile.path} 4096');
-    await shell.run('chmod 400 ${caKeyFile.path}');
+    await run('openssl', [
+      'genrsa', '-aes256', '-passout', 'env:CA_PASS', //
+      '-out', caKeyFile.path, '4096',
+    ]);
+    await run('chmod', ['400', caKeyFile.path]);
   }
 
   final caCertFile = File('${caDir.path}/certs/ca.cert.pem');
@@ -89,22 +103,16 @@ Future<void> createCertificateAuthority(
     echo('Root CA certificate already exists, skipping creation');
   } else {
     echo('Creating root CA certificate');
-    final cmd = [
-      'openssl req -config ${caDir.path}/openssl.cnf',
-      '-key ${caKeyFile.path}',
-      '-subj "/C=$certCountryCode/ST=$certStateProvince/O=$certCompany/CN=$certCompany Root CA/emailAddress=$certEmail"',
-      '-new -x509 -days 7300 -sha256 -extensions v3_ca',
-      '-out ${caCertFile.path}',
-      '-passin env:CA_PASS',
-      (batch ? "-batch" : ""),
-    ];
-    try {
-      await shell.run(cmd.join(' '));
-    } catch (err) {
-      echoDebug(err.toString());
-      rethrow;
-    }
-    await shell.run('chmod 444 ${caCertFile.path}');
+    await run('openssl', [
+      'req', '-config', '${caDir.path}/openssl.cnf', //
+      '-key', caKeyFile.path,
+      '-subj', rootSubject,
+      '-new', '-x509', '-days', '7300', '-sha256', '-extensions', 'v3_ca',
+      '-out', caCertFile.path,
+      '-passin', 'env:CA_PASS',
+      if (batch) '-batch',
+    ]);
+    await run('chmod', ['444', caCertFile.path]);
   }
 
   final intermediateCaDir = Directory('${workingDir.path}/ca/intermediate');
@@ -127,7 +135,7 @@ Future<void> createCertificateAuthority(
       certCompany: certCompany,
     ));
 
-    await shell.run('chmod 700 ${intermediateCaDir.path}/private');
+    await run('chmod', ['700', '${intermediateCaDir.path}/private']);
   }
 
   final intermediateCaKeyFile =
@@ -136,9 +144,11 @@ Future<void> createCertificateAuthority(
     echo('Intermediate CA key already exists, skipping creation');
   } else {
     echo('Creating intermediate CA key ');
-    await shell.run(
-        'openssl genrsa -aes256 -passout env:INTERMEDIATE_CA_PASS -out ${intermediateCaKeyFile.path} 4096');
-    await shell.run('chmod 400 ${intermediateCaKeyFile.path}');
+    await run('openssl', [
+      'genrsa', '-aes256', '-passout', 'env:INTERMEDIATE_CA_PASS', //
+      '-out', intermediateCaKeyFile.path, '4096',
+    ]);
+    await run('chmod', ['400', intermediateCaKeyFile.path]);
   }
 
   final intermediateCaCsrFile =
@@ -147,16 +157,15 @@ Future<void> createCertificateAuthority(
     echo('Intermediate CA CSR already exists, skipping creation');
   } else {
     echo('Creating intermediate CA CSR');
-    final cmd = [
-      'openssl req -config ${intermediateCaDir.path}/openssl.cnf',
-      '-new -sha256',
-      '-key ${intermediateCaKeyFile.path}',
-      '-subj "/C=$certCountryCode/ST=$certStateProvince/O=$certCompany/CN=$certCompany Intermediate CA/emailAddress=$certEmail"',
-      '-out ${intermediateCaCsrFile.path}',
-      '-passin env:INTERMEDIATE_CA_PASS',
-      (batch ? "-batch" : ""),
-    ];
-    await shell.run(cmd.join(' '));
+    await run('openssl', [
+      'req', '-config', '${intermediateCaDir.path}/openssl.cnf', //
+      '-new', '-sha256',
+      '-key', intermediateCaKeyFile.path,
+      '-subj', intermediateSubject,
+      '-out', intermediateCaCsrFile.path,
+      '-passin', 'env:INTERMEDIATE_CA_PASS',
+      if (batch) '-batch',
+    ]);
   }
 
   final intermediateCaCertFile =
@@ -165,25 +174,34 @@ Future<void> createCertificateAuthority(
     echo('Intermediate CA certificate already exists, skipping creation');
   } else {
     echo('Creating intermediate CA certificate');
-    await shell.run(
-        'openssl rsa -in ${caKeyFile.path} -passin env:CA_PASS -check -noout');
-    try {
-      final cmd = [
-        'openssl ca -config ${caDir.path}/openssl.cnf',
-        '-extensions v3_intermediate_ca -days 3650 -notext -md sha256',
-        '-in ${intermediateCaCsrFile.path}',
-        '-out ${intermediateCaCertFile.path}',
-        '-passin env:CA_PASS',
-        (batch ? "-batch" : ""),
-      ];
-      await shell.run(cmd.join(' '));
-      await shell.run('chmod 444 ${intermediateCaCertFile.path}');
-    } catch (err) {
-      print(err);
-    }
+    await run('openssl', [
+      'rsa', '-in', caKeyFile.path, '-passin', 'env:CA_PASS', //
+      '-check', '-noout',
+    ]);
+    // Always -batch: the user has confirmed the command, and `openssl ca`
+    // would wait for an answer on stdin that never comes.
+    await run('openssl', [
+      'ca', '-config', '${caDir.path}/openssl.cnf', //
+      '-extensions', 'v3_intermediate_ca', '-days', '3650', '-notext',
+      '-md', 'sha256',
+      '-in', intermediateCaCsrFile.path,
+      '-out', intermediateCaCertFile.path,
+      '-passin', 'env:CA_PASS',
+      '-batch',
+    ]);
+    await run('chmod', ['444', intermediateCaCertFile.path]);
   }
 
   echo('******************************************');
+}
+
+/// The path of a file of [node] in the `private` folder of the intermediate
+/// CA, without the end `.key.pem`, `.csr.pem` or `.cert.pem`.
+String _nodeCertPath(
+    Directory intermediateCaDir, ClusterNode node, CertType cert) {
+  final certType = cert == CertType.tls ? 'client' : 'peer';
+  return '${intermediateCaDir.path}/private/'
+      '${checkPathSegment(node.name, 'node name')}-$certType-tls';
 }
 
 Future<void> generateCerts(
@@ -198,26 +216,28 @@ Future<void> generateCerts(
   required bool batch,
   bool debug = false,
 }) async {
-  final controller = StreamController<List<int>>();
-  controller.stream.listen((inp) {
-    final str = utf8.decode(inp);
-    if (debug) {
-      stdout.write(str);
-    } else {
-      stdout.write('§');
-    }
-  }, onError: (inp) {
-    final str = utf8.decode(inp);
-    stderr.write('ERROR: $str');
-  }, onDone: () {
-    stdout.write('!');
-  });
+  Future<void> run(String program, List<String> arguments) => runLocal(
+      program, arguments,
+      debug: debug,
+      environment: {'INTERMEDIATE_CA_PASS': passwordIntermediateCa});
 
-  final shell = Shell(
-    environment: {'INTERMEDIATE_CA_PASS': passwordIntermediateCa},
-    stdout: controller.sink,
-    verbose: debug,
-  );
+  // Every node is checked before a file is made.
+  final subjectAltNames = <ClusterNode, String>{};
+  for (final node in nodes) {
+    checkPathSegment(node.name, 'node name');
+    final String address;
+    try {
+      address = checkIpAddress(node.ipAddr, 'address');
+    } on UnsafeValueException {
+      throw UnsafeValueException(
+          'the address of node ${jsonEncode(node.name)}',
+          'certificates need an IP address. Set `ip` of the node in '
+              'servers.yaml to its IP address, not to a host name',
+          value: node.ipAddr);
+    }
+    subjectAltNames[node] = 'IP:$address, IP:127.0.0.1';
+  }
+
   echo("Generating certificate chain");
   final intermediateCaDir = Directory('${workingDir.path}/ca/intermediate');
 
@@ -233,10 +253,11 @@ Future<void> generateCerts(
       caCertFile.readAsStringSync(),
       intermediateCaCertFile.readAsStringSync(),
     ].join(''));
-    await shell.run('chmod 444 ${caChainCert.path}');
+    await run('chmod', ['444', caChainCert.path]);
   }
 
-  for (final node in nodes) {
+  for (final MapEntry(key: node, value: subjectAltName)
+      in subjectAltNames.entries) {
     final lockFile = File('${intermediateCaDir.path}/lockfile');
     while (lockFile.existsSync()) {
       if (lockFile
@@ -248,80 +269,87 @@ Future<void> generateCerts(
       await Future.delayed(const Duration(seconds: 1));
     }
     lockFile.writeAsStringSync(DateTime.now().toIso8601String());
-    
-    echo("Generating AUTH certs for ${node.name}");
-    // ignore: no_leading_underscores_for_local_identifiers, non_constant_identifier_names
-    final __CONF__ = File('${intermediateCaDir.path}/openssl-${node.name}.cnf');
 
-    final openSslConfTemplate =
-        File('${intermediateCaDir.path}/openssl.cnf').readAsStringSync();
+    try {
+      echo("Generating AUTH certs for ${node.name}");
+      final confFile =
+          File('${intermediateCaDir.path}/openssl-${node.name}.cnf');
 
-    // sedInPlace "s/\[%%SUBJ_ALT_NAME%%\]/DNS:$_node.$DOMAIN, IP:127.0.0.1/g" $__CONF__
-    final openSslConfContent = openSslConfTemplate.replaceAll(
-      RegExp(r'\[%%SUBJ_ALT_NAME%%\]'),
-      'IP:${node.ipAddr}, IP:127.0.0.1',
-    );
-    // You can use this for debugging that subjectAltName is set correctly:
-    // echo('******** ${node.name} ********');
-    // echo(openSslConfContent);
-    // echo('******************************');
-    __CONF__.writeAsStringSync(openSslConfContent);
+      final openSslConfTemplate =
+          File('${intermediateCaDir.path}/openssl.cnf').readAsStringSync();
 
-    for (final cert in certs) {
-      final certType = cert == CertType.tls ? 'client' : 'peer';
+      final openSslConfContent = openSslConfTemplate.replaceAll(
+          '[%%SUBJ_ALT_NAME%%]', subjectAltName);
+      // You can use this for debugging that subjectAltName is set correctly:
+      // echo('******** ${node.name} ********');
+      // echo(openSslConfContent);
+      // echo('******************************');
+      confFile.writeAsStringSync(openSslConfContent);
 
-      // ignore: no_leading_underscores_for_local_identifiers, non_constant_identifier_names
-      final __KEY__ = File(
-          '${intermediateCaDir.path}/private/${node.name}-$certType-tls.key.pem');
-      // ignore: no_leading_underscores_for_local_identifiers, non_constant_identifier_names
-      final __CSR__ = File(
-          '${intermediateCaDir.path}/private/${node.name}-$certType-tls.csr.pem');
-      // ignore: no_leading_underscores_for_local_identifiers, non_constant_identifier_names
-      final __CERT__ = File(
-          '${intermediateCaDir.path}/private/${node.name}-$certType-tls.cert.pem');
+      for (final cert in certs) {
+        final certType = cert == CertType.tls ? 'client' : 'peer';
+        final certPath = _nodeCertPath(intermediateCaDir, node, cert);
+        final keyFile = File('$certPath.key.pem');
+        final csrFile = File('$certPath.csr.pem');
+        final certFile = File('$certPath.cert.pem');
 
-      if (!__KEY__.existsSync()) {
-        await shell.run('openssl genrsa -out ${__KEY__.path} 2048');
-        await shell.run('chmod 400 ${__KEY__.path}');
-      } else {
-        echo('...client key already exists for ${node.name}');
+        if (!keyFile.existsSync()) {
+          await run('openssl', ['genrsa', '-out', keyFile.path, '2048']);
+          await run('chmod', ['400', keyFile.path]);
+        } else {
+          echo('...client key already exists for ${node.name}');
+        }
+
+        if (!csrFile.existsSync()) {
+          // Create a config file for this node
+          await run('openssl', [
+            'req', '-config', confFile.path, //
+            '-key', keyFile.path,
+            '-subj',
+            _subject(
+              certEmail: certEmail,
+              certCountryCode: certCountryCode,
+              certStateProvince: certStateProvince,
+              certCompany: certCompany,
+              commonName: '${node.name} $certType tls',
+            ),
+            // Consider checking how to use the field added to openSslConfContent above
+            '-addext', 'subjectAltName = $subjectAltName',
+            '-new', '-sha256',
+            '-out', csrFile.path,
+            '-passin', 'env:INTERMEDIATE_CA_PASS',
+            if (batch) '-batch',
+          ]);
+        } else {
+          echo('...client tls CSR already exists for ${node.name}');
+        }
+
+        if (!certFile.existsSync()) {
+          // Valid for 5 years
+          await run('openssl', [
+            'ca', '-config', confFile.path, //
+            '-extensions', '${certType}_tls', '-days', '1835', '-notext',
+            '-md', 'sha256',
+            '-in', csrFile.path,
+            '-out', certFile.path,
+            '-passin', 'env:INTERMEDIATE_CA_PASS',
+            '-batch',
+          ]);
+          await run('chmod', ['444', certFile.path]);
+        } else {
+          echo('...client tls cert already exists for ${node.name}');
+        }
+
+        // Remove the CSR file
+        await csrFile.delete();
       }
-
-      if (!__CSR__.existsSync()) {
-        // Create a config file for this node
-        final cmd = [
-          'openssl req -config ${__CONF__.path}',
-          '-key ${__KEY__.path}',
-          '-subj "/C=$certCountryCode/ST=$certStateProvince/O=$certCompany/CN=${node.name} $certType tls/emailAddress=$certEmail"',
-          // Consider checking how to use the field added to openSslConfContent above
-          '-addext "subjectAltName = IP:${node.ipAddr}, IP:127.0.0.1"',
-          '-new -sha256',
-          '-out ${__CSR__.path}',
-          '-passin env:INTERMEDIATE_CA_PASS',
-          (batch ? "-batch" : ""),
-        ];
-        await shell.run(cmd.join(' '));
-      } else {
-        echo('...client tls CSR already exists for ${node.name}');
+      // Remove the temporary config file
+      await confFile.delete();
+    } finally {
+      // Also after an error, or the next run waits until the lock is old.
+      if (lockFile.existsSync()) {
+        await lockFile.delete();
       }
-
-      if (!__CERT__.existsSync()) {
-        // Valid for 5 years
-        await shell.run(
-            """openssl ca -config ${__CONF__.path} -extensions ${certType}_tls -days 1835 -notext -md sha256 -in ${__CSR__.path} -out ${__CERT__.path} -passin env:INTERMEDIATE_CA_PASS -batch""");
-        await shell.run('chmod 444 ${__CERT__.path}');
-      } else {
-        echo('...client tls cert already exists for ${node.name}');
-      }
-
-      // Remove the CSR file
-      __CSR__.delete();
-    }
-    // Remove the temporary config file
-    __CONF__.delete();
-    
-    if (lockFile.existsSync()) {
-      await lockFile.delete();
     }
   }
 }
@@ -339,13 +367,10 @@ Future<void> deployEtcdCertsOnClusterNode(
     files.add(File('${intermediateCaDir.path}/certs/ca-chain.cert.pem'));
 
     for (final cert in certs) {
-      final certType = cert == CertType.tls ? 'client' : 'peer';
-      files.add(File(
-          '${intermediateCaDir.path}/private/${node.name}-$certType-tls.key.pem'));
-      files.add(File(
-          '${intermediateCaDir.path}/private/${node.name}-$certType-tls.cert.pem'));
+      final certPath = _nodeCertPath(intermediateCaDir, node, cert);
+      files.add(File('$certPath.key.pem'));
+      files.add(File('$certPath.cert.pem'));
     }
-
     echo('Deploying certs to ${node.name} (${node.ipAddr})');
     final identities = await identitiesOf(workingDir, node);
     final sshClient = SSHClient(

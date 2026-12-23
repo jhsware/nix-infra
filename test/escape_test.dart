@@ -115,6 +115,8 @@ void main() {
       'checkPathSegment': (v) => checkPathSegment(v, 'node name'),
       'escapeNixString': (v) => escapeNixString(v, what: 'node name'),
       'nixStringLiteral': (v) => nixStringLiteral(v, what: 'node name'),
+      'opensslSubjectValue': (v) => opensslSubjectValue(v, what: 'node name'),
+      'opensslConfigValue': (v) => opensslConfigValue(v, what: 'node name'),
     };
     for (final MapEntry(key: name, value: helper) in helpers.entries) {
       for (final code in [for (var c = 0; c < 0x20; c++) c, 0x7F]) {
@@ -257,4 +259,84 @@ void main() {
     expect(nixStringLiteral(r'${a} $$ $'), r'"\${a} \$\$ \$"');
     expect(nixStringLiteral("''"), "\"''\"");
   });
+
+  test('the OpenSSL helpers leave ordinary values as they are', () {
+    for (final value in ['Example AB', 'ops@example.com', '/home/me/ca']) {
+      expect(opensslConfigValue(value), value);
+    }
+    expect(opensslSubjectValue('Example AB, Inc.'), 'Example AB, Inc.');
+    expect(opensslSubjectValue(r'A/B = C+D\'), r'A\/B \= C\+D\\');
+    expect(opensslConfigValue(r'''\$#"'`'''), r'''\\\$\#\"\'\`''');
+  });
+
+  group('with openssl', () {
+    late Directory dir;
+    setUpAll(() {
+      dir = Directory.systemTemp.createTempSync('nix_infra_openssl_');
+      runOpenssl(['genrsa', '-out', '${dir.path}/key', '2048']);
+    });
+    tearDownAll(() => dir.deleteSync(recursive: true));
+
+    /// The company in a certificate request that `openssl req` makes.
+    String company(String config, List<String> arguments) {
+      File('${dir.path}/conf').writeAsStringSync(config);
+      runOpenssl([
+        'req', '-new', '-batch', '-config', '${dir.path}/conf', //
+        '-key', '${dir.path}/key', '-out', '${dir.path}/csr', ...arguments,
+      ]);
+      final subject = runOpenssl([
+        'req', '-in', '${dir.path}/csr', '-noout', '-subject', //
+        '-nameopt', 'sep_multiline,sname,utf8',
+      ]).split('\n').where((l) => l.trimLeft().startsWith('O=')).single;
+      return subject.trimLeft().substring('O='.length);
+    }
+
+    // Printable ASCII in pieces of at most 64 characters, the limit of O.
+    final ascii = String.fromCharCodes([for (var c = 0x20; c < 0x7F; c++) c]);
+    final values = [
+      'x${ascii.substring(0, 48)}x',
+      'x${ascii.substring(48)}x',
+      r'ends with \',
+      r'$HOME ${HOME} $(HOME) $ENV::HOME',
+      r'''"a" 'b' `c` #d ;e''',
+      r'\n\t\\',
+      '/CN=evil+O=evil',
+    ];
+
+    test('opensslSubjectValue gives the value back', () {
+      for (final value in values) {
+        expect(
+            company('[ req ]\ndistinguished_name = dn\n[ dn ]\n',
+                ['-subj', '/O=${opensslSubjectValue(value)}/CN=x']),
+            value);
+      }
+    });
+
+    test('opensslConfigValue gives the value back', () {
+      for (final value in values) {
+        expect(
+            company(
+                '[ req ]\ndistinguished_name = dn\n[ dn ]\n'
+                'O = Company\nO_default = ${opensslConfigValue(value)}\n'
+                'CN = Name\nCN_default = x\n',
+                []),
+            value);
+      }
+    });
+  }, skip: hasOpenssl() ? false : 'openssl not found');
+}
+
+bool hasOpenssl() {
+  try {
+    return Process.runSync('openssl', ['version']).exitCode == 0;
+  } on ProcessException {
+    return false;
+  }
+}
+
+String runOpenssl(List<String> arguments) {
+  final result = Process.runSync('openssl', arguments,
+      stdoutEncoding: utf8, stderrEncoding: utf8);
+  expect(result.exitCode, 0, reason: '$arguments\n${result.stderr}');
+  return result.stdout as String;
 }

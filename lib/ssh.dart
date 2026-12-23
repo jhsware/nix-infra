@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
-import 'package:process_run/shell.dart';
 
 import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/local_process.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
 import 'package:nix_infra/types.dart';
@@ -890,46 +890,31 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
 Future<void> createSshKeyPair(
     Directory workingDir, String email, String sshKeyName,
     {bool debug = false, required bool batch}) async {
-  final controller = StreamController<List<int>>();
-  controller.stream.listen((inp) {
-    final str = utf8.decode(inp);
-    if (debug) {
-      stdout.write(str);
-    } else {
-      stdout.write('§');
-    }
-  }, onError: (inp) {
-    final str = utf8.decode(inp);
-    stderr.write('ERROR: $str');
-  }, onDone: () {
-    stdout.write('!');
-  });
-
-  final shell = Shell(
-    environment: {},
-    runInShell: true,
-    stdout: controller.sink,
-    verbose: debug,
-  );
+  // It becomes the name of a file in `ssh/`.
+  checkPathSegment(sshKeyName, 'SSH key name');
+  checkNoControlChars(email, 'SSH e-mail');
 
   final sshKeysDir = Directory('${workingDir.path}/ssh');
   if (!sshKeysDir.existsSync()) {
     echo('Create ssh dir');
     mkdir(sshKeysDir.path);
-    await shell.run('chmod 700 ${sshKeysDir.path}');
+    await runLocal('chmod', ['700', sshKeysDir.path], debug: debug);
   }
 
   final sshKeyFile = File('${sshKeysDir.path}/$sshKeyName');
   if (!sshKeyFile.existsSync()) {
     echo('Creating SSH key $sshKeyName...');
-    await shell.run([
-      // 'ssh-keygen -t ed25519 -C $email -f ${sshKeyFile.path} -N ""${debug ? "" : " -q"}');
-      'ssh-keygen -t rsa -b 2048',
-      '-C $email',
-      '-f ${sshKeyFile.path}',
-      (batch ? '-N ""' : ''),
-      (debug ? '' : '-q'),
-    ].join(' '));
+    // Without --batch, ssh-keygen asks for a passphrase on the terminal.
+    await runLocal(
+        'ssh-keygen',
+        [
+          '-t', 'rsa', '-b', '2048', //
+          '-C', email,
+          '-f', sshKeyFile.path,
+          if (batch) ...['-N', ''],
+          if (!debug) '-q',
+        ],
+        debug: debug);
     if (debug) echoDebug('Created $sshKeyName ($email)');
   } else {
     echo('SSH key $sshKeyName exists');

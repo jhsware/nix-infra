@@ -222,16 +222,18 @@ class StoreCommand extends Command {
   @override
   final name = 'store';
   @override
-  final description = 'Store a secret';
+  final description = 'Store a secret (from stdin, --secret-file or --secret)';
 
   StoreCommand() {
     argParser.addFlag('batch', defaultsTo: false);
     argParser.addFlag('overwrite',
         defaultsTo: false, help: 'Replace an existing secret with this name');
     argParser.addOption('secret',
-        help: 'Secret value as a string (for single-line secrets)');
+        help: 'Secret value as a string (one line only). Other programs on '
+            'this computer can see it (ps), and it stays in the shell '
+            'history: prefer --secret-file or stdin');
     argParser.addOption('secret-file',
-        help: 'Path to a file containing the secret (for multi-line secrets)');
+        help: 'Path to a file containing the secret');
     argParser.addOption('name', mandatory: true);
   }
 

@@ -342,7 +342,11 @@ void main() {
       expect(value, isNull);
       expect(printed.join('\n'),
           contains("WARNING! Secret 'missing' not found in secrets directory"));
-      expect(printed.join('\n'), contains('nix-infra store-secret'));
+      expect(
+          printed.join('\n'),
+          contains("nix-infra secrets store --name='missing' "
+              '--secret-file=<file>'));
+      expect(printed.join('\n'), isNot(contains('--secret=')));
     });
 
     test('damaged secret prints an error and throws', () async {

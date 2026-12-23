@@ -555,8 +555,9 @@ Future<String?> loadSecretForDeploy(
   } on SecretNotFound {
     echo(
         "WARNING! Secret '$secretName' not found in secrets directory, skipping deployment to $nodeName");
+    // No value on the command line: `ps` and the shell history show it.
     echo(
-        "  Add it with: nix-infra store-secret --secret=\"<value>\" --store-as-secret=\"$secretName\"");
+        "  Add it with: nix-infra secrets store --name='$secretName' --secret-file=<file>");
     return null;
   } catch (err) {
     final reason = err is SecretCodecException ? err.message : '$err';

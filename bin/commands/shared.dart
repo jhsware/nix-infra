@@ -534,8 +534,13 @@ class ActionCommand extends Command {
     argParser
       ..addOption('target', mandatory: true)
       ..addOption('app-module', mandatory: true)
-      ..addOption('cmd', mandatory: true)
-      ..addOption('env-vars', mandatory: false)
+      ..addOption('cmd',
+          mandatory: true, help: 'Arguments for action.sh. Not for secrets')
+      ..addOption('env-vars',
+          mandatory: false,
+          help: 'Comma-separated environment variables for action.sh. Not for '
+              'secrets: other programs can see them (ps), and they stay in '
+              'the shell history')
       ..addOption('save-as-secret', mandatory: false)
       ..addFlag('batch',
           help: 'Run non-interactively using environment variables',

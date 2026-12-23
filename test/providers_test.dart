@@ -1234,6 +1234,20 @@ servers:
       await provider(null).removeSshKeyFromCloudProvider(tempDir, 'my-key');
       expect(changes, isEmpty);
     });
+
+    test('fingerprintOfKeyToRemove', () async {
+      final other = publicKey();
+      expect(
+          await provider('$ownKey someone@else')
+              .fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          fingerprint(ownKey));
+      expect(await provider(null).fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          isNull);
+      await expectLater(
+          provider(other).fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          isOtherKey(fingerprint(other), 'It was not removed'));
+      expect(changes, isEmpty);
+    });
   });
 }
 

@@ -585,8 +585,18 @@ Future<void> deploySecretOnRemote(
     controller.add(utf8.encode(secret));
     controller.close();
 
-    await shell
-        .run('$sshCmd "systemd-creds encrypt - /root/secrets/$secretName"');
+    try {
+      await shell
+          .run('$sshCmd "systemd-creds encrypt - /root/secrets/$secretName"');
+    } on ShellException catch (e) {
+      // The text of the ShellException is the ssh command line: name the
+      // step and the node instead. stderr does not hold the value.
+      final result = e.result;
+      final reason = result == null ? e.message : 'exit ${result.exitCode}';
+      final errors = '${result?.stderr ?? ''}'.trim();
+      throw Exception('Encrypting the secret "$secretName" failed on '
+          '${node.name} ($reason)${errors.isEmpty ? '' : ':\n$errors'}');
+    }
   });
 }
 

@@ -59,32 +59,24 @@ String buildNetrcDecryptCommands(List<String> netrcSecretNames) =>
             ' && echo >> /run/keys/combined-netrc')
         .join('\n');
 
-/// Bootstrap netrc credentials on a remote node.
+/// The shell script of [bootstrapNetrcOnRemote] for [netrcSecretNames].
 ///
-/// Decrypts the specified secrets from /root/secrets/ and combines them
-/// into /run/keys/combined-netrc. Then restarts the nix-daemon so it
-/// picks up the netrc file via nix.settings.netrc-file which is already
-/// configured in the NixOS configuration but wasn't active when the
-/// daemon first started (before the netrc file existed).
-///
-/// This must be called AFTER the secrets have been deployed to
-/// /root/secrets/ (via syncSecrets or deploySecretOnRemote).
-Future<void> bootstrapNetrcOnRemote(
-  SSHClient sshClient,
-  String nodeName,
-  List<String> netrcSecretNames, {
-  bool debug = false,
-}) async {
-  if (netrcSecretNames.isEmpty) return;
-
-  if (debug) echoDebug("Bootstrap netrc on $nodeName");
-  if (debug) echoDebug('Netrc secrets: $netrcSecretNames');
-
-  final decryptCmds = buildNetrcDecryptCommands(netrcSecretNames);
-  await sshClient.run('''
+/// It stops with a non-zero exit status at the first step that fails. A
+/// secret that is not in /root/secrets is skipped: the deployment has
+/// already printed a warning for it and continues without it.
+String buildNetrcBootstrapScript(List<String> netrcSecretNames) {
+  // `set -e` does not stop at a failure before the `&&` of the decrypt
+  // commands, so each of them has its own `|| exit 1`.
+  final decryptCmds = netrcSecretNames.map((name) => '''
+    if [ -e "/root/secrets/$name" ]; then
+      ${buildNetrcDecryptCommands([name])} || exit 1
+    fi''').join('\n');
+  return '''
+    set -e
     mkdir -p /run/keys
     rm -f /run/keys/combined-netrc
-    $decryptCmds
+    touch /run/keys/combined-netrc
+$decryptCmds
     chmod 0400 /run/keys/combined-netrc
 
     # Ensure nix.conf has the netrc-file setting.
@@ -104,7 +96,34 @@ Future<void> bootstrapNetrcOnRemote(
 
     # Restart nix-daemon so it picks up the netrc file and setting.
     systemctl restart nix-daemon
-  ''');
+  ''';
+}
+
+/// Bootstrap netrc credentials on a remote node.
+///
+/// Decrypts the specified secrets from /root/secrets/ and combines them
+/// into /run/keys/combined-netrc. Then restarts the nix-daemon so it
+/// picks up the netrc file via nix.settings.netrc-file which is already
+/// configured in the NixOS configuration but wasn't active when the
+/// daemon first started (before the netrc file existed).
+///
+/// This must be called AFTER the secrets have been deployed to
+/// /root/secrets/ (via [deploySecretsOnNode]). Throws an [Exception] that
+/// names the node when a step of the script fails
+/// ([buildNetrcBootstrapScript]).
+Future<void> bootstrapNetrcOnRemote(
+  SSHClient sshClient,
+  String nodeName,
+  List<String> netrcSecretNames, {
+  bool debug = false,
+}) async {
+  if (netrcSecretNames.isEmpty) return;
+
+  if (debug) echoDebug("Bootstrap netrc on $nodeName");
+  if (debug) echoDebug('Netrc secrets: $netrcSecretNames');
+
+  await runOrThrow(sshClient, buildNetrcBootstrapScript(netrcSecretNames),
+      nodeName: nodeName, step: 'The netrc bootstrap');
 
   if (debug) echoDebug("Netrc bootstrap complete on $nodeName");
 }
@@ -484,15 +503,18 @@ Future<void> registerClusterNode(
     };
 
     final jsonPayload = jsonEncode(payload).replaceAll('"', '\\"');
-    await sshClient.run('''
+    try {
+      await runOrThrow(sshClient, '''
       export ETCDCTL_DIAL_TIMEOUT=3s
       export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
       export ETCDCTL_CERT=/root/certs/${node.name}-client-tls.cert.pem
       export ETCDCTL_KEY=/root/certs/${node.name}-client-tls.key.pem
       export ETCDCTL_API=3
       etcdctl --endpoints=https://${ctrlNodes.first.ipAddr}:2379 put /cluster/nodes/${node.name} "$jsonPayload"
-    ''', stdout: true, stderr: true);
-    await closeSshQuietly(sshClient);
+    ''', nodeName: node.name, step: 'The registration with etcd');
+    } finally {
+      await closeSshQuietly(sshClient);
+    }
     echo('Registered ${node.name} with etcd');
   });
 

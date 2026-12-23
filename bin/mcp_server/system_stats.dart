@@ -100,6 +100,7 @@ Operations:
     }
 
     // Run command on all nodes in parallel
+    var failed = false;
     final List<Future<String>> futures = nodes.map((node) async {
       try {
         final output = await runRemote(workingDir, node, command,
@@ -108,6 +109,7 @@ Operations:
             maxOutputBytes: commandLimits.maxOutputBytes);
         return '--- ${node.name} (${node.ipAddr}) ---\n$output';
       } catch (e) {
+        failed = true;
         return '--- ${node.name} (${node.ipAddr}) ---\nError: $e';
       }
     }).toList();
@@ -121,6 +123,7 @@ Operations:
           text: result,
         ),
       ],
+      isError: failed,
     );
   }
 }

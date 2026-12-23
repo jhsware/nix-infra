@@ -220,10 +220,17 @@ List<HostKeyInfo> _recordedIn(SSHKnownHosts hosts, String host, int port) => [
           _infoOf(entry),
     ];
 
+/// The keys that count for a connection to [port]: as `verify` of dartssh2
+/// does, those of the address without a port when that port has none.
+List<HostKeyInfo> _recordedFor(SSHKnownHosts hosts, String host, int port) {
+  final keys = _recordedIn(hosts, host, port);
+  return keys.isEmpty && port != 22 ? _recordedIn(hosts, host, 22) : keys;
+}
+
 /// The host keys that are recorded for the address of [node].
 List<HostKeyInfo> recordedHostKeys(Directory workingDir, ClusterNode node,
         {int port = 22}) =>
-    _recordedIn(readKnownHosts(workingDir), _hostOf(node), port);
+    _recordedFor(readKnownHosts(workingDir), _hostOf(node), port);
 
 /// The host key algorithms to ask [node] for: the types of its recorded keys
 /// first, so that a machine with several keys offers a recorded one, then
@@ -240,6 +247,17 @@ List<SSHHostkeyType> hostKeyAlgorithmsFor(
       SSHHostkeyType.rsaSha256,
     ]);
 
+/// Throws a [HostKeyUnknownException] in [HostKeyMode.strict] when no host key
+/// is recorded for [node]. Called before a connection is made, so that such a
+/// machine is not contacted.
+void requireRecordedHost(Directory workingDir, ClusterNode node,
+    {int port = 22}) {
+  if (hostKeyMode == HostKeyMode.strict &&
+      recordedHostKeys(workingDir, node, port: port).isEmpty) {
+    throw HostKeyUnknownException(node.name, _hostOf(node));
+  }
+}
+
 /// Whether [hostKey] is the recorded key of [node]; false when none is
 /// recorded. Throws a [HostKeyMismatchException] when another key is.
 bool _isKnown(SSHKnownHosts hosts, ClusterNode node, Uint8List hostKey,
@@ -252,7 +270,7 @@ bool _isKnown(SSHKnownHosts hosts, ClusterNode node, Uint8List hostKey,
     SSHKnownHostStatus.changed ||
     SSHKnownHostStatus.revoked =>
       throw HostKeyMismatchException(node.name, host,
-          recorded: _recordedIn(hosts, host, port),
+          recorded: _recordedFor(hosts, host, port),
           offered: _lineOf(host, hostKey, port).$2,
           revoked: status == SSHKnownHostStatus.revoked),
   };

@@ -14,8 +14,12 @@ import 'mcp_server/cscli.dart';
 import 'mcp_server/server_keys.dart';
 import 'mcp_server/utils/remote_path.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 
 void main(List<String> arguments) async {
+  // Only machines whose host key the user has recorded. No option changes it.
+  hostKeyMode = HostKeyMode.strict;
+
   String? projectDir;
   String? dotEnvFile; // null: <workingDir>/.env, which may be missing
   int sshTimeoutSeconds = 10;

@@ -6,6 +6,7 @@ import 'mcp_tool.dart';
 import 'utils/project_path.dart';
 import 'utils/remote_path.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart' show requireRecordedHost;
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 
@@ -87,13 +88,15 @@ class FileUpload extends McpTool {
     if (nodes.isEmpty) return _errorResult('Node(s) not found: $targets');
 
     final List<String> results = [];
+    var failed = false;
 
     for (final node in nodes) {
       final List<String> uploadedFiles = [];
 
       try {
-        // The key first: a machine whose key is not available is not
-        // contacted.
+        // A machine without a recorded host key, or whose key is not
+        // available, is not contacted.
+        requireRecordedHost(workingDir, node);
         final identities = await identitiesOf(workingDir, node,
             agentTimeout: sshConnectTimeout);
         final connection =
@@ -115,6 +118,7 @@ class FileUpload extends McpTool {
             '${node.name}: Uploaded ${uploadedFiles.length} file(s) to $remotePath\n'
             '  Files: ${uploadedFiles.join(", ")}');
       } catch (e) {
+        failed = true;
         // An error about the key of the machine gives its text of design
         // §7, which names no path (of a key file, the key map or the
         // socket of the agent).
@@ -126,6 +130,7 @@ class FileUpload extends McpTool {
       content: [
         TextContent(text: results.join('\n\n')),
       ],
+      isError: failed,
     );
   }
 

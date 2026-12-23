@@ -470,9 +470,10 @@ typedef RemoteCommandRunner = Future<String> Function(
 /// a signal, or that the server sent no status; it counts as a failure.
 ///
 /// The identities of [node] are resolved first ([identitiesOf]): a machine
-/// whose key is not available is not contacted. A host key that is refused
-/// is thrown as a [HostKeyException], before the login; every other error as
-/// an [Exception] with the text of [sshCommandErrorMessage].
+/// whose key is not available is not contacted, and in [HostKeyMode.strict]
+/// neither is one without a recorded host key. A host key that is refused is
+/// thrown as a [HostKeyException], before the login; every other error as an
+/// [Exception] with the text of [sshCommandErrorMessage].
 ///
 /// [connectTimeout], when given, bounds the TCP connect, the SSH handshake
 /// and the login, each of them (the MCP tools pass `--ssh-timeout`), and
@@ -495,6 +496,7 @@ Future<SshCommandResult> runCommandOverSshWithStatus(
   SSHClient? sshClient;
 
   try {
+    requireRecordedHost(workingDir, node, port: port);
     final identities =
         await identitiesOf(workingDir, node, agentTimeout: connectTimeout);
 

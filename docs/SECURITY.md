@@ -47,7 +47,7 @@ The files key (`SECRETS_PASS`) is typed interactively at each command invocation
 
 When deploying secrets to nodes, the decrypted secret value is **piped via stdin** through an SSH tunnel. This is a deliberate design choice — during deployment a secret never appears in command-line arguments, where it could be visible via `ps` on either the local or remote machine.
 
-This is not true for a value that you put on the command line yourself: `secrets store --secret=<value>`, `action --env-vars` and `action --cmd` are visible via `ps` (for `action` also on the node) and stay in your shell history. Use `--secret-file` or stdin to store a secret, and let `action.sh` read a deployed secret: see [Storing Secrets](./SECRETS.md#storing-secrets) and [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
+This is not true for a value that you put on the command line yourself: `secrets store --secret=<value>`, `action --env-vars` and `action --cmd` are visible via `ps` (for `action --cmd` also on the node) and stay in your shell history. Use `--secret-file` or stdin to store a secret, and let `action.sh` read a deployed secret: see [Storing Secrets](./SECRETS.md#storing-secrets) and [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
 
 ```
 stdin → SSH tunnel → systemd-creds encrypt - /root/secrets/<name>

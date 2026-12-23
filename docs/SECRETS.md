@@ -119,7 +119,7 @@ When the action fails (`action.sh` exits with another status than 0), nothing is
 
 ## Using Secrets in Actions
 
-Do not pass a secret with `action --env-vars` or `--cmd`. nix-infra does not print them (with `--debug` it prints the names of the variables only), but both are part of a command line: `ps` can show them on your computer and on the node, and your shell history keeps them.
+Do not pass a secret with `action --env-vars` or `--cmd`. nix-infra does not print them (with `--debug` it prints the names of the variables only), but both are part of the command line on your computer: `ps` can show them there, and your shell history keeps them. On the node, `ps` can show the arguments of `--cmd`; the variables are sent in a file that only root can read, which is removed before `action.sh` starts.
 
 Let `action.sh` read a secret that is deployed on the node instead:
 

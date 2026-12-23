@@ -229,7 +229,7 @@ nix-infra fleet ssh --target "web-1"
 nix-infra fleet cmd --target "web-1 web-2" -- uptime
 ```
 
-`ssh` opens an interactive terminal session on a single node. `cmd` runs a command on one or more nodes and returns the output. It exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
+`ssh` opens an interactive terminal session on a single node. `cmd` runs a command on one or more nodes and returns the output. The command goes to the shell of the node as you typed it, so quote what your own shell must not read: `-- 'df -h | grep /dev'`. `cmd` exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
 
 ### Port Forwarding
 
@@ -258,9 +258,15 @@ Executes an action script (`app_modules/<app-module>/action.sh`) on target nodes
 |-----------|----------|-------------|
 | `--target` | Yes | Target nodes |
 | `--app-module` | Yes | App module containing the action script |
-| `--cmd` | Yes | Command to pass to the action script |
-| `--env-vars` | No | Comma-separated environment variables. Not for secrets, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions) |
+| `--cmd` | Yes | The arguments of the action script, see below |
+| `--env-vars` | No | Comma-separated environment variables, `<name>=<value>`, see below. Not for secrets, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions) |
 | `--save-as-secret` | No | Save the action output as an encrypted secret |
+
+`--cmd` is split into words like in a shell, with `'...'`, `"..."` and `\` as quotes: `--cmd "create-db 'my db'"` gives `action.sh` the arguments `create-db` and `my db`. Nothing else has a meaning: `$VAR`, `$(...)`, `*`, `;` and `|` reach `action.sh` as text. To run something else on the node, use `fleet cmd`.
+
+In `--env-vars`, the value is everything after the first `=`, and it reaches `action.sh` unchanged, also with blanks, `=`, `$` and quotes. It cannot contain a comma, a line break or another control character. An entry that is not `<name>=<value>` stops the command before a node is contacted.
+
+On the node, the script and the variables are in a new folder below `/root` that only root can open. The folder is removed when the action ends, also when it fails.
 
 The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).
 

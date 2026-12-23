@@ -94,7 +94,7 @@ servers:
 
 | Field | Required | Description |
 |-------|:--------:|-------------|
-| `ip` | Yes* | Server IP address. Required unless `provider` is set. |
+| `ip` | Yes* | IP address or host name of the server (a cluster needs an IP address for its certificates). Required unless `provider` is set. |
 | `ssh_key` | Yes | Path to SSH private key (relative to working directory or absolute). Its public key is `<ssh_key>.pub`, else derived from the private key. An entry of the key map (`SSH_KEY_MAP_PATH`, by name or `default`; see [SSH keys](./ARCHITECTURE.md#ssh-keys)) wins over `ssh_key`: the server is then reached with the key of the `ssh-agent` that the entry names, or not at all (an `unavailable` entry), and the file is not read. The field is still required. |
 | `description` | No | Human-readable server description |
 | `username` | No | SSH username (defaults to `root`) |
@@ -108,6 +108,11 @@ servers:
 - Every server entry must have `ssh_key`
 - Every server entry must have exactly one of `ip` or `provider`
 - If `provider` is specified, the corresponding credentials must be available (e.g., `HCLOUD_TOKEN` for `hetzner`)
+- `ip` must be an IP address or a host name
+- The server name must be usable as a file name (no `/`, not `..`), and it, `username` and `ssh_key` cannot contain control characters
+- Names and text fields must be text: put a value that YAML reads as a number or as `true`/`false` in quotes, such as `"001"`
+
+A wrong entry stops every command with an error that names the server and the field. The address that the Hetzner API returns for a server is checked too: it must be an IP address.
 
 ### Capabilities
 

@@ -151,6 +151,11 @@ A command that runs something on the nodes exits with code 1 when the remote com
 
 See the "Exit Codes" of the [Fleet Guide](./FLEET.md#exit-codes) and the [Cluster Guide](./CLUSTER.md#exit-codes).
 
+**Values in commands.** `fleet cmd` and `cluster cmd` send the operator's command to the shell of the node as it was typed: `;`, `|`, `$VAR` and wildcards work there. In every other command that nix-infra builds, each value (a node, secret or image name, an address, a channel, an argument of `action --cmd`) is one quoted word, so the shell of the node reads it as text. Names are not restricted; a value with a control character is refused.
+
+- `lib/escape.dart` has the helpers: `shellQuote` for one value, `shellCommand` for a program with arguments, and `checkOperand` for a value that stands alone, so that it is not read as an option. Programs on this computer are started with a list of arguments, without a shell.
+- `test/command_call_sites_test.dart` lists every call in `lib/` and `bin/` that starts a program, with the reason why it is safe. A new or changed call fails the test until it is on the list.
+
 ## Provider Abstraction
 
 nix-infra uses a provider abstraction layer so the same CLI commands work with different infrastructure backends.
@@ -313,7 +318,8 @@ The cluster uses **Flanneld** with **WireGuard** encryption for the overlay netw
 - Flanneld manages subnet allocation, storing subnet-to-node mappings in etcd under `/coreos.com/network/subnets`
 - Each node gets a subnet from which overlay IPs are assigned
 - WireGuard provides encryption for all inter-node traffic on the overlay
-- Overlay IPs are resolved from etcd during deployment and substituted into configuration files via `[%%nodeName.overlayIp%%]`
+- Overlay IPs are resolved from etcd (on the control node `etcd001`) during deployment and substituted into configuration files via `[%%nodeName.overlayIp%%]`
+- What is read from etcd is checked. An entry is used only when its address is an IP address and its `PublicIP` belongs to a node of the cluster. Another entry is skipped with a `WARNING!` that shows it. When a node has two different overlay addresses, or two nodes have the same, the command stops with an error that names them: delete the wrong entry in etcd (`cluster etcd ctl`)
 
 This allows services to communicate using stable overlay IPs regardless of the underlying network topology or datacenter location.
 

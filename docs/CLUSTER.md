@@ -268,7 +268,7 @@ nix-infra cluster ssh --target "worker-1"
 nix-infra cluster cmd --target "worker-1 worker-2" -- systemctl status etcd
 ```
 
-`cmd` exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
+`cmd` sends the command to the shell of the node as you typed it, so quote what your own shell must not read: `-- 'df -h | grep /dev'`. It exits with code 1 when the command fails on any node, after the output of every node is printed (see [Exit Codes](#exit-codes)). Some commands use the exit status for a state: `systemctl status` exits 3 for a stopped service, so `cmd` then exits with code 1.
 
 ### Port Forwarding
 
@@ -291,7 +291,7 @@ nix-infra cluster action \
   --env-vars "DB_HOST=[%%db-1.overlayIp%%]"
 ```
 
-Action scripts in cluster mode have access to overlay IP variable substitutions (`[%%<node>.overlayIp%%]`), making it easy to reference other nodes by their overlay addresses. Do not pass secrets with `--env-vars` or `--cmd`, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
+Action scripts in cluster mode have access to overlay IP variable substitutions (`[%%<node>.overlayIp%%]`), making it easy to reference other nodes by their overlay addresses. How `--cmd` and `--env-vars` are read is described in the Fleet Guide, [Run Action Scripts](./FLEET.md#run-action-scripts). Do not pass secrets with either of them, see [Using Secrets in Actions](./SECRETS.md#using-secrets-in-actions).
 
 The command exits with code 1 when `action.sh` fails on any node; the output of every node is still printed (see [Exit Codes](#exit-codes)).
 

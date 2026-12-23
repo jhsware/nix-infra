@@ -143,7 +143,7 @@ With a key map (`SSH_KEY_MAP_PATH`, see [SSH keys](./ARCHITECTURE.md#ssh-keys)) 
 | Limit | Why |
 |---|---|
 | A process of the same UNIX user can use the agent while it runs. | The socket is a file of that user. The key cannot be copied out, but it can be asked to sign. |
-| Whoever may call `remote-command` is root on the machine. | That is what the tool is for. Which machines a caller reaches is decided by the keys in its agent, so by the caller. |
+| Whoever may use the key of a machine is root on it. | nix-infra logs in as root. The MCP tools allow less (see [MCP Server Safety](#mcp-server-safety)), but they do not protect the key from a process that can use the agent. Which machines a caller reaches is decided by the keys in its agent. |
 | The machine at the other end is not checked. | No host key check (see [StrictHostKeyChecking Disabled](#stricthostkeychecking-disabled)). An attacker in the network path cannot learn the key and cannot use the signature for another connection, but nix-infra would talk to the wrong machine and could send it files and secrets. |
 | A key file of the classic way is as readable as before. | Unchanged. |
 | A file tool of an agent session of sysops can read the key map and learn the path of the socket. | sysops sets no deny rules for the file tools. The key map holds fingerprints only, and a file tool cannot connect to a socket. |
@@ -154,24 +154,39 @@ Tested with the `ssh-agent` of OpenSSH and RSA 2048 and Ed25519 keys; RSA signs 
 
 nix-infra includes experimental MCP (Model Context Protocol) servers for AI-assisted infrastructure management. These have deliberate safety restrictions:
 
-### Command Filtering of `remote-command`
+### The Tool `remote-command`
 
-The tool `remote-command` uses a dual-layer filtering system:
+The tool runs read-only diagnostic programs as root. The text of the caller is only checked, never sent: the command that runs on the node is built from the checked words, each one quoted (`bin/mcp_server/utils/remote_command_builder.dart`).
 
-**Blacklist** (always blocked, overrides whitelist):
-`rm`, `chown`, `chmod`, `dd`, `shred`, `wipe`, `kill`, `killall`, `pkill`, `shutdown`, `reboot`, `halt`, `init`, `passwd`, `su`, `sudo`, `eval`, `exec`, `rsync`, `ssh`, `curl`, `wget`
+**Allowed programs.** Each has a rule in `bin/mcp_server/utils/remote_command_rules.dart` that names its options and what its other words may be. Anything else is refused.
 
-**Whitelist** (allowed commands):
-System info (`uname`, `uptime`, `who`), process monitoring (`ps`, `top`, `htop`), resource monitoring (`free`, `df`, `du`, `iostat`), network diagnostics (`ip`, `ss`, `ping`, `traceroute`, `dig`), service management (`systemctl`, `journalctl`), file inspection (`ls`, `find`, `stat`, `cat`), and hardware info (`lscpu`, `lsmem`, `sensors`).
+- System: `uname`, `hostnamectl` (status only), `uptime`, `who`, `w`, `last`, `id`, `whoami`, `printenv`
+- Processes: `ps`, `top` (`-b -n <1 to 3>`), `pgrep`, `pstree`
+- Memory and CPU: `free`, `vmstat`, `iostat`, `mpstat` (no numbers, or `<delay> <count>`), `nproc`
+- Disk: `df`, `du`, `lsblk`, `findmnt`, `lsof`, `fuser`
+- Network: `ip` (`addr`, `link`, `route`, `neigh`, `rule`, with `show` or `list`), `ss`, `netstat`, `ping` (`-c <1 to 10>`), `nslookup`, `dig`, `arp`
+- Logs and files: `systemctl` and `journalctl` (with the rules of the tools of that name, below), `dmesg`, `cat`, `tail`, `ls`, `locate`, `which`, `whereis`, `stat`, `lsattr`
+- Hardware: `lscpu`, `lsmem`, `lspci`, `lsusb`, `dmidecode`, `sensors`
 
-Commands must appear on the whitelist and not on the blacklist. Any unrecognized command is rejected.
+**The only operator is `|`**, between allowed programs. `;`, `&`, `&&`, `||`, redirects, `$`, backticks, parentheses and line breaks are refused, also inside quotes: make a separate call for each command. Wildcards are refused in paths. Write the value of a short option as a word of its own (`-n 5`, not `-n5`).
+
+**Files.** `cat` and `tail` read files below `/etc/nixos` and `/var/log`, and `/proc/cpuinfo`, `meminfo`, `loadavg`, `mounts` and `pressure/*`. The node checks the real path, so a symbolic link that leads out of these folders is refused.
+
+**What the rules keep out.** A rule lets no program write, change the machine, start another program, read the environment of a process or run without end. Some cases that are easy to miss when you add a rule:
+
+| Refused | Why |
+|---|---|
+| `ip ... dev <name>` when the device does not exist, and `dev` in a filter of `ss` | for an unknown name the kernel loads the module with that name |
+| `df /dev/<name>` | `df` opens it, and to open `/dev/watchdog` can restart the machine |
+| `ps e`, `ps -C` | they can show the environment of processes |
+| `tail` with more than 99999 lines; `{`, or two of `+ * ?` in a row, in a pattern of `pgrep` | they can fill the memory |
 
 ### The Tools `systemctl`, `journalctl`, `cscli` and `etcd`
 
 These tools run one read-only command. The text of the caller is only checked, never sent: the command that runs on the node is built from the checked parts, and each part is one quoted word (`bin/mcp_server/utils/strict_command.dart`).
 
 - **Characters.** Line breaks and other control characters, `;`, `|`, `&`, `<`, `>`, `$`, the backtick, `(` and `)` are refused anywhere, also inside quotes. A backslash is accepted only inside single quotes. A command has at most 4096 characters.
-- **Sub-commands.** Only the read-only ones on the list of each tool. `etcd` refuses `watch`, which can start a program and does not end, and `check`, which writes test data.
+- **Sub-commands.** Only the read-only ones on the list of each tool. `etcd` refuses `watch`, which can start a program and does not end, and `check`, which writes test data. `systemctl` refuses `help`, which starts `man`.
 - **Options.** Only those on the list of each tool, by their exact names: an abbreviated option (`--foll`), an unknown one and a bare `--` are refused. Write the value of a short option as a word of its own (`-n 50`, not `-n50`).
 - **Options that are left out** do not end, write, or reach another place. Examples:
 
@@ -186,6 +201,14 @@ These tools run one read-only command. The text of the caller is only checked, n
 
 The tools limit what a caller can change, not what it can read: logs, unit files and the keys in etcd may hold sensitive data.
 
+### Time and Output Limits
+
+A command of an MCP tool ends after 60 seconds and returns at most 1 MiB (stdout and stderr together), for each node. This applies to `remote-command`, `systemctl`, `journalctl`, `cscli`, `etcd` and `system-stats`. The last line of the answer says when a limit was reached: `[nix-infra: stopped after 60 s]` or `[nix-infra: output cut at 1048576 bytes]`.
+
+- `--command-timeout=<seconds>` and `--max-output=<bytes>` of `nix-infra-machine-mcp` and `nix-infra-cluster-mcp` change the limits. A value that is not a positive whole number stops the start with `ERROR! ...` and exit code 2.
+- The node ends the command itself (`timeout` of coreutils, with KILL 5 seconds after TERM), so no process stays behind when the connection breaks.
+- The CLI has no such limits.
+
 ### File Upload
 
 The MCP tool `file-upload` takes local paths inside the project folder (`--project-dir`) only. Without this limit an agent session with `file-upload` and `remote-command` could copy any file of the server user (a key file, `~/.ssh`, `.env`) to a machine and read it there.
@@ -197,8 +220,10 @@ The MCP tool `file-upload` takes local paths inside the project folder (`--proje
 
 ### Known MCP Limitations
 
-- In `remote-command`, the `systemctl` whitelist entry needs further sub-command restrictions (e.g., `systemctl stop` should likely be blocked)
-- The command parsing of `remote-command` handles basic pipes and chains but may not catch all shell injection patterns
+- `remote-command` checks the real path of a file, and then `cat` or `tail` opens it. A service on the node that owns a folder in `/var/log` could put a symbolic link there in between. The same holds for the check that `df` gets no device. A caller of the tool alone cannot do that.
+- The commands run as root, and the tools limit what a caller can change, not everything it can learn: `ls`, `stat` and `ps` show names, properties and command lines of everything, and `systemctl show`, `cat` and `show-environment` show the environment that units are given. Do not put secrets in `Environment=` or on a command line.
+- `ping`, `dig` and `nslookup` send the name that the caller gives to a name server, so a caller can send data out of the network in such names.
+- The rules follow the manuals and the source of the programs; they were not all tried on a node.
 - The MCP servers are experimental and should not be considered production-hardened
 - `file-upload` checks its paths before it sends the files: a process that can write in the project folder could replace a checked file with a symbolic link in between. No MCP tool of nix-infra makes symbolic links.
 
@@ -244,7 +269,7 @@ The following improvements are planned or under consideration:
 - **Secret rotation** — Automated rotation for secrets and certificates with zero-downtime redeployment
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
 - **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
-- **MCP sub-command restrictions** — Tighten the whitelist of `remote-command` for commands like `systemctl` that have dangerous sub-commands (the `systemctl` tool is limited already)
+- **MCP reads by descriptor** — Let `cat` and `tail` of `remote-command` check the file they have opened instead of its path, which closes the gap between the check and the read
 - **Ed25519 key support** — Migrate to Ed25519 keys when dartssh2 support matures
 
 ## Operational Security Recommendations

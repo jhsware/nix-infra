@@ -174,7 +174,7 @@ NodeKeyException nodeKeyErrorOfAgent(
 /// machine with an agent key ([AgentKeySource]) is a
 /// [NodeKeyNotAcceptedException]: no other key was tried.
 NodeKeyException? nodeKeyErrorOf(ClusterNode node, Object error) {
-  final inner = _unwrap(error);
+  final inner = unwrapSshError(error);
   return switch (inner) {
     NodeKeyException() => inner,
     SshAgentException() => nodeKeyErrorOfAgent(node, inner),
@@ -188,9 +188,9 @@ NodeKeyException? nodeKeyErrorOf(ClusterNode node, Object error) {
 }
 
 /// The error inside the errors of dartssh2 that wrap it.
-Object _unwrap(Object error) => switch (error) {
-      SSHAuthAbortError(reason: final reason?) => _unwrap(reason),
-      SSHInternalError(error: final inner) => _unwrap(inner),
-      SSHSocketError(error: final inner) => _unwrap(inner),
+Object unwrapSshError(Object error) => switch (error) {
+      SSHAuthAbortError(reason: final reason?) => unwrapSshError(reason),
+      SSHInternalError(error: final inner) => unwrapSshError(inner),
+      SSHSocketError(error: final inner) => unwrapSshError(inner),
       _ => error,
     };

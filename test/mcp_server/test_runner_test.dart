@@ -792,10 +792,7 @@ void main() {
 
         final output = await outputOf(runner, started['session_id']);
         expect(output, contains('ARGS=run t1'));
-        // Unless the developer's shell set it, the script does not see it.
-        if (Platform.environment['TARGET'] == null) {
-          expect(output, contains('TARGET=none'));
-        }
+        expect(output, contains('TARGET=none'));
       });
     }
 

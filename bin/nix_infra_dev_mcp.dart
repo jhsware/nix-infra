@@ -7,6 +7,7 @@ import 'mcp_server/test_environment.dart';
 import 'mcp_server/test_runner.dart';
 import 'mcp_server/nix_prefetch_url.dart';
 import 'mcp_server/utils/call_log.dart';
+import 'mcp_server/utils/script_environment.dart';
 import 'mcp_server/utils/stdio_server.dart';
 import 'package:nix_infra/helpers.dart';
 
@@ -44,10 +45,14 @@ Future<void> _start(
   final keys = mcpKeySettingsOrExit(env, workingDir);
   final sshKeyName = keys.sshKeyName;
 
-  // The scripts that test-runner and test-environment start get the key
-  // map (as an absolute path) and the agent socket, also when they come
-  // from .env (design §6.3, §14).
-  final scriptEnvironment = sshAgentScriptEnvironment(env, workingDir);
+  // The scripts that test-runner and test-environment start get a few
+  // variables of this process, those that --pass-env=<NAME,...> names, and the
+  // key map (as an absolute path) and the agent socket, also when these two
+  // come from .env (design §6.3, §14).
+  final scriptEnvironment = {
+    ...passedEnvironmentOrExit(arguments),
+    ...sshAgentScriptEnvironment(env, workingDir),
+  };
 
   // Use ProviderFactory to create the appropriate provider
   late final InfrastructureProvider provider;

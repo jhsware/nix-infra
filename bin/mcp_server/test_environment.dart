@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'mcp_tool.dart';
+import 'utils/script_environment.dart';
 import 'utils/shared.dart';
 import 'utils/test_target.dart';
 
@@ -158,9 +159,9 @@ cancel -- cancel a running session
   final TestEnvironmentSessionManager _sessionManager =
       TestEnvironmentSessionManager();
 
-  /// Added to the environment of the scripts this tool starts: the
-  /// variables of the agent mode (`sshAgentScriptEnvironment`), empty
-  /// without a key map.
+  /// Added to the environment of the scripts this tool starts
+  /// ([scriptProcessEnvironment]): the variables of `--pass-env` and of the
+  /// agent mode (`sshAgentScriptEnvironment`).
   final Map<String, String> scriptEnvironment;
 
   TestEnvironment({
@@ -369,9 +370,11 @@ cancel -- cancel a running session
     );
   }
 
-  /// Streams command output as it becomes available. [environment] is added
-  /// to the environment of this process for the command: [scriptEnvironment]
-  /// and, when the caller gave a target, `TARGET` (see [withTestTarget]).
+  /// Streams command output as it becomes available. The command does not get
+  /// the environment of this process, only the variables of
+  /// [scriptProcessEnvironment] and those in [environment]:
+  /// [scriptEnvironment] and, when the caller gave a target, `TARGET` (see
+  /// [withTestTarget]).
   Stream<String> _streamCommand(
       Directory workingDir, String cmd, Map<String, String> environment) {
     final controller = StreamController<String>();
@@ -381,7 +384,8 @@ cancel -- cancel a running session
       '/bin/sh',
       ['-c', cmd],
       workingDirectory: workingDir.path,
-      environment: environment,
+      environment: scriptProcessEnvironment(environment),
+      includeParentEnvironment: false,
       runInShell: false,
     ).then((process) {
       // Track when both streams are done

@@ -219,6 +219,19 @@ class InitNodeCommand extends Command {
     // Allow passing multiple node names
     final provider = await getProvider(workingDir, env, sshKeyName);
     final nodes = await provider.getServers(only: targets);
+    final ctrlNodes = await provider.getServers(only: ctrlNodeNames);
+    final cluster = await provider.getServers();
+
+    // Reads and decrypts every secret: one that is missing or cannot be read
+    // stops the command before a certificate is made or a node is changed.
+    final appDeployments = await prepareAppDeployments(
+      workingDir,
+      cluster,
+      nodes,
+      secretsPwd: secretsPwd,
+      overlayNetwork: true,
+      requireSecrets: true,
+    );
 
     await generateCerts(
       workingDir,
@@ -236,9 +249,6 @@ class InitNodeCommand extends Command {
     await deployEtcdCertsOnClusterNode(workingDir, nodes, [CertType.tls],
         debug: debug);
 
-    final ctrlNodes = await provider.getServers(only: ctrlNodeNames);
-    final cluster = await provider.getServers();
-
     await deployClusterNode(
       workingDir,
       cluster,
@@ -249,14 +259,8 @@ class InitNodeCommand extends Command {
       secretsPwd: secretsPwd,
     );
 
-    final expectedSecrets = await deployAppsOnNode(
-      workingDir,
-      cluster,
-      nodes,
-      secretsPwd: secretsPwd,
-      debug: debug,
-      overlayNetwork: true,
-    );
+    final expectedSecrets =
+        await deployPreparedApps(workingDir, appDeployments, debug: debug);
 
     await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
     await triggerConfdUpdate(workingDir, nodes);

@@ -609,25 +609,23 @@ Future<void> deploySecretOnRemote(
 }
 
 /// Reads and decrypts the secrets in [secretNames] for deployment to
-/// [nodeName], and replaces the placeholders in their values with
-/// [substitutions]. Nothing is sent to the node.
+/// [nodeName]. Nothing is sent to the node.
 ///
-/// Returns the values by name, each name once. A missing secret is left out
-/// with a warning (see [loadSecretForDeploy]); any other error is thrown, so
-/// the deployment stops before anything is written to the node.
+/// Returns the values by name, each name once, as they are stored: the
+/// placeholders in them are not replaced. A missing secret is left out with a
+/// warning (see [loadSecretForDeploy]); any other error is thrown, so the
+/// deployment stops before anything is written to the node.
 Future<Map<String, String>> loadSecretsForDeploy(
   Directory workingDir,
   String secretsPwd,
   Iterable<String> secretNames, {
   required String nodeName,
-  required Map<String, String> substitutions,
 }) async {
   final secrets = <String, String>{};
   for (final secretName in secretNames.toSet()) {
     final secret = await loadSecretForDeploy(workingDir, secretsPwd, secretName,
         nodeName: nodeName);
-    if (secret == null) continue;
-    secrets[secretName] = substitute(secret, substitutions);
+    if (secret != null) secrets[secretName] = secret;
   }
   return secrets;
 }

@@ -265,6 +265,128 @@ class AppDeployment {
   final Map<String, String> secrets;
 }
 
+/// `nodes/<name>.nix` of a node and the secrets it refers to, as they are in
+/// the project: the placeholders are not replaced yet.
+class _NodeSources {
+  const _NodeSources({
+    required this.node,
+    required this.file,
+    required this.config,
+    required this.expectedSecrets,
+    required this.expectedNetrcSecrets,
+    required this.secrets,
+  });
+
+  final ClusterNode node;
+  final File file;
+
+  /// The text of [file], or null when it does not exist.
+  final String? config;
+
+  // As in [AppDeployment], but [secrets] has the values as they are stored.
+  final List<String> expectedSecrets;
+  final List<String> expectedNetrcSecrets;
+  final Map<String, String> secrets;
+
+  /// Replaces the placeholders in the configuration and in the secrets.
+  AppDeployment render({
+    required Map<String, String> substitutions,
+    required Map<String, String> secretSubstitutions,
+    required Map<String, String> nixExpressions,
+  }) {
+    final config = this.config;
+    return AppDeployment(
+      node: node,
+      nodeConfig: config == null
+          ? null
+          : substitute(
+              config,
+              _nodeSubstitutions(node, substitutions),
+              nixExpressions: nixExpressions,
+              isNix: true,
+              source: file.path,
+            ),
+      expectedSecrets: config == null ? null : expectedSecrets,
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      secrets: {
+        for (final entry in secrets.entries)
+          entry.key: substitute(entry.value, secretSubstitutions),
+      },
+    );
+  }
+}
+
+/// [substitutions] and the `localhost.*` values of [node].
+Map<String, String> _nodeSubstitutions(
+        ClusterNode node, Map<String, String> substitutions) =>
+    {
+      ...substitutions,
+      'localhost.hostname': node.name,
+      'localhost.ipv4': node.ipAddr,
+      'localhost.overlayIp': substitutions['${node.name}.overlayIp'] ??
+          '-- overlayIp not found in etcd --',
+    };
+
+/// Reads the configuration of [node] and the secrets it refers to. The
+/// values in [substitutions] are only used to find the names of the secrets.
+Future<_NodeSources> _readNodeSources(
+  Directory workingDir,
+  ClusterNode node, {
+  required Directory configDir,
+  required String secretsPwd,
+  required Map<String, String> substitutions,
+  required Map<String, String> nixExpressions,
+  required bool requireSecrets,
+}) async {
+  final expectedSecrets = <String>[];
+  final expectedNetrcSecrets = <String>[];
+  final file = File('${configDir.path}/nodes/${node.name}.nix');
+  String? config;
+  if (file.existsSync()) {
+    config = await file.readAsString();
+    substitute(
+      config,
+      _nodeSubstitutions(node, substitutions),
+      nixExpressions: nixExpressions,
+      expectedSecrets: expectedSecrets,
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      isNix: true,
+      source: file.path,
+    );
+  } else {
+    echo('WARNING! The configuration of ${node.name} does not exist: '
+        '${file.path}. No secret is deployed to the node, and none '
+        'is removed from it.');
+  }
+
+  final names = expectedSecrets.toSet().toList();
+  for (final name in names) {
+    if (!isValidSecretName(name)) {
+      throw InvalidSecretName(name, source: file.path);
+    }
+  }
+  final missing = [
+    for (final name in names)
+      if (requireSecrets && !secretExists(workingDir, name))
+        quoteForMessage(name),
+  ];
+  if (missing.isNotEmpty) {
+    throw Exception('The secrets folder has no ${missing.join(', ')}, which '
+        '${file.path} refers to. Add each one with: nix-infra secrets store '
+        '--name=<name> --secret-file=<file>');
+  }
+
+  return _NodeSources(
+    node: node,
+    file: file,
+    config: config,
+    expectedSecrets: names,
+    expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
+    secrets: await loadSecretsForDeploy(workingDir, secretsPwd, names,
+        nodeName: node.name),
+  );
+}
+
 /// Prepares the deployment of the apps on [node] without contacting it.
 ///
 /// Replaces the placeholders in `<configDir>/nodes/<name>.nix` with
@@ -278,7 +400,8 @@ class AppDeployment {
 /// placeholder with an invalid name, [UnsafeValueException] (naming the
 /// placeholder and the file) for a value that cannot be used where its
 /// placeholder stands, and the errors of [loadSecretsForDeploy] for a secret
-/// that cannot be read.
+/// that cannot be read. With [requireSecrets] a secret that is missing
+/// locally is an error too, else a warning.
 Future<AppDeployment> prepareAppDeployment(
   Directory workingDir,
   ClusterNode node, {
@@ -287,56 +410,21 @@ Future<AppDeployment> prepareAppDeployment(
   required Map<String, String> substitutions,
   required Map<String, String> secretSubstitutions,
   Map<String, String> nixExpressions = const {},
+  bool requireSecrets = false,
 }) async {
-  final nodeSubstitutions = {
-    ...substitutions,
-    'localhost.hostname': node.name,
-    'localhost.ipv4': node.ipAddr,
-    'localhost.overlayIp': substitutions['${node.name}.overlayIp'] ??
-        '-- overlayIp not found in etcd --',
-  };
-
-  final expectedSecrets = <String>[];
-  final expectedNetrcSecrets = <String>[];
-  String? nodeConfig;
-  final nodeConfigFile = File('${configDir.path}/nodes/${node.name}.nix');
-  if (nodeConfigFile.existsSync()) {
-    nodeConfig = substitute(
-      await nodeConfigFile.readAsString(),
-      nodeSubstitutions,
-      nixExpressions: nixExpressions,
-      expectedSecrets: expectedSecrets,
-      expectedNetrcSecrets: expectedNetrcSecrets,
-      isNix: true,
-      source: nodeConfigFile.path,
-    );
-  } else {
-    echo('WARNING! The configuration of ${node.name} does not exist: '
-        '${nodeConfigFile.path}. No secret is deployed to the node, and none '
-        'is removed from it.');
-  }
-
-  for (final name in expectedSecrets) {
-    if (!isValidSecretName(name)) {
-      throw InvalidSecretName(name, source: nodeConfigFile.path);
-    }
-  }
-
-  final secrets = await loadSecretsForDeploy(
+  final sources = await _readNodeSources(
     workingDir,
-    secretsPwd,
-    expectedSecrets,
-    nodeName: node.name,
-    substitutions: secretSubstitutions,
+    node,
+    configDir: configDir,
+    secretsPwd: secretsPwd,
+    substitutions: substitutions,
+    nixExpressions: nixExpressions,
+    requireSecrets: requireSecrets,
   );
-
-  return AppDeployment(
-    node: node,
-    nodeConfig: nodeConfig,
-    expectedSecrets:
-        nodeConfig == null ? null : expectedSecrets.toSet().toList(),
-    expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
-    secrets: secrets,
+  return sources.render(
+    substitutions: substitutions,
+    secretSubstitutions: secretSubstitutions,
+    nixExpressions: nixExpressions,
   );
 }
 
@@ -357,21 +445,76 @@ List<FileSystemEntity> _appModuleEntries(Directory appModulesDir) {
   return entries;
 }
 
+/// Prepares the deployment of the apps on [nodes] without changing one (see
+/// [prepareAppDeployment]). The node configurations are read from [testDir]
+/// when given. The result is for [deployPreparedApps].
+///
+/// First the node configurations and their secrets are read, so an invalid
+/// name or a secret that cannot be read stops the command before any node is
+/// contacted. With [requireSecrets] a secret that is missing locally does so
+/// too. Then the overlay addresses are read from etcd ([overlayNetwork]).
+Future<List<AppDeployment>> prepareAppDeployments(
+  Directory workingDir,
+  Iterable<ClusterNode> cluster,
+  Iterable<ClusterNode> nodes, {
+  required String secretsPwd,
+  bool overlayNetwork = true,
+  bool requireSecrets = false,
+  Directory? testDir,
+}) async {
+  final addresses = {
+    for (final node in cluster) '${node.name}.ipv4': node.ipAddr,
+  };
+
+  // Only in node configurations: the cache key for nix-store.
+  final nixExpressions = {
+    'nix-store.trusted-public-keys':
+        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
+  };
+
+  final sources = await Future.wait(nodes.map((node) => _readNodeSources(
+        workingDir,
+        node,
+        configDir: testDir ?? workingDir,
+        secretsPwd: secretsPwd,
+        requireSecrets: requireSecrets,
+        nixExpressions: nixExpressions,
+        substitutions: {
+          ...addresses,
+          // Not known yet. This pass only looks for the names of the secrets,
+          // so any address will do.
+          if (overlayNetwork)
+            for (final node in cluster) '${node.name}.overlayIp': node.ipAddr,
+        },
+      )));
+
+  // Placeholders in node configurations and in secret values: the IP and
+  // overlay IP of each node.
+  final overlayIps = overlayNetwork
+      ? await getOverlayMeshIps(workingDir, cluster)
+      : const <String, String>{};
+  final substitutions = {
+    ...addresses,
+    for (final entry in overlayIps.entries)
+      '${entry.key}.overlayIp': entry.value,
+  };
+  return [
+    for (final source in sources)
+      source.render(
+        substitutions: substitutions,
+        secretSubstitutions: substitutions,
+        nixExpressions: nixExpressions,
+      ),
+  ];
+}
+
 /// Deploys the apps on [nodes]: their secrets, the app modules and their
 /// node configuration (`nodes/<name>.nix`, from [testDir] when given).
 ///
-/// Every node is prepared locally first (see [prepareAppDeployment]), so an
-/// invalid secret name or a secret that cannot be read stops the command
-/// before any node is changed. Then each node gets, in this order: its
-/// secrets, the netrc bootstrap, the app modules and its node configuration.
-/// The configuration is written after the files it uses, so a deployment that
-/// fails part way does not leave a configuration that refers to files that
-/// are not there.
-///
-/// Returns the secrets that each node uses now. The secrets that it no longer
-/// uses are still there, because the running configuration may need them:
-/// pass the result to `rebuildAndRemoveUnusedSecrets`
-/// (lib/secret_cleanup.dart), which removes them after the rebuild.
+/// Every node is prepared first ([prepareAppDeployments]), so an invalid
+/// secret name or a secret that cannot be read stops the command before any
+/// node is changed. Then the nodes are written ([deployPreparedApps], which
+/// also describes the result).
 Future<ExpectedSecrets> deployAppsOnNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
@@ -381,40 +524,38 @@ Future<ExpectedSecrets> deployAppsOnNode(
   bool overlayNetwork = true,
   // If we are running a test, we add a test directory that contains separate node configurations
   Directory? testDir,
+}) async =>
+    deployPreparedApps(
+      workingDir,
+      await prepareAppDeployments(
+        workingDir,
+        cluster,
+        nodes,
+        secretsPwd: secretsPwd,
+        overlayNetwork: overlayNetwork,
+        testDir: testDir,
+      ),
+      debug: debug,
+    );
+
+/// Writes [deployments] to their nodes. Each node gets, in this order: its
+/// secrets, the netrc bootstrap, the app modules and its node configuration.
+/// The configuration is written after the files it uses, so a deployment that
+/// fails part way does not leave a configuration that refers to files that
+/// are not there.
+///
+/// Returns the secrets that each node uses now. The secrets that it no longer
+/// uses are still there, because the running configuration may need them:
+/// pass the result to `rebuildAndRemoveUnusedSecrets`
+/// (lib/secret_cleanup.dart), which removes them after the rebuild.
+Future<ExpectedSecrets> deployPreparedApps(
+  Directory workingDir,
+  Iterable<AppDeployment> deployments, {
+  bool debug = false,
 }) async {
-  // Placeholders in node configurations and in secret values: the IP and
-  // overlay IP of each node.
-  final substitutions = Map.fromEntries(
-      cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
-
-  if (overlayNetwork) {
-    final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
-    for (final entry in overlayMeshIps.entries) {
-      substitutions['${entry.key}.overlayIp'] = entry.value;
-    }
-  }
-
-  // Only in node configurations: the cache key for nix-store.
-  final nixExpressions = {
-    'nix-store.trusted-public-keys':
-        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
-  };
-
-  // 1. Prepare locally. Nothing has been written to a node yet.
   final appModulesDir = Directory('${workingDir.path}/app_modules');
   final appModules = _appModuleEntries(appModulesDir);
-  final deployments = await Future.wait(nodes.map((node) =>
-      prepareAppDeployment(
-        workingDir,
-        node,
-        configDir: testDir ?? workingDir,
-        secretsPwd: secretsPwd,
-        substitutions: substitutions,
-        nixExpressions: nixExpressions,
-        secretSubstitutions: substitutions,
-      )));
 
-  // 2. Write to the nodes.
   await Future.wait(deployments.map((deployment) async {
     final node = deployment.node;
     final SSHSocket connection = await waitAndGetSshConnection(node);

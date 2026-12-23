@@ -200,34 +200,108 @@ void main() {
     });
   });
 
-  group('loadSecretsForDeploy', () {
-    test(
-      'reads each name once and only replaces placeholders in the values',
+  group('prepareAppDeployments', () {
+    // The overlay addresses are read from etcd001 over SSH. It does not
+    // exist here, so a test that gets that far prints that it waits for it.
+    final etcd = ClusterNode('etcd001', '127.0.0.1', 2, 'my-key');
+
+    Future<List<AppDeployment>> prepareAll({
+      bool overlayNetwork = true,
+      bool requireSecrets = false,
+    }) =>
+        prepareAppDeployments(project, [etcd, node], [node],
+            secretsPwd: key,
+            overlayNetwork: overlayNetwork,
+            requireSecrets: requireSecrets);
+
+    /// The error of [body], and the lines it printed.
+    Future<(Object?, List<String>)> failure(Future<Object?> Function() body) =>
+        capturePrints(() async {
+          try {
+            await body();
+            return null;
+          } catch (error) {
+            return error;
+          }
+        });
+
+    test('a missing secret stops before the first remote command', () async {
+      await saveSecret(project, key, 'there', 'pw-1');
+      writeNodeConfig('{ a = "[%%secrets/there%%]"; '
+          'b = "[%%secrets/gone-1%%]"; c = "[%%secrets.netrc/gone-2%%]"; '
+          'ip = "[%%etcd001.overlayIp%%]"; }');
+      final (error, printed) =
+          await failure(() => prepareAll(requireSecrets: true));
+      expect(
+        '$error',
+        allOf(
+          contains('The secrets folder has no "gone-1", "gone-2", which '
+              '${project.path}/nodes/worker001.nix refers to.'),
+          contains('nix-infra secrets store'),
+          isNot(contains('there"')),
+          isNot(contains('pw-1')),
+        ),
+      );
+      expect(printed, isEmpty);
+    });
+
+    test('an unreadable secret stops before the first remote command',
+        () async {
+      await saveSecret(project, generateFilesKey(), 'db-password', 'pw-1');
+      writeNodeConfig('{ db = "[%%secrets/db-password%%]"; }');
+      final (error, printed) = await failure(prepareAll);
+      expect(error, isA<SecretKeyMismatch>());
+      expect(printed.single,
+          startsWith("- ERROR! Secret 'db-password' could not be read: "));
+    });
+
+    test('an invalid secret name stops before the first remote command',
+        () async {
+      writeNodeConfig('{ a = "[%%secrets/.hidden%%]"; }');
+      final (error, printed) = await failure(prepareAll);
+      expect(error, isA<InvalidSecretName>());
+      expect(printed, isEmpty);
+    });
+
+    test('without an overlay network nothing is contacted', () async {
+      await saveSecret(project, key, 'url', 'http://[%%etcd001.ipv4%%]/');
+      writeNodeConfig('{ a = "[%%secrets/url%%] [%%worker001.ipv4%%]"; }');
+      final (deployments, printed) = await capturePrints(
+          () => prepareAll(overlayNetwork: false, requireSecrets: true));
+      expect(deployments.single.nodeConfig, '{ a = "url 203.0.113.7"; }');
+      expect(deployments.single.expectedSecrets, ['url']);
+      expect(deployments.single.secrets, {'url': 'http://127.0.0.1/'});
+      expect(printed, isEmpty);
+    });
+
+    test('without requireSecrets a missing secret is a warning', () async {
+      writeNodeConfig('{ a = "[%%secrets/gone%%]"; }');
+      final (deployments, printed) =
+          await capturePrints(() => prepareAll(overlayNetwork: false));
+      expect(deployments.single.expectedSecrets, ['gone']);
+      expect(deployments.single.secrets, isEmpty);
+      expect(printed.join('\n'), contains("Secret 'gone' not found"));
+    });
+  });
+
+  test('loadSecretsForDeploy reads each name once and changes no value',
       () async {
-        await saveSecret(
-          project,
-          key,
-          'a',
-          'see [%%secrets/b%%] on '
-              '[%%worker001.ipv4%%]',
-        );
+    const value = 'see [%%secrets/b%%] on [%%worker001.ipv4%%]';
+    await saveSecret(project, key, 'a', value);
 
-        final (secrets, printed) = await capturePrints(
-          () => loadSecretsForDeploy(
-            project,
-            key,
-            ['a', 'a', 'missing', 'missing'],
-            nodeName: 'worker001',
-            substitutions: clusterSubstitutions,
-          ),
-        );
+    final (secrets, printed) = await capturePrints(
+      () => loadSecretsForDeploy(
+        project,
+        key,
+        ['a', 'a', 'missing', 'missing'],
+        nodeName: 'worker001',
+      ),
+    );
 
-        expect(secrets, {'a': 'see b on 203.0.113.7'});
-        expect(
-          printed.where((line) => line.contains("Secret 'missing' not found")),
-          hasLength(1),
-        );
-      },
+    expect(secrets, {'a': value});
+    expect(
+      printed.where((line) => line.contains("Secret 'missing' not found")),
+      hasLength(1),
     );
   });
 }

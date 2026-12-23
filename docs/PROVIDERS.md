@@ -168,18 +168,23 @@ For VMware environments, nix-infra supports a mutation system that customises th
 
 ### Usage
 
-Pass the `--mutation` flag during provisioning:
+Pass the `--mutation` flag during provisioning, with the commit of nixos-infect that has the mutation, and the SHA-256 of the mutation at that commit. Mutations are not part of the version that nix-infra pins, so read the script first:
 
 ```sh
+commit=<full commit hash, 40 characters>
+curl -fsSL "https://raw.githubusercontent.com/jhsware/nixos-infect/$commit/mutations/nixos-infect-vmware" | shasum -a 256
+
 nix-infra fleet provision \
   --node-names="vmware-server-1" \
   --nixos-version=24.11 \
-  --mutation=nixos-infect-vmware
+  --mutation=nixos-infect-vmware \
+  --infect-commit=$commit \
+  --infect-sha256=<SHA-256>
 ```
 
 ### How Mutations Work
 
-During normal provisioning, `installNixos()` downloads and executes the standard nixos-infect script. When `--mutation` is specified, it instead downloads the mutation script from `https://raw.githubusercontent.com/jhsware/nixos-infect/refs/heads/ki-dev/mutations/<mutation-name>`.
+During normal provisioning, `installNixos()` downloads the pinned nixos-infect script, checks its SHA-256 and executes it. When `--mutation` is specified, it does the same with the mutation script from `https://raw.githubusercontent.com/jhsware/nixos-infect/<commit>/mutations/<mutation-name>`. A mutation that downloads nixos-infect from `NIXOS_INFECT_URL` gets it from the same commit (see [Security — Install Scripts](./SECURITY.md#install-scripts)).
 
 The mutation script is applied with the `--apply` flag, which modifies the nixos-infect behavior for the target environment (e.g., VMware-specific disk layout, drivers, or boot configuration).
 

@@ -95,9 +95,13 @@ During the install each node prints `NIX_INFRA_FACT` lines with its boot facts (
 | `--machine-type` | Yes* | Server type (e.g., `cx22` for Hetzner Cloud) |
 | `--location` | Yes* | Data center location (e.g., `fsn1`, `nbg1`, `hel1`) |
 | `--placement-group` | No | Place nodes in a placement group (Hetzner Cloud only) |
-| `--mutation` | No | Use a nixos-infect mutation for non-standard OS (e.g., VMware) |
+| `--mutation` | No | For development: use a nixos-infect mutation for non-standard OS (e.g., VMware). Needs the two options below |
+| `--infect-commit` | No | For development: use this commit of [nixos-infect](https://github.com/jhsware/nixos-infect) (40 characters) instead of the one that the release of nix-infra pins. Needs `--infect-sha256` |
+| `--infect-sha256` | No | The SHA-256 of the script at `--infect-commit` |
 
 *Required for cloud providers; ignored for self-hosted servers.
+
+The scripts that install NixOS are pinned: each node checks their SHA-256 before it runs them. The NixOS release itself is not: the install takes its newest state. See [Security — Install Scripts](./SECURITY.md#install-scripts).
 
 ### Step 3: Initialize Machines
 

@@ -188,6 +188,31 @@ nix-infra forgets a key itself in two cases only: `provision` for a server that 
 
 A line of `known_hosts` that cannot be read stops every connection of the project with an error that names the line: correct or remove it.
 
+## Install Scripts
+
+`provision` runs two scripts as root on a machine to install NixOS: `nixos-infect`, from the [fork of nix-infra](https://github.com/jhsware/nixos-infect), and the install script of Nix. Each release of nix-infra pins both (`lib/nixos_infect.dart`):
+
+- `nixos-infect` at one commit, with its SHA-256;
+- one version of the Nix installer, with its SHA-256. That script itself checks the SHA-256 of the Nix archive that it downloads.
+
+The node downloads both files over HTTPS into a temporary folder and compares the SHA-256 before it runs anything. When a download fails or a hash is wrong, the node prints `NIX_INFRA_FAIL <node>: <reason>` and is not changed. After a wrong hash `provision` stops with an error that names the nodes, and does not try again. A push to `nixos-infect` has no effect until a release moves the pin (see `RELEASING.md`).
+
+**Another version.** To test a change of `nixos-infect`, or to use a mutation, name the commit and the SHA-256 yourself. Read the script at that commit first: it runs as root.
+
+```bash
+commit=<full commit hash, 40 characters>
+curl -fsSL "https://raw.githubusercontent.com/jhsware/nixos-infect/$commit/nixos-infect" | shasum -a 256
+nix-infra fleet provision ... --infect-commit=$commit --infect-sha256=<SHA-256>
+```
+
+A mutation (`--mutation=<name>`, the file `mutations/<name>`) is not part of the pin and always needs both options. `provision` prints which version it uses, and whether it is the pinned one.
+
+**What the pin does not cover**
+
+- The NixOS channel. `--nixos-version=25.11` installs the newest state of that release at the time of the install. Nix checks the signatures of the packages from the binary cache.
+- The packages that `nixos-infect` installs with the package manager of the old system when a program is missing, such as `bzip2`.
+- The copy of `nixos-infect` that the mutation `nixos-infect-vmware` downloads itself. nix-infra tells it to use the commit of the mutation, but its SHA-256 is not compared.
+
 ## MCP Server Safety
 
 nix-infra includes experimental MCP (Model Context Protocol) servers for AI-assisted infrastructure management. These have deliberate safety restrictions:

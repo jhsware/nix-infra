@@ -95,6 +95,15 @@ void main() {
     );
   });
 
+  test('shellQuoteScript keeps a script with line breaks as it is', () {
+    for (final value in shellValues) {
+      final script = 'A=${shellQuote(value)}\n\tprintf %s "\$A"\n';
+      expect(sh('/bin/sh -c ${shellQuoteScript(script)}'), value);
+    }
+    expect(() => shellQuoteScript('echo a\x00b'),
+        throwsUnsafe(contains('null character')));
+  });
+
   test('every helper refuses control characters', () {
     final helpers = <String, void Function(String)>{
       'checkNoControlChars': (v) => checkNoControlChars(v, 'node name'),

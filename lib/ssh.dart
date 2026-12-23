@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:process_run/shell.dart';
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
@@ -330,6 +332,101 @@ Future<List<String>> runOnNodes(Iterable<ClusterNode> nodes,
   return failed;
 }
 
+/// How long after the end of the run time the machine kills a command that
+/// ignored the first signal (`timeout -k`).
+const _killAfter = Duration(seconds: 5);
+
+/// How long nix-infra waits for the machine to end a command before it gives
+/// up: [_killAfter] and time for the answer.
+const _localGrace = Duration(seconds: 10);
+
+/// Runs [cmd] like [runWithStatus], but not longer than [runTimeout], and
+/// reads at most [maxOutputBytes] of its output (stdout and stderr together).
+///
+/// The machine ends the command itself (`timeout`), so nothing is left there
+/// when the connection breaks. When a limit was reached, the output so far is
+/// returned with a last line that says so, and the caller must close
+/// [sshClient]. The command gets no input. Output that is not UTF-8 is shown
+/// with replacement characters.
+Future<SshCommandResult> _runWithLimits(SSHClient sshClient, String cmd,
+    {required Duration? runTimeout, required int? maxOutputBytes}) async {
+  // `timeout` takes whole seconds here, at least one.
+  final seconds = runTimeout == null
+      ? null
+      : max(1, (runTimeout.inMilliseconds / 1000).ceil());
+  // `timeout` puts itself and the command in a process group of their own,
+  // and signals the whole group. `exec`: the signal below reaches `timeout`.
+  final limited = seconds == null
+      ? cmd
+      : 'exec timeout -k ${_killAfter.inSeconds} $seconds '
+          'sh -c ${shellQuoteScript(cmd)} </dev/null';
+
+  // The login has its own time limit.
+  await sshClient.authenticated;
+
+  final output = BytesBuilder(copy: false);
+  final stopped = Completer<String>(); // the reason, for the last line
+  void stop(String reason) {
+    if (!stopped.isCompleted) stopped.complete(reason);
+  }
+
+  void add(Uint8List data) {
+    if (stopped.isCompleted) return;
+    final room = maxOutputBytes == null
+        ? data.length
+        : maxOutputBytes - output.length;
+    if (data.length <= room) {
+      output.add(data);
+    } else {
+      output.add(Uint8List.sublistView(data, 0, room));
+      stop('output cut at $maxOutputBytes bytes');
+    }
+  }
+
+  final clock = Stopwatch()..start();
+  final timer = seconds == null
+      ? null
+      : Timer(Duration(seconds: seconds) + _localGrace,
+          () => stop('stopped after $seconds s'));
+
+  SSHSession? session;
+  Future<int?> run() async {
+    final started = session = await sshClient.execute(limited);
+    await Future.wait(
+        [started.stdout.forEach(add), started.stderr.forEach(add)]);
+    await started.done;
+    return started.exitCode;
+  }
+
+  int? exitStatus;
+  try {
+    // An error of the command after a stop is not looked at.
+    await Future.any([
+      run().then((status) => exitStatus = status),
+      stopped.future,
+    ]);
+  } finally {
+    timer?.cancel();
+  }
+
+  if (stopped.isCompleted) {
+    exitStatus = null;
+    session?.kill(SSHSignal.TERM);
+  } else if (seconds != null &&
+      (exitStatus == 124 ||
+          // Killed, because it ignored the first signal.
+          (exitStatus == null || exitStatus == 137) &&
+              clock.elapsed.inSeconds >= seconds)) {
+    stop('stopped after $seconds s');
+  }
+
+  final text = utf8.decode(output.takeBytes(), allowMalformed: true);
+  if (!stopped.isCompleted) return SshCommandResult(text, exitStatus);
+  final lineBreak = text.isEmpty || text.endsWith('\n') ? '' : '\n';
+  return SshCommandResult(
+      '$text$lineBreak[nix-infra: ${await stopped.future}]\n', exitStatus);
+}
+
 /// Runs [cmd] on [node] over SSH and returns its output.
 ///
 /// The exit status is not reported: a command that fails returns its output
@@ -337,20 +434,26 @@ Future<List<String>> runOnNodes(Iterable<ClusterNode> nodes,
 /// matters. (There, a null exit status means that the command was killed by
 /// a signal or the server sent no status, which counts as a failure.)
 ///
-/// Identities, errors, [connectTimeout] and [port] are as in
+/// Identities, errors, the limits, [connectTimeout] and [port] are as in
 /// [runCommandOverSshWithStatus].
 Future<String> runCommandOverSsh(
         Directory workingDir, ClusterNode node, String cmd,
-        {Duration? connectTimeout, int port = 22}) async =>
+        {Duration? connectTimeout,
+        Duration? runTimeout,
+        int? maxOutputBytes,
+        int port = 22}) async =>
     (await runCommandOverSshWithStatus(workingDir, node, cmd,
-            connectTimeout: connectTimeout, port: port))
+            connectTimeout: connectTimeout,
+            runTimeout: runTimeout,
+            maxOutputBytes: maxOutputBytes,
+            port: port))
         .output;
 
 /// The form of [runCommandOverSsh]: runs a command on a node and returns its
 /// output. A test passes a function that records what would be sent.
 typedef RemoteCommandRunner = Future<String> Function(
     Directory workingDir, ClusterNode node, String cmd,
-    {Duration? connectTimeout});
+    {Duration? connectTimeout, Duration? runTimeout, int? maxOutputBytes});
 
 /// Runs [cmd] on [node] over SSH and returns its output and exit status.
 ///
@@ -366,9 +469,19 @@ typedef RemoteCommandRunner = Future<String> Function(
 /// and the login, each of them (the MCP tools pass `--ssh-timeout`), and
 /// each request to the ssh-agent. [port] is a seam for the tests against a
 /// local `sshd`; nix-infra always uses 22.
+///
+/// [runTimeout] bounds how long the command runs, in whole seconds, and
+/// [maxOutputBytes] how much of its output is read. The MCP tools pass both;
+/// without them there is no limit. A command that reached a limit does not
+/// throw: the last line of its output says so (`[nix-infra: stopped after
+/// 60 s]`, `[nix-infra: output cut at 1048576 bytes]`), and it counts as a
+/// failure. With [runTimeout] the command gets no input and is run by `sh`.
 Future<SshCommandResult> runCommandOverSshWithStatus(
     Directory workingDir, ClusterNode node, String cmd,
-    {Duration? connectTimeout, int port = 22}) async {
+    {Duration? connectTimeout,
+    Duration? runTimeout,
+    int? maxOutputBytes,
+    int port = 22}) async {
   SSHSocket? socket;
   SSHClient? sshClient;
 
@@ -392,8 +505,17 @@ Future<SshCommandResult> runCommandOverSshWithStatus(
       authTimeout: connectTimeout,
     );
 
-    final res = await runWithStatus(sshClient, cmd);
-    await closeSshQuietly(sshClient);
+    if (runTimeout == null && maxOutputBytes == null) {
+      final res = await runWithStatus(sshClient, cmd);
+      await closeSshQuietly(sshClient);
+      return res;
+    }
+
+    final res = await _runWithLimits(sshClient, cmd,
+        runTimeout: runTimeout, maxOutputBytes: maxOutputBytes);
+    // Not longer than this: the machine may not answer any more.
+    await closeSshQuietly(sshClient)
+        .timeout(_killAfter, onTimeout: socket.destroy);
     return res;
   } catch (e) {
     socket?.destroy();

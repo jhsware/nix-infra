@@ -93,6 +93,19 @@ String shellQuote(
 /// The shell command with the words [args], each of them quoted.
 String shellCommand(List<String> args) => args.map(shellQuote).join(' ');
 
+/// The shell script [script] as one word, for `sh -c <word>`.
+///
+/// Unlike [shellQuote] it accepts line breaks and tabs, which a script may
+/// have. Only for a text that is a script already: every value in it must
+/// have been quoted when the script was built.
+String shellQuoteScript(String script) {
+  if (script.contains('\x00')) {
+    throw const UnsafeValueException(
+        'shell script', 'it contains a null character');
+  }
+  return "'${script.replaceAll("'", r"'\''")}'";
+}
+
 /// Returns [value], or throws when a program could read it as an option:
 /// when it starts with `-`.
 String checkOperand(String value, String what) {

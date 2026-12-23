@@ -287,6 +287,7 @@ class _Sshd {
     required String sshd,
     required Iterable<String> authorizedKeys,
     String logLevel = 'DEBUG2',
+    String? commandPath,
   }) async {
     final hostKey = path.join(dir.path, 'host_ed25519');
     await SshTestEnv._run(sshKeygen, [
@@ -318,6 +319,7 @@ class _Sshd {
         'KbdInteractiveAuthentication no',
         'LogLevel $logLevel',
         'Subsystem sftp internal-sftp',
+        if (commandPath != null) 'SetEnv PATH=$commandPath',
         '',
       ].join('\n'),
     );
@@ -369,12 +371,14 @@ class SshdKeyFileTestEnv {
   String keyFile(String name) => path.join(dir.path, 'ssh', name);
 
   /// Makes the key files of [keys] in `<dir>/ssh/`, and starts `sshd` with
-  /// the public keys of [authorized] (all of [keys] when null).
+  /// the public keys of [authorized] (all of [keys] when null). A command
+  /// gets the PATH [commandPath], or the default PATH of `sshd` when null.
   ///
   /// Throws a [StateError] with the output of the tool when a step fails.
   static Future<SshdKeyFileTestEnv> start({
     List<String> keys = const ['test-key'],
     List<String>? authorized,
+    String? commandPath,
   }) async {
     final missing = missingSshTools(tools);
     if (missing.isNotEmpty) {
@@ -398,6 +402,7 @@ class SshdKeyFileTestEnv {
         dir,
         sshKeygen: sshKeygen,
         sshd: sshdTool,
+        commandPath: commandPath,
         // Not DEBUG2: at DEBUG2 the session process of sshd writes lines
         // such as "debug2: do_setup_env: set TMPDIR" into the stderr of the
         // command, which runCommandOverSsh returns with its stdout.

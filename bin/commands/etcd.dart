@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:dotenv/dotenv.dart';
-import 'package:nix_infra/escape.dart';
+import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -19,15 +19,7 @@ Future<Iterable<String>> runEtcdCtlCommand(
     Duration? runTimeout,
     int? maxOutputBytes,
     RemoteCommandRunner runRemote = runCommandOverSsh}) async {
-  final cert = '/root/certs/${node.name}-client-tls';
-  final cmdScript = [
-    'export ETCDCTL_DIAL_TIMEOUT=3s',
-    'export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem',
-    'export ETCDCTL_CERT=${shellQuote('$cert.cert.pem')}',
-    'export ETCDCTL_KEY=${shellQuote('$cert.key.pem')}',
-    'export ETCDCTL_API=3',
-    shellCommand(['etcdctl', ...args]),
-  ].join('\n');
+  final cmdScript = etcdctlCommand(node.name, args);
   final inp = await runRemote(workingDir, node, cmdScript,
       connectTimeout: connectTimeout,
       runTimeout: runTimeout,

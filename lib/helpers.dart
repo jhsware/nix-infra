@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:dotenv/dotenv.dart';
 import 'package:path/path.dart' as path;
 
 import 'package:ansi_escapes/ansi_escapes.dart';
 import 'package:nix_infra/escape.dart';
+import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/nix_comments.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -393,57 +395,152 @@ class AsciiProgressBar {
   }
 }
 
+const _overlaySubnetsPrefix = '/coreos.com/network/subnets';
+
+/// The command on the control node [etcdNode] that prints the subnets that
+/// Flannel gave to the nodes, for [parseOverlayIps].
+String overlaySubnetsCommand(ClusterNode etcdNode) =>
+    etcdctlCommand(etcdNode.name, [
+      etcdEndpointOption(etcdNode),
+      'get',
+      '--prefix',
+      _overlaySubnetsPrefix,
+    ]);
+
+/// The key of a subnet in etcd: `<prefix>/<address>-<prefix length>`.
+final _overlaySubnetKey = RegExp('^${RegExp.escape(_overlaySubnetsPrefix)}'
+    r'/([^/]+)-[0-9]{1,3}$');
+
+/// The overlay address of each node of [cluster], by node name, from
+/// [etcdOutput], what [overlaySubnetsCommand] printed: a line with the key
+/// and a line with the value (JSON with a `PublicIP`) for each subnet.
+///
+/// Every node that runs Flannel can probably write there, so nothing in the
+/// text is trusted. An entry whose address is not an IP address, whose value
+/// has another form, or whose `PublicIP` belongs to no node of [cluster] is
+/// skipped, and [warn] gets a message. Throws an [Exception] when a node has
+/// two different overlay addresses, or two nodes have the same: then it is
+/// not clear which entry is right.
+Map<String, String> parseOverlayIps(
+  String etcdOutput,
+  Iterable<ClusterNode> cluster, {
+  void Function(String message) warn = echo,
+}) {
+  final overlayIps = <String, String>{};
+  final nodeNames = <InternetAddress, String>{};
+
+  void skip(String line, String reason) => warn('WARNING! Skipped the entry '
+      '${quoteForMessage(line)} of the overlay network in etcd: $reason');
+
+  void addEntry(String key, String value) {
+    final keyMatch = _overlaySubnetKey.firstMatch(key);
+    if (keyMatch == null) {
+      return skip(key,
+          'the key is not $_overlaySubnetsPrefix/<address>-<prefix length>');
+    }
+    final InternetAddress overlayIp;
+    try {
+      overlayIp =
+          InternetAddress(checkIpAddress(keyMatch[1]!, 'overlay address'));
+    } on UnsafeValueException catch (e) {
+      return skip(key, 'the address in the key: ${e.reason}');
+    }
+
+    Object? json;
+    try {
+      json = jsonDecode(value);
+    } on FormatException {
+      // Reported below.
+    }
+    if (json case {'PublicIP': final String publicIp}) {
+      final address = InternetAddress.tryParse(publicIp);
+      final node = address == null
+          ? null
+          : cluster
+              .where((node) => InternetAddress.tryParse(node.ipAddr) == address)
+              .firstOrNull;
+      if (node == null) {
+        return skip(key,
+            'no node has its PublicIP ${quoteForMessage(publicIp)}');
+      }
+
+      final known = overlayIps[node.name];
+      if (known != null && InternetAddress(known) != overlayIp) {
+        throw Exception('The node ${quoteForMessage(node.name)} has two '
+            'overlay addresses in etcd: $known and ${overlayIp.address}. '
+            'Delete the entry below $_overlaySubnetsPrefix that is wrong.');
+      }
+      final owner = nodeNames[overlayIp];
+      if (owner != null && owner != node.name) {
+        throw Exception('The nodes ${quoteForMessage(owner)} and '
+            '${quoteForMessage(node.name)} have the same overlay address in '
+            'etcd: ${overlayIp.address}. Delete the entry below '
+            '$_overlaySubnetsPrefix that is wrong.');
+      }
+      overlayIps[node.name] = overlayIp.address;
+      nodeNames[overlayIp] = node.name;
+    } else {
+      skip(key, 'its value is not JSON with a PublicIP');
+    }
+  }
+
+  String? key;
+  for (final line in const LineSplitter().convert(etcdOutput)) {
+    if (line.isEmpty) continue;
+    if (line.startsWith('/')) {
+      if (key != null) skip(key, 'it has no value');
+      key = line;
+    } else if (key == null) {
+      skip(line, 'it has no key');
+    } else {
+      addEntry(key, line);
+      key = null;
+    }
+  }
+  if (key != null) skip(key, 'it has no value');
+  return overlayIps;
+}
+
+/// The overlay address of each node of [cluster], by node name, read from
+/// etcd on the control node `etcd001`. See [parseOverlayIps].
 Future<Map<String, String>> getOverlayMeshIps(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
 ) async {
-  final etcdNode = cluster.firstWhere((node) => node.name == 'etcd001');
+  final etcdNode = cluster.where((node) => node.name == 'etcd001').firstOrNull;
+  if (etcdNode == null) {
+    throw Exception('The cluster has no node "etcd001". The overlay '
+        'addresses of the nodes are read from etcd on that node.');
+  }
+  final command = overlaySubnetsCommand(etcdNode);
   final SSHSocket connection = await waitAndGetSshConnection(etcdNode);
   final SSHClient sshClient =
       await getSshClient(workingDir, etcdNode, connection);
-  final res = await sshClient.run('''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/${etcdNode.name}-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/${etcdNode.name}-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${etcdNode.ipAddr}:2379 get --prefix /coreos.com/network/subnets
-    ''', stdout: true, stderr: true);
-  await closeSshQuietly(sshClient);
-  final resStr = utf8.decode(res);
-
-  Map<String, String> overlayIps = {};
-  String subnet = '';
-  for (final line in resStr.split('\n')) {
-    if (line.isEmpty) {
-      continue;
-    }
-
-    if (line.startsWith('/')) {
-      subnet = line.split('/').last;
-      continue;
-    }
-
-    if (line.startsWith('{')) {
-      final json = jsonDecode(line);
-      final nodeName = cluster.firstWhere((node) {
-        return node.ipAddr == json['PublicIP'];
-      }).name;
-      // overlayIps[nodeName] = {
-      //   'subnet': subnet,
-      //   'overlayIp': subnet.split('-').first,
-      // };
-      overlayIps[nodeName] = subnet.split('-').first;
-    }
+  final SSHRunResult result;
+  try {
+    result = await sshClient.runWithResult(command);
+  } finally {
+    await closeSshQuietly(sshClient);
+  }
+  if (result.exitCode != 0) {
+    // etcdctl writes its log first, and the error on the last line.
+    final errors = utf8.decode(result.stderr, allowMalformed: true).trim();
+    echo('WARNING! Reading the overlay addresses from etcd failed on '
+        '${etcdNode.name}: ${quoteForMessage(errors.split('\n').last)}');
   }
 
+  final overlayIps = parseOverlayIps(
+      utf8.decode(result.stdout, allowMalformed: true), cluster);
   echo(overlayIps.toString());
   return overlayIps;
 }
 
-String multi(Iterable<String> lines) {
-  return lines.toList().join('\n');
-}
+/// [bytes] random bytes as hexadecimal characters.
+String randomHex(int bytes) => List.generate(
+        bytes, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+    .join();
+
+final _random = Random.secure();
 
 /// The configuration of one nix-infra invocation: the variables of
 /// [envFile] (when it exists) overlaid with the process environment.

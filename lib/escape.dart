@@ -33,7 +33,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-/// The longest value, JSON-encoded, that an [UnsafeValueException] shows.
+/// The longest value, JSON-encoded, that [quoteForMessage] shows.
 const _maxShownLength = 80;
 
 final _controlChar = RegExp(r'[\x00-\x1F\x7F]');
@@ -53,21 +53,22 @@ class UnsafeValueException implements Exception {
 
   @override
   String toString() {
-    final shown = value == null ? '' : ' ${_show(value!)}';
+    final shown = value == null ? '' : ' ${quoteForMessage(value!)}';
     return 'Unsafe value for $what$shown: $reason';
   }
+}
 
-  /// [value] JSON-encoded, so that it cannot send control characters to the
-  /// terminal, and cut at [_maxShownLength] characters.
-  static String _show(String value) {
-    final encoded = jsonEncode(value).replaceAllMapped(
-      RegExp(r'[\x7F-\x9F]'),
-      (m) => '\\u${m[0]!.codeUnitAt(0).toRadixString(16).padLeft(4, '0')}',
-    );
-    return encoded.length <= _maxShownLength
-        ? encoded
-        : '${encoded.substring(0, _maxShownLength)}...';
-  }
+/// [value] JSON-encoded for a message, so that it cannot send control
+/// characters to the terminal, and cut at 80 characters. Use it for text from
+/// outside, such as an entry in etcd.
+String quoteForMessage(String value) {
+  final encoded = jsonEncode(value).replaceAllMapped(
+    RegExp(r'[\x7F-\x9F]'),
+    (m) => '\\u${m[0]!.codeUnitAt(0).toRadixString(16).padLeft(4, '0')}',
+  );
+  return encoded.length <= _maxShownLength
+      ? encoded
+      : '${encoded.substring(0, _maxShownLength)}...';
 }
 
 /// Returns [value], or throws an [UnsafeValueException] when it holds a

@@ -113,19 +113,23 @@ This means application services are not directly reachable from the internet —
 
 ## SSH Key Management
 
-nix-infra generates RSA 2048-bit SSH key pairs for node authentication:
+`init` and `ssh-key create` make an Ed25519 key pair for the login to the machines:
 
 ```
-ssh-keygen -t rsa -b 2048 -C <email> -f ssh/<key-name>
+ssh-keygen -t ed25519 -N '' -C <email> -f ssh/<key-name>
 ```
 
 Key details:
 
-- Keys are stored in the project's `ssh/` directory
-- `init` and `ssh-key create` make RSA keys. An Ed25519 key of an `ssh-agent` works too
-- For Hetzner Cloud, public keys are registered with the cloud provider API
+- Keys are stored in the project's `ssh/` directory. A file that exists is never replaced
+- **The private key file is not encrypted.** nix-infra cannot use a key file with a passphrase, so whoever can read the file can log in to the machines. To keep the key out of a file, use an `ssh-agent` (see below)
+- RSA keys of older versions (2048 bits) keep working
+- For Hetzner Cloud, public keys are registered with the cloud provider API. When Hetzner has another key under the same name, `provision`, `ssh-key add` and `ssh-key remove` stop and show both fingerprints: a new server would trust that other key
 - For self-hosted servers, keys must be manually deployed
 - The keys of the machines are checked at every connection, see [Host Keys](#host-keys)
+- When other users of the computer can access a private key file or the key map, nix-infra prints a warning with the `chmod 600` to run, and goes on. The program `ssh`, which `provision`, `registry` and the deployment of secrets use, refuses such a private key file
+
+**Which keys a machine sees.** nix-infra offers a machine only the key that was chosen for it (see [SSH keys](./ARCHITECTURE.md#ssh-keys)): not the other keys of a running agent, and not the default keys in `~/.ssh`. The agent is never forwarded. One exception: the program `ssh` reads your `~/.ssh/config`, because machines behind a jump host need it, so an `IdentityFile` there for the same host may still be offered.
 
 ### Keys from an ssh-agent
 
@@ -145,7 +149,8 @@ With a key map (`SSH_KEY_MAP_PATH`, see [SSH keys](./ARCHITECTURE.md#ssh-keys)) 
 | A process of the same UNIX user can use the agent while it runs. | The socket is a file of that user. The key cannot be copied out, but it can be asked to sign. |
 | Whoever may use the key of a machine is root on it. | nix-infra logs in as root. The MCP tools allow less (see [MCP Server Safety](#mcp-server-safety)), but they do not protect the key from a process that can use the agent. Which machines a caller reaches is decided by the keys in its agent. |
 | The first connection to a machine is not checked. | The host key is recorded then, and checked afterwards (see [Host Keys](#host-keys)). An attacker in the network path at that moment cannot learn the key and cannot use the signature for another connection, but nix-infra would talk to the wrong machine and could send it files and secrets. |
-| A key file of the classic way is as readable as before. | Unchanged. |
+| A key map without a `default` does not limit a caller to the machines that it names. | Every other machine uses its key file, when there is one. Set a `default`, for example `{ "unavailable": "not in the key map" }`, to stop that. |
+| A key file is not encrypted, also when a key map is used. | Whoever can read the file can use the key. nix-infra warns when other users of the computer can access it. |
 | A file tool of an agent session of sysops can read the key map and learn the path of the socket. | sysops sets no deny rules for the file tools. The key map holds fingerprints only, and a file tool cannot connect to a socket. |
 
 Tested with the `ssh-agent` of OpenSSH and RSA 2048 and Ed25519 keys; RSA signs with `rsa-sha2-512`. A request to the agent waits at most 30 seconds in the CLI, and at most `--ssh-timeout` in the MCP servers. Certificates, hardware tokens and keys that ask for a confirmation (`ssh-add -c`) are not tested.
@@ -358,7 +363,6 @@ The following improvements are planned or under consideration:
 - **Virtual TPM support** — Use hardware-backed encryption when providers support it
 - **LoadCredentialEncrypted integration** — Complete the systemd credential pipeline so services use `LoadCredentialEncrypted=` directives
 - **MCP reads by descriptor** — Let `cat` and `tail` of `remote-command` check the file they have opened instead of its path, which closes the gap between the check and the read
-- **Ed25519 keys** — Let `init` and `ssh-key create` make Ed25519 keys instead of RSA 2048
 - **Host keys set at creation** — Give a new cloud server its host key when it is created, so that the first connection can be checked too
 
 ## Operational Security Recommendations
@@ -382,6 +386,8 @@ The project directory is the trust anchor. It contains SSH keys, CA keys, and en
 ### SSH Key Hygiene
 - Generate separate SSH key pairs for separate environments (production, staging)
 - Store SSH keys only in the project's `ssh/` directory, or keep them out of the project in an `ssh-agent` with a key map (see [Keys from an ssh-agent](#keys-from-an-ssh-agent))
+- Keep private key files and the key map at mode 600. git does not store that mode, so check it after a clone
+- Do not set an `IdentityFile` in `~/.ssh/config` for `Host *`: `ssh` may offer it to every machine
 - Never reuse SSH keys across unrelated projects
 
 ### Monitoring

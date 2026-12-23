@@ -21,9 +21,9 @@ All communication between the operator's workstation and managed nodes uses SSH.
 
 **SSH connections** are established using the [dartssh2](https://pub.dev/packages/dartssh2) library (4.5) and, for `provision`, `registry` and the deployment of secrets, the program `ssh`, with a key file or with a key of an `ssh-agent` (see [Keys from an ssh-agent](#keys-from-an-ssh-agent)). Both check the host key of the machine before the login (see [Host Keys](#host-keys)). All remote commands, file transfers (SFTP), and port forwarding use SSH tunnels. dartssh2 no longer offers SHA-1 key exchange, the `ssh-rsa` host key signature and CBC ciphers; an old SSH server that offers only these refuses the connection, and the error names the failed handshake (for example `No matching key exchange algorithm`).
 
-**WireGuard** encrypts the overlay network between nodes. The Flanneld overlay network uses WireGuard tunnels, so inter-node traffic (including etcd replication and service mesh communication) is encrypted in transit even on shared networks.
+**WireGuard** encrypts the overlay network between nodes. The Flanneld overlay network uses WireGuard tunnels, so the traffic between application services on different nodes is encrypted in transit even on shared networks. The traffic of etcd does not use the overlay.
 
-**TLS** secures etcd communication. Both client-to-server and peer-to-peer etcd traffic use mutual TLS with certificates issued by the project's own certificate authority.
+**TLS** secures etcd communication. Both client-to-server and peer-to-peer etcd traffic use mutual TLS with certificates issued by the project's own certificate authority. It is the only protection of etcd unless you limit its ports (see [etcd](#etcd)).
 
 ## Secrets at Rest
 
@@ -97,24 +97,45 @@ Root CA (4096-bit RSA, 20-year validity)
 
 ## Network Security
 
+The files of your project decide which ports are open and where a service listens. This section describes the templates [nix-infra-ha-cluster](https://github.com/jhsware/nix-infra-ha-cluster) and [nix-infra-machine](https://github.com/jhsware/nix-infra-machine) as they were on 2026-12-23. Your project may differ, so check your own files. The source of each statement is in the [analysis of the cluster PKI, etcd and the firewall](./analysis/2026-12-23-cluster-pki-and-etcd.md).
+
+### Open Ports
+
+The NixOS firewall is on in both templates. nix-infra itself makes no firewall at the cloud provider.
+
+| Machine | Open on the public address, for every source |
+|---|---|
+| all | TCP 22 (SSH, login with a key only) |
+| control nodes of a cluster | TCP 2379 and 2380 (etcd) |
+| ingress nodes of a cluster, and the example node of the machine template | TCP 80 and 443 (Nginx) |
+
+In a cluster, the ports of containers and of the registry are open on the overlay network only, so application services are not directly reachable from the internet. Traffic from outside passes through Nginx on an ingress node.
+
 ### Overlay Network
 
-In cluster mode, nodes communicate over an encrypted overlay network:
+In cluster mode, application services communicate over an encrypted overlay network:
 
 - **Flanneld** manages IP allocation and routing between nodes
 - **WireGuard** encrypts all overlay traffic
 - Each node gets a subnet from the overlay address space
-- Only the ingress layer (HAProxy on control nodes) is exposed on the public network
+- The control nodes are not part of it: they run only etcd
+- The registry on the overlay has no login and no TLS of its own. Whoever is on the overlay can replace an image in it
+
+### etcd
+
+etcd does **not** run on the overlay network, which itself depends on etcd. It listens on all addresses of the control nodes, and the nodes reach it on the main address, which is the public one on Hetzner.
+
+- **What protects it:** mutual TLS. Without a certificate of the project's certificate authority nobody gets in.
+- **What does not:** etcd has no users and no roles. The certificate and key of **any** node of the cluster give full control of etcd, and with it of the service routing and the overlay network, from every address that can reach port 2379.
+- **The keys on a control node:** the cluster template gives etcd its private keys as Nix paths, and Nix copies such files to `/nix/store`, where every user of that node can read them.
+
+**Limit the ports yourself:** TCP 2379 to the addresses of all nodes, and TCP 2380 to the control nodes, for example with a firewall in the Hetzner console. Such a firewall blocks everything that it does not allow, so allow TCP 22 as well. Change it when you add or destroy a node.
 
 ### Service Mesh
 
-The service mesh (etcd + confd + HAProxy) runs entirely on the overlay network:
-
-- etcd listens on overlay IPs, not public IPs
-- HAProxy load balancers bind to overlay addresses
-- confd watches etcd for service registration changes and reconfigures HAProxy
-
-This means application services are not directly reachable from the internet — traffic must pass through the ingress layer.
+- Each cluster node runs its own HAProxy, which listens on `127.0.0.1` only
+- confd reads the registered services from etcd and reconfigures HAProxy. It writes the values from etcd into the configuration without a check, so a node that can write to etcd can change it
+- HAProxy reaches the services of other nodes over the overlay network
 
 ## SSH Key Management
 
@@ -404,7 +425,7 @@ The project directory (containing CA keys, encrypted secrets, SSH keys) is not e
 There is no built-in mechanism for rotating secret values. To rotate a secret, store the new value with `nix-infra secrets store --overwrite` and redeploy. The files key itself can be changed with `nix-infra secrets migrate --new-key-env <VAR>` (see [SECRETS.md](./SECRETS.md#changing-the-files-key)).
 
 ### No Certificate Revocation
-`nix-infra cluster certs renew` gives a node a new key and new certificates (see the Cluster Guide, [Certificates](./CLUSTER.md#certificates)), but the old certificate stays valid until its own end date, up to 5 years. Whoever has its key can use it as long as they can reach etcd. This also holds for the certificate of a node that was destroyed. Keep the etcd ports closed for everyone but the nodes.
+`nix-infra cluster certs renew` gives a node a new key and new certificates (see the Cluster Guide, [Certificates](./CLUSTER.md#certificates)), but the old certificate stays valid until its own end date, up to 5 years. Whoever has its key can use it as long as they can reach etcd. This also holds for the certificate of a node that was destroyed. Keep the etcd ports closed for everyone but the nodes: the cluster template opens them to everyone (see [etcd](#etcd)).
 
 ### No Virtual TPM on Hetzner Cloud
 Hetzner Cloud does not provide virtual TPM, so `systemd-creds encrypt` falls back to machine-ID-based encryption rather than hardware-backed encryption. This means the encrypted secrets on a node are only as secure as the machine ID.
@@ -459,7 +480,7 @@ The project directory is the trust anchor. It contains SSH keys, CA keys, and en
 - Never reuse SSH keys across unrelated projects
 
 ### Monitoring
-- Monitor SSH login attempts on managed nodes via `journalctl -u sshd`
+- Monitor SSH login attempts on managed nodes via `journalctl -u sshd`. The project templates set `LogLevel = "ERROR"` for sshd, which leaves logins out of the log: set it to `INFO` in `configuration.nix` first
 - Set up alerts for unexpected configuration changes
 - Regularly review `systemctl` service status on nodes
 

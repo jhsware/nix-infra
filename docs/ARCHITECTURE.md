@@ -228,6 +228,15 @@ Config files use a placeholder syntax `[%%key%%]` that gets replaced at deploy t
 
 The substitution is performed by the `substitute()` function in `lib/helpers.dart`. When a `[%%secrets/...%%]` placeholder is encountered, the secret name is added to a list of expected secrets that the deployment pipeline then provisions on the target node. In the `.nix` files that nix-infra sends, placeholders in Nix comments (`#` and `/* */`, found by `lib/nix_comments.dart`) are left as they are and are not taken for secrets.
 
+**Escaping.** In a `.nix` file, a value is escaped for the place where the placeholder stands (`lib/escape.dart`, `lib/nix_comments.dart`):
+
+- In a `"..."` or a `''...''` string, Nix reads exactly the value, also when it holds quotes or `${`.
+- In code, such as `./nodes/[%%nodeName%%].nix`, only a value of letters, digits and `._/+:=@-` without a `..` path part is accepted. Put the placeholder in a string to allow other values.
+- `[%%etcdCluster%%]` and `[%%nix-store.trusted-public-keys%%]` are Nix code that nix-infra builds. They can stand in code only.
+- A value with a control character (such as a line break) is refused everywhere.
+
+A value that cannot be used stops the command with an error that names the placeholder and the file: `Unsafe value for [%%nodeName%%] in <file> "<value>": ...`. In text that is not Nix (secret values, `--env-vars`), a value is inserted unchanged.
+
 ### Facts read on the node
 
 `fleet init-machine` and `update`, `cluster init-ctrl`, `update-ctrl`, `init-node` and `update-node`, and `upgrade-nixos` when it changes the release, read facts on each target node and render `configuration.nix` and `flake.nix` from them (`lib/node_facts.dart`). All target nodes are read before a configuration file is written to any of them, so a node with an unsupported machine type or an invalid marker (below) stops the command first.

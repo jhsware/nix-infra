@@ -26,7 +26,7 @@ The main gaps, in order of importance:
 2. **The machine at the other end of an SSH connection is never checked.** Secrets, TLS private keys and configuration go to whichever host answers at the node's address (F-02). `docs/SECURITY.md` says so, but its mitigation ("trusted networks") does not hold for Hetzner nodes, which are reached on public addresses.
 3. **Provisioning runs an unpinned script as root.** The install fetches `nixos-infect` from a branch on GitHub and pipes it into `bash`, with no hash or commit pin (F-03).
 4. **`action` prints its environment variables on every run**, also without `--debug`, against the comment in the code that warns about it (F-04).
-5. **The PKI has no lifecycle, and etcd is reached on the node's main address.** No renewal, no revocation, node keys unencrypted for five years, no etcd access control in this repository; and what one node writes to etcd is copied into the configuration of others (F-07, F-08, F-09).
+5. **The PKI has no lifecycle, and etcd is open to the internet with the cluster template.** No renewal, no revocation, node keys unencrypted for five years, and no access control in etcd: the key of one node gives full control of it. What one node writes to etcd is copied into the configuration of others (F-07, F-08, F-09).
 
 §9 lists all findings, §10 the suggested actions.
 
@@ -34,7 +34,7 @@ The main gaps, in order of importance:
 
 **In scope:** this repository: the CLI (`bin/nix_infra.dart`, `bin/commands/`), the library (`lib/`), the three MCP servers (`bin/nix_infra_*_mcp.dart`, `bin/mcp_server/`), the build scripts and the documentation.
 
-**Out of scope, and why it matters:** the NixOS files that a project supplies (`configuration.nix`, `flake.nix`, `node_types/`, `modules/`, `app_modules/`) are not here. They come from the templates `nix-infra-machine` and `nix-infra-ha-cluster`. The policy of `sshd`, the firewall, the listen addresses and authentication of etcd, Flannel and WireGuard, the container registry and HAProxy are all decided there. Where this note says "decided by the templates", the property was not checked. Also out of scope: the `nixos-infect` script, sysops (which fills agents and writes key maps), and the sources of the Dart packages.
+**Out of scope, and why it matters:** the NixOS files that a project supplies (`configuration.nix`, `flake.nix`, `node_types/`, `modules/`, `app_modules/`) are not here. They come from the templates `nix-infra-machine` and `nix-infra-ha-cluster`. The policy of `sshd`, the firewall, the listen addresses and authentication of etcd, Flannel and WireGuard, the container registry and HAProxy are all decided there. Where this note says "decided by the templates", the property was not checked here; the [follow-up of 2026-12-23](./2026-12-23-cluster-pki-and-etcd.md) read the templates. Also out of scope: the `nixos-infect` script, sysops (which fills agents and writes key maps), and the sources of the Dart packages.
 
 §12 lists what could not be verified.
 
@@ -238,8 +238,8 @@ Gaps:
 
 - **No revocation and no renewal.** No `openssl ca -revoke` or CRL is produced; the `cert` command is a stub that is not registered. `destroy` does not revoke the certificate of the node.
 - **Existing files are reused by node name** (`:283, 308`). A node that is created again under the same name with a new address keeps its old key and a certificate with the old address.
-- **No access control in etcd is set by this repository.** `auth enable`, `user add` and `role add` appear only in the deny list of the MCP parser. Unless a template enables it, the client certificate of any node can read and write all of etcd (*inferred*).
-- **Client and peer certificates come from one CA and both carry `serverAuth` and `clientAuth`** (`lib/templates/open_ssl_cnf_inter_orig.dart:117, 128`). Unless the etcd module restricts peers by name, the client certificate of a worker could pass as a peer (*inferred*).
+- **No access control in etcd is set by this repository.** `auth enable`, `user add` and `role add` appear only in the deny list of the MCP parser. The cluster template sets none either, so the client certificate of any node can read and write all of etcd.
+- **Client and peer certificates come from one CA and both carry `serverAuth` and `clientAuth`** (`lib/templates/open_ssl_cnf_inter_orig.dart:117, 128`). The cluster template does not restrict peers by name, so the client certificate of a worker could pass as a peer (*inferred*).
 - The CLI reaches etcd by running `etcdctl` on a node over SSH with the node's own certificate (`bin/commands/etcd.dart:14-30`); the text after `etcd ctl --` is not quoted.
 
 ### 7.6 Network
@@ -247,11 +247,11 @@ Gaps:
 What this repository does:
 
 - Hetzner servers are created with a public IPv4 address and **no `firewalls` field** (`lib/providers/hcloud.dart:184-193`), from an Ubuntu 22.04 image. Until NixOS is installed and configured, exposure is that of the stock image.
-- **etcd is reached on the node's main address everywhere**: the member list in the node configuration (`lib/cluster_node.dart:233-236`, `lib/control_node.dart:42-45`), the client endpoint (`lib/cluster_node.dart:493`, `lib/helpers.dart:272`), and the address in the certificate (`lib/certificates.dart:297`). On Hetzner that is the public address. No overlay address is used for etcd anywhere; the overlay addresses are themselves read from etcd, so etcd cannot sit on the overlay only. `docs/SECURITY.md:104-106` ("etcd listens on overlay IPs, not public IPs") is therefore wrong about the address. Whether port 2379 can be reached from outside depends on the firewall of the template (F-08).
+- **etcd is reached on the node's main address everywhere**: the member list in the node configuration (`lib/cluster_node.dart:233-236`, `lib/control_node.dart:42-45`), the client endpoint (`lib/cluster_node.dart:493`, `lib/helpers.dart:272`), and the address in the certificate (`lib/certificates.dart:297`). On Hetzner that is the public address. No overlay address is used for etcd anywhere; the overlay addresses are themselves read from etcd, so etcd cannot sit on the overlay only. `docs/SECURITY.md:104-106` ("etcd listens on overlay IPs, not public IPs") is therefore wrong about the address. The cluster template opens the ports 2379 and 2380 for every source (F-08).
 - Flannel and WireGuard: no key material is made or handled here. nix-infra only reads the subnets from etcd (`lib/helpers.dart:258-304`, which also fixes the node name `etcd001`). Flannel keeps its configuration in etcd, so write access to etcd also touches the overlay (*inferred*).
 - The registry: an image is loaded with `podman load` over SSH and pushed to `<overlay address>:5000` (`lib/docker_registry.dart:33-58`). No login, no TLS option and no signature appear; `:latest` is overwritten at each publish.
 
-Everything else (the firewall, which ports are open, HAProxy, the ingress) is decided by the templates.
+Everything else (the firewall, which ports are open, HAProxy, the ingress) is decided by the templates. The [follow-up of 2026-12-23](./2026-12-23-cluster-pki-and-etcd.md) §2 describes what they set.
 
 ### 7.7 Provisioning and the integrity of configuration
 
@@ -354,9 +354,9 @@ That matters because the caller is an AI agent that reads text from the machines
 | # | Scenario | What stands in the way today | What is left |
 |---|---|---|---|
 | T1 | The workstation is stolen or taken over | Disk encryption of the operator. v2 secrets need `SECRETS_PASS`; CA keys need their passwords. In agent mode no SSH key is on disk for nix-infra | With `.env` in the project folder the attacker has everything. SSH key files have no passphrase |
-| T2 | The project folder leaks (a public repository, a backup, a shared drive) | `secrets/` is ignored in the templates (`docs/SECURITY.md:42`, not checked). v2 files are safe when the key is strong and elsewhere. CA keys are encrypted, as strong as their password | SSH key files give root. Node TLS keys are not encrypted. Legacy base64 secrets are readable. A committed `.env` gives the rest |
+| T2 | The project folder leaks (a public repository, a backup, a shared drive) | `secrets/`, `ssh/`, `ca/` and `.env` are ignored in the templates, but not an env file with another name. v2 files are safe when the key is strong and elsewhere. CA keys are encrypted, as strong as their password | SSH key files give root. Node TLS keys are not encrypted. Legacy base64 secrets are readable. A committed `.env` gives the rest |
 | T3 | An attacker in the network path between workstation and node | The client key cannot be learned and the signature cannot be replayed | No host key check: the attacker can stand in for the node and receive secret values, TLS keys and configuration (F-02) |
-| T4 | One node is taken over | It holds no operator key and no CA key. Its secrets are bound to it | It can decrypt its own secrets. Its etcd certificate can probably read and write all of etcd, and with it service routing and the overlay configuration (F-07). What it writes under the Flannel subnets is copied unescaped into the configuration of other nodes at the next deployment (F-09) |
+| T4 | One node is taken over | It holds no operator key and no CA key. Its secrets are bound to it | It can decrypt its own secrets. With the cluster template its etcd certificate can read and write all of etcd and administer it, and with it service routing and the overlay configuration (F-07). What it writes under the Flannel subnets is copied unescaped into the configuration of other nodes at the next deployment (F-09) |
 | T5 | An AI agent on an MCP server is steered by text it reads, or its host is misused | Only the keys of the session, and the approval prompts of the MCP host | Root on every machine the session reaches; decrypted secrets; the TLS keys in `ca/` by `file-upload` (F-01, F-05, F-06) |
 | T6 | A dependency that runs as root is changed upstream | HTTPS. Nix checks the signatures of its binary cache | `nixos-infect` from a branch (F-03). pub.dev packages inside the caret ranges at the next lockfile update |
 | T7 | A secret ends up in a log or on screen | Deployment uses stdin. Error texts carry no value | `action` prints `--env-vars` (F-04). `--secret=` on the command line, the visible prompt (F-10) |
@@ -377,8 +377,8 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 | F-04 | `action` prints its environment variables and command on every run | Medium | No | `lib/ssh.dart:429-442`; `lib/helpers.dart:30-32` |
 | F-05 | `file-upload` does not refuse `ca/` (unencrypted node TLS keys) and accepts any remote path | Medium | No | `bin/mcp_server/utils/project_path.dart:29`; `bin/mcp_server/file_upload.dart:50, 95-96` |
 | F-06 | `configuration-files` compares paths by string prefix, follows symbolic links when it reads, and passes the search pattern to `grep` as a plain argument | Low | No | `bin/mcp_server/filesystem.dart:268-278, 428-440` |
-| F-07 | PKI without lifecycle: no revocation, no renewal, unencrypted node keys valid five years, files reused by node name, no etcd access control in this repository, one CA and the same key usages for client and peer certificates | Medium | Partly, `SECURITY.md:200` | `lib/certificates.dart:283-311`; `lib/templates/open_ssl_cnf_inter_orig.dart:117, 128` |
-| F-08 | etcd is reached on the node's main address (public on Hetzner) at every site, and servers are created without a cloud firewall. `SECURITY.md:104-106` says otherwise. Whether the port is open depends on the templates and was not checked | Medium, to be confirmed | No | `lib/cluster_node.dart:233-236, 493`; `lib/helpers.dart:272`; `lib/control_node.dart:42-45`; `lib/providers/hcloud.dart:184-193` |
+| F-07 | PKI without lifecycle: no revocation, no renewal, unencrypted node keys valid five years, files reused by node name, one CA and the same key usages for client and peer certificates. **Confirmed on 2026-12-23, and raised from Medium:** the cluster template sets up no users or roles in etcd either, so the client key of any one node gives full control of etcd, from any address that can reach it. (Renewal and the check of reused files were added after this note, on the branch `feat/security-actions`) | High | Partly, `SECURITY.md:200` | `lib/certificates.dart:283-311`; `lib/templates/open_ssl_cnf_inter_orig.dart:117, 128`; [follow-up](./2026-12-23-cluster-pki-and-etcd.md) §2.1, §3.1 |
+| F-08 | etcd is reached on the node's main address (public on Hetzner) at every site, and servers are created without a cloud firewall. `SECURITY.md:104-106` says otherwise. **Confirmed on 2026-12-23:** the cluster template lets etcd listen on all addresses and opens 2379 and 2380 for every source. Only mutual TLS protects them, so a caller still needs the key of a node | Medium | No | `lib/cluster_node.dart:233-236, 493`; `lib/helpers.dart:272`; `lib/control_node.dart:42-45`; `lib/providers/hcloud.dart:184-193`; template `modules/etcd.nix:25, 48, 51` ([follow-up](./2026-12-23-cluster-pki-and-etcd.md) §2.1) |
 | F-09 | Values go unquoted and unescaped into root shell strings and `.nix` files. Most come from the operator; the overlay address comes from etcd, where nodes can write, and is not checked to be an address | Medium | No | table in §7.7; `lib/helpers.dart:285, 291, 298` |
 | F-10 | The password prompt shows what is typed; `secrets store --secret=` puts the value on the command line | Medium | No | `bin/commands/utils.dart:35-50`; `bin/commands/secrets.dart:230` |
 | F-11 | The `ssh` program is not held to the one key: no `IdentitiesOnly=yes` in key-file mode, and the operator's `~/.ssh/config` applies in both modes | Low | No | `lib/ssh_identity.dart:123-138` |
@@ -391,6 +391,8 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 | F-18 | Releases: no checksum or signature documented for the Linux binaries; the macOS binaries carry `allow-unsigned-executable-memory`; `build.sh` does not check for a clean, tagged tree | Low | No | `build.sh`; `RELEASING.md`; `bin/entitlements.plist` |
 | F-19 | Several security statements in the pages are out of date or contradict the code | Low | — | §11 |
 | F-20 | A remote command of an MCP tool has no time limit and no cap on its output; `journalctl --follow` and `etcd watch` do not end | Low | No | `lib/ssh.dart:290` |
+| F-21 | The cluster template gives etcd its private keys as Nix paths, so Nix copies them to `/nix/store`, where every user and process of the control node can read them (read in the source, not seen on a node). Added on 2026-12-23 | Medium | `CLUSTER.md`, "When the Key of a Node May Have Leaked" | [follow-up](./2026-12-23-cluster-pki-and-etcd.md) §3.2 |
+| F-22 | The registry of the cluster template has no login and no TLS on the overlay, and allows deleting. Every machine on the overlay can replace an image that other nodes run as root. Added on 2026-12-23 | Medium | No | [follow-up](./2026-12-23-cluster-pki-and-etcd.md) §2.1, §3.1 |
 
 ## 10. Suggested actions
 
@@ -422,8 +424,8 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 
 **Later**
 
-11. **PKI and etcd (F-07, F-08):** read the templates for the firewall and the authentication of etcd, and correct `docs/SECURITY.md:104-106`; add a way to renew and to reissue a node certificate; decide on revocation (a CRL, or short-lived certificates with renewal); consider separate usages or CAs for client and peer certificates, and access control in etcd so that a worker cannot write the keys of others.
-12. **Review the templates** for the `sshd` policy, the firewall, the registry (authentication, TLS) and a committed `flake.lock`, and write the result into `docs/SECURITY.md`.
+11. **PKI, etcd and the firewall (F-07, F-08, F-21):** choose between the options in the [follow-up of 2026-12-23](./2026-12-23-cluster-pki-and-etcd.md), which read the templates: a firewall, a list of allowed etcd peers, etcd roles, and revocation. Take the private keys of etcd out of the Nix store. Until then, limit port 2379 to the nodes and port 2380 to the control nodes by hand.
+12. **The templates (F-22 and `flake.lock`):** give the registry a login and TLS, or limit who can push to it; commit a `flake.lock` and send it to the nodes, so that all nodes build the same packages.
 13. **Releases (F-18):** publish SHA-256 sums with each release and sign the Linux binaries; review `release-linux.yml` for pinned actions and minimal permissions.
 14. **A record of use (F-16):** let the MCP servers write one line per tool call (tool, target, time, no arguments that may hold secrets) to stderr or a file.
 15. **Confirmations (F-17):** name the nodes in the question of `destroy`, or ask for the name to be typed; ask before `provision` reinstalls an existing machine and before `ssh-key remove`.
@@ -462,8 +464,8 @@ Severity: **High** breaks a boundary that the design or the pages rely on, or gi
 ## 12. Not verified
 
 - **Nothing was run.** The MCP findings (F-01, F-05, F-06) follow from the code; none was tried against a machine or a running server. F-01 for `remote-command` rests on plain reading of the check and the call. The cases that depend on how a shell or `getopt` reads the text (a hidden `;` between quotes, an abbreviated option, the `grep` pattern) are marked *inferred*.
-- **F-09, the path from etcd into configuration:** the data flow is read from the code. That every node can write the Flannel keys, and what a crafted key would do in practice, was not tried.
-- **The templates** (`nix-infra-machine`, `nix-infra-ha-cluster`): the `sshd` policy, the firewall, the authentication of etcd, Flannel and WireGuard, the registry, whether `flake.lock` is committed, whether `secrets/` is ignored. F-08 and parts of F-07 depend on them.
+- **F-09, the path from etcd into configuration:** the data flow is read from the code, and the template gives every node full rights in etcd (F-07). What a crafted key would do in practice was not tried.
+- **The templates** (`nix-infra-machine`, `nix-infra-ha-cluster`) were read on 2026-12-23, after this note was written. The [follow-up](./2026-12-23-cluster-pki-and-etcd.md) has the state of `sshd`, the firewall, etcd, Flannel, the registry, `flake.lock` and `.gitignore`, and says which parts were not read. A project made from a template can differ from it.
 - **Three paths that the reading tool refused**: `.gitignore`, `.env.in` and `.github/` (the workflow `release-linux.yml`). So it is not known here whether `pubspec.lock` and the binaries under `bin/` are tracked, what the workflow pins, and which secrets it uses.
 - **Package sources**: dartssh2 (that a client without a host key callback accepts any key is taken from `docs/design/ssh_agent_keys.md:32` and from the tests that log in to a new host key; what the callback receives was not read), `mcp_dart` (what it sends for an uncaught exception), `process_run`, `http`.
 - **The node side**: the modes that `systemd-creds` writes, the key it chooses without a TPM, what `etcdctl watch` does with a command after `--`, the key derivation of OpenSSL for an encrypted CA key.

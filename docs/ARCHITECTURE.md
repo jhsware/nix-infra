@@ -131,11 +131,11 @@ With a key map, `SSH_KEY` is optional for the commands that only connect (`cmd`,
 
 ### Remote commands and exit codes
 
-A command that runs something on the nodes exits with code 1 when the remote command fails on any node. It still runs on every target and prints the output of every node first. A missing exit status (the remote command was killed by a signal, or the server sent none) counts as a failure. The rule is implemented in `lib/ssh.dart`:
+A command that runs something on the nodes exits with code 1 when the remote command fails on any node. It still runs on every target and prints the output of every node first; only `upgrade-nixos` takes one node at a time and stops at the first failure (`lib/nixos_upgrade.dart`). A missing exit status (the remote command was killed by a signal, or the server sent none) counts as a failure. The rule is implemented in `lib/ssh.dart`:
 
 | Function | On a failed remote command | Used by |
 |---|---|---|
-| `runCommandOverSshWithStatus`, `runActionScriptOverSsh` | return the output and the exit status (`SshCommandResult`) | through `runOnNodes`: `nixosRebuild` (the deploy commands), `cmd`, `gc`, `rollback`, `action`; directly: `action --save-as-secret`, which then saves nothing |
+| `runCommandOverSshWithStatus`, `runActionScriptOverSsh` | return the output and the exit status (`SshCommandResult`) | through `runOnNodes`: `nixosRebuild` (the deploy commands), `cmd`, `gc`, `rollback`, `action`; directly: `upgrade-nixos`, and `action --save-as-secret`, which then saves nothing |
 | `runOnNodes` | runs on all nodes in parallel, prints each output, and returns the nodes that failed as `<name> (exit <n>)` | the commands above |
 | `runOrThrow` | throws an error that names the step, the node, the exit status and the output | the netrc bootstrap, the registration with etcd |
 | `runCommandOverSsh` | returns the output only; the exit status is not reported | the MCP tools and `etcd`, which show the output also when the status is not 0 (`systemctl status` exits 3 for a stopped service) |
@@ -223,13 +223,13 @@ The substitution is performed by the `substitute()` function in `lib/helpers.dar
 
 ### Facts read on the node
 
-`fleet init-machine` and `update`, and `cluster init-ctrl`, `update-ctrl`, `init-node` and `update-node`, read facts on each target node and render `configuration.nix` and `flake.nix` from them (`lib/node_facts.dart`). All target nodes are read before a configuration file is written to any of them, so a node with an unsupported machine type or an invalid marker (below) stops the command first.
+`fleet init-machine` and `update`, `cluster init-ctrl`, `update-ctrl`, `init-node` and `update-node`, and `upgrade-nixos` when it changes the release, read facts on each target node and render `configuration.nix` and `flake.nix` from them (`lib/node_facts.dart`). All target nodes are read before a configuration file is written to any of them, so a node with an unsupported machine type or an invalid marker (below) stops the command first.
 
 **`[%%hwArch%%]`** is the Nix `system` of the node, from `uname -m`: `x86_64` gives `x86_64-linux`, `aarch64` and `arm64` give `aarch64-linux`. Any other machine type is an error. The `flake.nix` of the templates also names `apps.x86_64-linux.secrix`; that is fixed text of the template, which nix-infra does not change.
 
 **`[%%stateVersion%%]`** is the content of the marker file `/var/lib/nix-infra/state-version` on the node. NixOS expects `system.stateVersion` to stay at the release the machine was first installed with, because stateful services (such as PostgreSQL) choose their defaults from it.
 
-- **When the marker is written:** once, at the first deploy with a nix-infra version that has this feature, with the release the node runs at that moment (`nixos-version`). On a new node that is the installed release. On an existing node it is the release it runs then, not the one it was first installed with. nix-infra never changes an existing marker, also not when the node is upgraded. (`provision` runs before there is a marker, and uses the release it installs.)
+- **When the marker is written:** once, at the first deploy or `upgrade-nixos` with a nix-infra version that has this feature, with the release the node runs at that moment (`nixos-version`). On a new node that is the installed release. On an existing node it is the release it runs then, not the one it was first installed with. nix-infra never changes an existing marker, also not when the node is upgraded. (`provision` runs before there is a marker, and uses the release it installs.)
 - **Setting it by hand:** when the services of a node still use the data layout of an older release, write that release on the node before the next deploy: `mkdir -p /var/lib/nix-infra && echo 25.11 > /var/lib/nix-infra/state-version`. A marker that does not hold a release such as `25.11` stops the deploy with an error that names the file.
 - **Using it in a template:** a template opts in with
 

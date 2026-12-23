@@ -162,12 +162,46 @@ Destroys cloud-provisioned machines. Only works with providers that support serv
 ### Upgrade NixOS
 
 ```bash
+# Update the packages within the release each node runs
+nix-infra fleet upgrade-nixos --target "web-1 web-2"
+
+# Change to another release
 nix-infra fleet upgrade-nixos \
-  --target "web-1" \
-  --nixos-version 25.05
+  --target "web-1 web-2" \
+  --nixos-version 26.05
 ```
 
-Performs a NixOS version upgrade. For major version changes (e.g., 24.11 → 25.05), this updates the nix channel, deploys the new configuration, and rebuilds. For minor updates within the same channel, it updates packages and rebuilds.
+`fleet upgrade-nixos` and `cluster upgrade-nixos` are the same command.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `--target` | Yes | Space-separated list of target nodes, upgraded in this order |
+| `--nixos-version` | No | The release to change to, such as `26.05`. Without it, each node keeps the release it runs |
+| `--allow-downgrade` | No | Allow a release older than the one a node runs |
+| `--force` | No | Change the release also when `configuration.nix` or `flake.nix` on a node differs from the project |
+| `--batch` | No | Print the plan and continue without asking |
+
+**The plan.** The command first reads the release of every target and prints what it will do, then asks for confirmation:
+
+```
+- Upgrade plan:
+-   web-1: 25.11 -> 26.05 (major upgrade)
+-   web-2: 26.05 (update packages within 26.05)
+```
+
+When a node runs a newer release than `--nixos-version`, the command stops with exit code 1 before any node is changed, unless `--allow-downgrade` is given.
+
+**One node at a time.** The nodes are upgraded in the order of `--target`. The command stops at the first failure, prints which nodes were upgraded, which one failed (with the step and its exit status) and which were not started, and exits with code 1 (see [Exit Codes](#exit-codes)).
+
+**Within a release**, the command updates the `nixpkgs` input in `/etc/nixos/flake.lock` on the node (`nix flake update nixpkgs`; other inputs are not changed) and the channel, and rebuilds.
+
+**To another release**, it writes `configuration.nix` and `flake.nix` for the new release to the node, updates the channel and `/etc/nixos/flake.lock`, and rebuilds. It does not deploy node modules, `modules/` or apps, so run `fleet update` (in a cluster: `cluster update-node`) with the release the node runs first. When `configuration.nix` or `flake.nix` on a node is not what such a deploy writes, the command stops at that node before it changes it, unless `--force` is given.
+
+`system.stateVersion` does not change when the template uses `[%%stateVersion%%]`; the value on the node (`/var/lib/nix-infra/state-version`) is never changed by an upgrade. See [Facts read on the node](./ARCHITECTURE.md#facts-read-on-the-node) before the first major upgrade of a project whose template still has `system.stateVersion = nixVersion;`.
+
+**The check afterwards.** After the rebuild, the node must run the planned release and its state version file must be unchanged; otherwise the upgrade of the node counts as failed. Failed systemd units are listed as a warning, and `<node>: reboot needed to use the new kernel` is printed when the node still runs the old kernel. nix-infra does not reboot the node.
+
+**After a failure.** A failed upgrade is not undone. The new `flake.lock`, and for another release the new `configuration.nix` and `flake.nix`, stay in `/etc/nixos`, so the next rebuild of the node uses them. After a failed change of the release, either solve the problem and run the upgrade again with `--force`, or run `fleet update` with the old release to put the old files back.
 
 ### Rollback
 
@@ -286,10 +320,11 @@ A command that runs something on the nodes exits with code 1 when the remote com
 | Command | Fails when |
 |---------|------------|
 | `init-machine`, `update --rebuild`, `deploy-apps --rebuild` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on web-1 (exit 1)` |
+| `upgrade-nixos` | a node is refused, or a step or the check afterwards fails on a node: `Failed: web-1 (nixos-rebuild, exit 1)` |
 | `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: web-1 (exit 1), web-2 (exit 3)` |
 | `action --save-as-secret` | `action.sh` fails; nothing is saved |
 
-The command still runs on every target, and the output of every node is printed before the error. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback` and `action` exit with code 2 when no target exists.
+The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` is the exception: it takes one node at a time and stops at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
 
 ## MCP Integration
 

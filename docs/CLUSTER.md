@@ -222,12 +222,25 @@ For cloud-provisioned nodes, this unregisters the node from etcd and destroys th
 ### Upgrade NixOS
 
 ```bash
+# Update the packages within the release each node runs
+nix-infra cluster upgrade-nixos --target "worker-1 worker-2"
+
+# Change to another release
 nix-infra cluster upgrade-nixos \
-  --target "worker-1" \
-  --nixos-version 25.05
+  --target "worker-1 worker-2" \
+  --nixos-version 26.05
 ```
 
-Performs a NixOS version upgrade. For major version changes, this updates the nix channel and configuration before rebuilding.
+`cluster upgrade-nixos` and `fleet upgrade-nixos` are the same command:
+
+- It reads every target and prints a plan before any change. A `--nixos-version` older than the release a node runs is refused, unless `--allow-downgrade` is given.
+- It upgrades one node at a time, in the order of `--target`, and stops at the first failure with exit code 1 (see [Exit Codes](#exit-codes)). It does not check the health of the cluster between two nodes.
+- Without `--nixos-version`, it updates the packages within the release each node runs, through `/etc/nixos/flake.lock`.
+- Run `cluster update-node` (control nodes: `cluster update-ctrl`) with the release the node runs before you change the release. When `configuration.nix` or `flake.nix` on a node differs from the project, the command stops at that node, unless `--force` is given.
+- An upgrade never changes the state version file of a node.
+- Afterwards it checks the release of the node, warns about failed systemd units, and says when a reboot is needed for the new kernel.
+
+See the [Fleet Guide](./FLEET.md#upgrade-nixos) for the parameters, the steps, and what to do after a failure.
 
 ### Rollback
 
@@ -461,10 +474,11 @@ A command that runs something on the nodes exits with code 1 when the remote com
 |---------|------------|
 | `init-ctrl`, `init-node`, and with `--rebuild` `update-ctrl`, `update-node`, `deploy-apps` | `nixos-rebuild` fails: `ERROR: nixos-rebuild failed on worker-1 (exit 1)`. `init-node` and `update-node` then stop before the confd update, and `init-node` before the registration with etcd |
 | `init-node` | the registration with etcd fails |
+| `upgrade-nixos` | a node is refused, or a step or the check afterwards fails on a node: `Failed: worker-1 (nixos-rebuild, exit 1)` |
 | `cmd`, `gc`, `rollback`, `action` | the command, `nix-collect-garbage`, `nixos-rebuild` or `action.sh` fails: `ERROR! Command failed on: worker-1 (exit 1), worker-2 (exit 3)` |
 | `action --save-as-secret` | `action.sh` fails; nothing is saved |
 
-The command still runs on every target, and the output of every node is printed before the error. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback` and `action` exit with code 2 when no target exists.
+The command still runs on every target, and the output of every node is printed before the error. `upgrade-nixos` is the exception: it takes one node at a time and stops at the first failure. `(no exit status)` instead of `(exit <n>)` means that the remote command was killed by a signal. Exit code 1 is also used when a node cannot be reached. `cmd`, `gc`, `rollback`, `action` and `upgrade-nixos` exit with code 2 when no target exists.
 
 ## MCP Integration
 

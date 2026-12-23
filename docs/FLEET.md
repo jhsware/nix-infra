@@ -307,7 +307,7 @@ These options are available on all fleet subcommands:
 |--------|-------------|
 | `--working-dir`, `-d` | Working directory (default: `.`) |
 | `--ssh-key` | SSH key name (overrides `SSH_KEY` from `.env`) |
-| `--env` | Path to `.env` file (values from the environment win) |
+| `--env` | Path to the `.env` file, absolute or relative to the working directory; a given file must exist (default: `.env` in the working directory, which may be missing). Values from the environment win. See [Configuration and `.env`](./ARCHITECTURE.md#configuration-and-env) |
 | `--debug` | Enable verbose debug logging (also accepted as a global option before the command group) |
 | `--batch` | Run non-interactively (skip confirmation prompts) |
 

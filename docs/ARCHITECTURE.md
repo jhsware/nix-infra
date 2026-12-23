@@ -58,7 +58,7 @@ nix-infra
 Common options shared across command groups:
 
 - `--working-dir` / `-d` — Project directory (default: `.`)
-- `--env` — Path to `.env` file (values from the environment win; see [Configuration and `.env`](#configuration-and-env))
+- `--env` — Path to the `.env` file, absolute or relative to the working dir (`-d`); a given file must exist (default: `<working dir>/.env`, which may be missing). Values from the environment win; see [Configuration and `.env`](#configuration-and-env)
 - `--ssh-key` — SSH key name (overrides `SSH_KEY`; see [SSH keys](#ssh-keys) for `SSH_KEY_MAP_PATH`)
 - `--debug` — Verbose debug logging (global: `nix-infra --debug cluster ...`, or per command group)
 - `--batch` — Non-interactive mode (skips confirmations)
@@ -71,7 +71,14 @@ nix-infra reads its configuration (`SECRETS_PASS`, `SSH_KEY`, `SSH_KEY_MAP_PATH`
 - An empty variable in the process environment (`FOO=`) does not hide a `.env` value.
 - `$VAR` references inside `.env` are expanded by the dotenv parser, from earlier lines of the file first.
 
-Every command, the MCP servers, `init` and `cert` follow this rule. It is implemented once, in `envWithProcessPrecedence` / `loadEnv` in `lib/helpers.dart`. Before 0.18.0-beta, `.env` won over the environment. A wrapper script that sources `.env` before it calls nix-infra replaces exported values first; see [Wrapper scripts](./SECRETS.md#wrapper-scripts).
+Which file is read:
+
+- Without `--env`: `<working dir>/.env`. It may be missing; then only the process environment is used.
+- With `--env`: the given file. An absolute path is used as it is; a relative path is resolved against the working dir (`-d`), not against the current folder. The file must exist: otherwise the command stops with `ERROR: The --env file does not exist: <path>` and exit code 1, before it contacts a node or a cloud provider.
+
+`nix-infra-machine-mcp` and `nix-infra-cluster-mcp` take `--env=<path>` with the same rules; the working dir is their `--project-dir`, and a missing file stops the start with `ERROR! The --env file does not exist: <path>` on stderr and exit code 2. `nix-infra-dev-mcp` has no `--env` and reads the default file.
+
+Every command, the MCP servers, `init` and `cert` follow these rules. They are implemented once, in `envWithProcessPrecedence` / `loadEnv` in `lib/helpers.dart`. Before 0.18.0-beta, `.env` won over the environment. A wrapper script that sources `.env` before it calls nix-infra replaces exported values first; see [Wrapper scripts](./SECRETS.md#wrapper-scripts).
 
 ### SSH keys
 

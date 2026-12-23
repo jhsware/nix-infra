@@ -14,6 +14,9 @@ const hetznerApiHost = 'api.hetzner.cloud';
 // ignore: constant_identifier_names
 const BOOTSTRAP_OS = 'ubuntu-22.04';
 
+/// The largest page that the Hetzner API gives (`per_page`; its default is 25).
+const _maxPerPage = 50;
+
 class HetznerCloud implements InfrastructureProvider {
   String? _token;
   String? _sshKey;
@@ -51,6 +54,51 @@ class HetznerCloud implements InfrastructureProvider {
     return authHeaders;
   }
 
+  /// Every entry of the list endpoint [path] of the Hetzner API, read page by
+  /// page. [key] is the field of the response that holds the entries (such as
+  /// `servers`); [query] is sent with each request.
+  ///
+  /// `meta.pagination.next_page` of a response names the next page; it is null
+  /// on the last one. An HTTP status above 399 throws an Exception with the
+  /// message of the API. A next page that is not after the current one also
+  /// throws, so that a broken response neither loops forever nor gives an
+  /// incomplete list.
+  Future<List<dynamic>> _getAllPages(String path, String key,
+      {Map<String, String> query = const {}}) async {
+    final entries = <dynamic>[];
+    int? page = 1;
+    while (page != null) {
+      final url = Uri.https(hetznerApiHost, path,
+          {...query, 'page': '$page', 'per_page': '$_maxPerPage'});
+      final response = await _client.get(url, headers: _getHeaders());
+      if (response.statusCode > 399) {
+        throw Exception(_apiErrorMessage(response));
+      }
+
+      final body = jsonDecode(response.body);
+      entries.addAll(body[key]);
+
+      final int? nextPage = body['meta']?['pagination']?['next_page'];
+      if (nextPage != null && nextPage <= page) {
+        throw Exception('Unexpected response of the Hetzner Cloud API: page '
+            '$page of $path names page $nextPage as the next page.');
+      }
+      page = nextPage;
+    }
+    return entries;
+  }
+
+  /// The error message of the API in [response], or its status code and body
+  /// when the body is not an error object of the API.
+  String _apiErrorMessage(Response response) {
+    try {
+      return jsonDecode(response.body)['error']['message'] as String;
+    } catch (_) {
+      return 'Hetzner Cloud API: HTTP ${response.statusCode}: '
+          '${response.body}';
+    }
+  }
+
   @override
   String get providerName => 'Hetzner Cloud';
 
@@ -67,34 +115,13 @@ class HetznerCloud implements InfrastructureProvider {
   bool get supportsPlacementGroups => true;
 
   Future<Iterable<PlacementGroup>> getPlacementGroups() async {
-    int page = 1;
-    List<PlacementGroup> outp = [];
-    while (page > 0) {
-      final url = Uri.https(
-          hetznerApiHost, '/v1/placement_groups', {'page': page.toString()});
-      final response = await _client.get(url, headers: _getHeaders());
-      if (response.statusCode > 399) {
-        final body = JsonDecoder().convert(response.body);
-        throw Exception(body['error']['message']);
-      }
-
-      try {
-        final body = JsonDecoder().convert(response.body);
-        final tmp = body['placement_groups']
-            .map<PlacementGroup>((inp) => PlacementGroup(
-                DateTime.parse(inp['created']),
-                inp['id'],
-                inp['name'],
-                inp['type']))
-            .toList();
-        outp.addAll(tmp);
-        page = body['meta']['nextPage'] ?? 0;
-      } catch (e) {
-        // Do nothing
-      }
-    }
-
-    return outp;
+    final groups =
+        await _getAllPages('/v1/placement_groups', 'placement_groups');
+    return [
+      for (final group in groups)
+        PlacementGroup(DateTime.parse(group['created']), group['id'],
+            group['name'], group['type']),
+    ];
   }
 
   Future<PlacementGroup> createPlacementGroup(String name) async {
@@ -127,15 +154,7 @@ class HetznerCloud implements InfrastructureProvider {
 
   @override
   Future<Iterable<ClusterNode>> getServers({List<String>? only}) async {
-    final url = Uri.https(hetznerApiHost, '/v1/servers');
-    List servers = [];
-    int totalEntries = -1;
-    while (totalEntries == -1 || servers.length < totalEntries) {
-      final response = await _client.get(url, headers: _getHeaders());
-      final body = JsonDecoder().convert(response.body);
-      totalEntries = body['meta']['pagination']['total_entries'];
-      servers.addAll(body['servers']);
-    }
+    var servers = await _getAllPages('/v1/servers', 'servers');
 
     if (only != null) {
       // Check if any requested servers don't exist
@@ -289,28 +308,26 @@ class HetznerCloud implements InfrastructureProvider {
     }
   }
 
-  @override
-  Future<void> addSshKeyToCloudProvider(
-      Directory workingDir, String keyName) async {
-    final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
-    final response = await _client.get(
-      url,
-      headers: _getHeaders(),
-    );
-    dynamic body = {'ssh_keys': []};
-    try {
-      body = JsonDecoder().convert(response.body);
-    } catch (e) {
-      // Do nothing
-    }
-    final sshKey = body['ssh_keys']?.firstWhere(
+  /// The SSH key object named [keyName] of the Hetzner API
+  /// (`GET /v1/ssh_keys`), or null when there is none.
+  Future<dynamic> _findSshKey(String keyName) async {
+    final sshKeys = await _getAllPages('/v1/ssh_keys', 'ssh_keys',
+        query: {'name': keyName});
+    return sshKeys.firstWhere(
       (keyObj) => keyObj['name'] == keyName,
       orElse: () => null,
     );
+  }
+
+  @override
+  Future<void> addSshKeyToCloudProvider(
+      Directory workingDir, String keyName) async {
+    final sshKey = await _findSshKey(keyName);
 
     if (sshKey == null) {
       final pubKeyBody = await publicKeyForRegistration(workingDir, keyName);
 
+      final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
       final response = await _client.post(url,
           headers: _getHeaders(),
           body: jsonEncode({
@@ -344,24 +361,9 @@ class HetznerCloud implements InfrastructureProvider {
   @override
   Future<void> removeSshKeyFromCloudProvider(
       Directory workingDir, String keyName) async {
-    final url = Uri.https(hetznerApiHost, '/v1/ssh_keys');
-
-    final response = await _client.get(
-      url,
-      headers: _getHeaders(),
-    );
-    dynamic body = {'ssh_keys': []};
-    try {
-      body = JsonDecoder().convert(response.body);
-    } catch (e) {
-      // Do nothing
-    }
     // TODO: Should we check that we have a matching publickey so
     // we don't remove one by mistake?
-    final sshKey = body['ssh_keys']?.firstWhere(
-      (keyObj) => keyObj['name'] == keyName,
-      orElse: () => null,
-    );
+    final sshKey = await _findSshKey(keyName);
 
     if (sshKey != null) {
       final url = Uri.https(hetznerApiHost, '/v1/ssh_keys/${sshKey['id']}');
@@ -381,25 +383,9 @@ class HetznerCloud implements InfrastructureProvider {
   }
 
   Future<dynamic> getServerAction(ClusterNode node, String command) async {
-    final url = Uri.https(hetznerApiHost, '/v1/servers/${node.id}/actions');
-    final response = await _client.get(
-      url,
-      headers: _getHeaders(),
-    );
-
-    dynamic body = {'actions': []};
-    try {
-      body = JsonDecoder().convert(response.body);
-    } catch (e) {
-      // Do nothing
-    }
-
-    if (response.statusCode > 399) {
-      throw Exception(body['error']['message']);
-    }
-
-    return body['actions']
-        ?.firstWhere((action) => action['command'] == command);
+    final actions =
+        await _getAllPages('/v1/servers/${node.id}/actions', 'actions');
+    return actions.firstWhere((action) => action['command'] == command);
   }
 
   Future<int> getCpu(ClusterNode node, {bool debug = false}) async {

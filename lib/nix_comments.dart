@@ -2,17 +2,38 @@
 /// to [end] (exclusive).
 typedef NixComment = ({int start, int end});
 
-enum _Context { code, string, indentedString }
+/// What a place in a Nix source text is part of.
+enum NixContext {
+  /// An expression, at the top level or in an interpolation (`${...}`).
+  code,
+
+  /// A `"..."` string.
+  string,
+
+  /// A `''...''` string.
+  indentedString,
+
+  /// A `# ...` or `/* ... */` comment.
+  comment,
+}
+
+/// A piece of a Nix source text that is read as one: the characters from
+/// [start] (inclusive) to [end] (exclusive), and the context they are read
+/// in. Most tokens are one character; an escape such as `\"` or `''$`, `$$`
+/// and a whole comment are one token each. A quote or a `${` that starts
+/// something belongs to the context around it.
+typedef NixToken = ({NixContext context, int start, int end});
 
 /// A character that can be part of a Nix identifier (`a''` is one
 /// identifier, not `a` followed by a string).
 final _identifierChar = RegExp(r"[A-Za-z0-9_'\-]");
 
-/// The comments in the Nix source text [source], in order.
+/// The Nix source text [source] as tokens, in order and without gaps.
 ///
-/// nix-infra uses this to leave the `[%%...%%]` placeholders in comments
-/// alone. It is not a Nix parser: it follows only the parts of the Nix lexer
-/// that decide whether a `#` or `/*` starts a comment.
+/// nix-infra uses this to replace the `[%%...%%]` placeholders: to leave
+/// those in comments alone, and to escape a value for the place where it
+/// stands. It is not a Nix parser: it follows only the parts of the Nix lexer
+/// that decide where strings, interpolations and comments start and end.
 ///
 /// - `# ...` runs to the end of the line, `/* ... */` to the first `*/`
 ///   (Nix has no nested block comments).
@@ -25,15 +46,15 @@ final _identifierChar = RegExp(r"[A-Za-z0-9_'\-]");
 /// - `''` right after an identifier character is part of the identifier.
 ///
 /// An unterminated string or comment runs to the end of the text.
-List<NixComment> nixComments(String source) {
-  final comments = <NixComment>[];
+List<NixToken> nixTokens(String source) {
+  final tokens = <NixToken>[];
   // The open contexts, innermost last. The first entry is the top-level
   // code; a later code entry is the code of an interpolation.
-  final contexts = <_Context>[_Context.code];
+  final contexts = <NixContext>[NixContext.code];
   // For each entry of [contexts]: the `{` that are open in it.
   final openBraces = <int>[0];
 
-  void enter(_Context context) {
+  void enter(NixContext context) {
     contexts.add(context);
     openBraces.add(0);
   }
@@ -47,24 +68,24 @@ List<NixComment> nixComments(String source) {
   var i = 0;
   while (i < length) {
     final c = source[i];
-    switch (contexts.last) {
-      case _Context.code:
+    final start = i;
+    var context = contexts.last;
+    switch (context) {
+      case NixContext.code:
         if (c == '#') {
           final newline = source.indexOf('\n', i);
-          final end = newline == -1 ? length : newline;
-          comments.add((start: i, end: end));
-          i = end;
+          context = NixContext.comment;
+          i = newline == -1 ? length : newline;
         } else if (source.startsWith('/*', i)) {
           final commentEnd = source.indexOf('*/', i + 2);
-          final end = commentEnd == -1 ? length : commentEnd + 2;
-          comments.add((start: i, end: end));
-          i = end;
+          context = NixContext.comment;
+          i = commentEnd == -1 ? length : commentEnd + 2;
         } else if (c == '"') {
-          enter(_Context.string);
+          enter(NixContext.string);
           i++;
         } else if (source.startsWith("''", i) &&
             (i == 0 || !_identifierChar.hasMatch(source[i - 1]))) {
-          enter(_Context.indentedString);
+          enter(NixContext.indentedString);
           i += 2;
         } else if (c == '{') {
           openBraces[openBraces.length - 1]++;
@@ -79,11 +100,11 @@ List<NixComment> nixComments(String source) {
         } else {
           i++;
         }
-      case _Context.string:
+      case NixContext.string:
         if (c == r'\' || source.startsWith(r'$$', i)) {
           i += 2;
         } else if (source.startsWith(r'${', i)) {
-          enter(_Context.code);
+          enter(NixContext.code);
           i += 2;
         } else if (c == '"') {
           leave();
@@ -91,7 +112,7 @@ List<NixComment> nixComments(String source) {
         } else {
           i++;
         }
-      case _Context.indentedString:
+      case NixContext.indentedString:
         if (source.startsWith("'''", i) || source.startsWith(r"''$", i)) {
           i += 3;
         } else if (source.startsWith(r"''\", i)) {
@@ -102,15 +123,51 @@ List<NixComment> nixComments(String source) {
         } else if (source.startsWith(r'$$', i)) {
           i += 2;
         } else if (source.startsWith(r'${', i)) {
-          enter(_Context.code);
+          enter(NixContext.code);
           i += 2;
         } else {
           i++;
         }
+      case NixContext.comment:
+        // A comment is one token: it is never an open context.
+        throw StateError('unreachable');
+    }
+    // An escape at the end of an unterminated string may lack its character.
+    if (i > length) i = length;
+    tokens.add((context: context, start: start, end: i));
+  }
+  return tokens;
+}
+
+/// The index in [tokens] (see [nixTokens]) of the token that holds [offset].
+int nixTokenIndexAt(List<NixToken> tokens, int offset) {
+  RangeError.checkValueInInterval(
+      offset, 0, tokens.isEmpty ? -1 : tokens.last.end - 1, 'offset');
+  var low = 0;
+  var high = tokens.length - 1;
+  while (low < high) {
+    final middle = (low + high) ~/ 2;
+    if (tokens[middle].end <= offset) {
+      low = middle + 1;
+    } else {
+      high = middle;
     }
   }
-  return comments;
+  return low;
 }
+
+/// The context of the character at [offset] in the Nix source text [source].
+NixContext nixContextAt(String source, int offset) {
+  final tokens = nixTokens(source);
+  return tokens[nixTokenIndexAt(tokens, offset)].context;
+}
+
+/// The comments in the Nix source text [source], in order (see [nixTokens]).
+List<NixComment> nixComments(String source) => [
+      for (final token in nixTokens(source))
+        if (token.context == NixContext.comment)
+          (start: token.start, end: token.end),
+    ];
 
 /// True when [offset] is inside one of [comments].
 bool isInNixComment(List<NixComment> comments, int offset) =>

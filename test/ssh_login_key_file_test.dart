@@ -1,7 +1,8 @@
 // A login with a key file of the project against a local `sshd`, with
-// dartssh2 4.1 (docs/design/ssh_agent_keys.md §10, "Also with a key file, to
-// cover the upgrade"). The key files are made as `nix-infra init` makes
-// them; `sshd` runs as the current user on 127.0.0.1 and a free port.
+// dartssh2 and with the program `ssh` (docs/design/ssh_agent_keys.md §10):
+// RSA keys, as older versions of nix-infra made them, and an Ed25519 key that
+// nix-infra makes. `sshd` runs as the current user on 127.0.0.1 and a free
+// port.
 //
 // Skipped when `ssh-keygen` or `sshd` cannot be found.
 @TestOn('mac-os || linux')
@@ -13,6 +14,7 @@ import 'dart:io';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/ssh.dart';
+import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
@@ -61,6 +63,55 @@ void main() {
           'echo ok',
           port: env.port, connectTimeout: _timeout);
       expect(output.trim(), 'ok');
+    });
+
+    final ssh = findSshTool('ssh');
+
+    /// Logs in to [node] with the program `ssh`, with the options of
+    /// nix-infra, and runs `echo ok`.
+    Future<void> expectSshLogin(ClusterNode node) async {
+      final command = await sshCommand(env.dir, node);
+      // The user and the port of the test sshd, and no config of the
+      // developer.
+      final result = await Process.run(ssh!, [
+        '-F', '/dev/null', '-o', 'User=${env.user}', '-p', '${env.port}', //
+        '-o', 'BatchMode=yes', '-o', 'UserKnownHostsFile=/dev/null',
+        ...command.arguments, 'echo ok',
+      ]);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect('${result.stdout}'.trim(), 'ok');
+    }
+
+    test('ssh logs in with a key path with blanks, quotes and \$', () async {
+      final key = File(path.join(env.dir.path, r'''my "key's" $HOME''', 'k 1'))
+        ..createSync(recursive: true);
+      // ssh refuses a key file that others can read.
+      expect(Process.runSync('chmod', ['600', key.path]).exitCode, 0);
+      key.writeAsStringSync(
+          File(env.keyFile('test-key')).readAsStringSync());
+      await expectSshLogin(machine('x', sshKeyPath: key.path));
+    }, skip: ssh == null ? 'ssh not on PATH' : false);
+
+    group('a key that nix-infra makes (Ed25519)', () {
+      setUpAll(() async {
+        await createSshKeyPair(env.dir, 'me@example.org', 'made-key');
+        final publicKey =
+            File('${env.keyFile('made-key')}.pub').readAsStringSync();
+        expect(publicKey, startsWith('ssh-ed25519 '));
+        // sshd reads the file at each login.
+        File(path.join(env.dir.path, 'authorized_keys'))
+            .writeAsStringSync(publicKey, mode: FileMode.append);
+      });
+
+      test('logs in with dartssh2', () async {
+        final output = await runCommandOverSsh(
+            env.dir, machine('made-key'), 'echo ok',
+            port: env.port, connectTimeout: _timeout);
+        expect(output.trim(), 'ok');
+      });
+
+      test('logs in with ssh', () => expectSshLogin(machine('made-key')),
+          skip: ssh == null ? 'ssh not on PATH' : false);
     });
 
     test('an SFTP upload with sftpMkDirRecursive and sftpSend', () async {

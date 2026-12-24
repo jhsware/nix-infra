@@ -1,10 +1,15 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:mcp_dart/mcp_dart.dart';
+import 'package:nix_infra/archive_unpacker.dart';
 import 'package:nix_infra/nix_hash.dart';
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
+import 'utils/https_download.dart';
+import 'utils/shared.dart';
 
 /// MCP tool for calculating nix-prefetch-url compatible hashes.
 ///
@@ -51,7 +56,8 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     },
     'url': {
       'type': 'string',
-      'description': 'URL to download and hash (required for hash and verify operations)',
+      'description': 'https URL of a public host, to download and hash '
+          '(required for hash and verify operations)',
     },
     'format': {
       'type': 'string',
@@ -84,7 +90,19 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     required super.workingDir,
     required super.sshKeyName,
     required super.provider,
+    this.maxBytes = 500 * 1024 * 1024,
+    this.maxUnpackedBytes = 2 * 1024 * 1024 * 1024,
+    this.maxTime = const Duration(minutes: 5),
+    this.newClient = publicHttpClient,
   });
+
+  /// The limits of a download, and of the content of an archive.
+  final int maxBytes;
+  final int maxUnpackedBytes;
+  final Duration maxTime;
+
+  /// Makes the client of a download; a test passes one without a network.
+  final http.Client Function() newClient;
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
@@ -108,19 +126,6 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     }
   }
 
-  /// Computes hashes from downloaded bytes, using flat or NAR hash as appropriate.
-  Map<String, String> _computeHashes(Uint8List bytes,
-      {required bool unpack, String? url}) {
-    if (unpack) {
-      return NixHash.sha256UnpackAll(bytes, url: url);
-    }
-    return {
-      'nix32': NixHash.sha256Nix32(bytes),
-      'sri': NixHash.sha256Sri(bytes),
-      'hex': NixHash.sha256Hex(bytes),
-    };
-  }
-
   /// Downloads URL and calculates hash.
   Future<CallToolResult> _hashUrl(String? url, String format,
       {bool unpack = false}) async {
@@ -129,8 +134,8 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     }
 
     try {
-      final bytes = await _downloadUrl(url);
-      final allFormats = _computeHashes(bytes, unpack: unpack, url: url);
+      final (hashes: allFormats, :size) =
+          await _downloadAndHash(url, unpack: unpack);
 
       final hashResult = allFormats[format];
       if (hashResult == null) {
@@ -141,7 +146,7 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
         'url': url,
         'hash': hashResult,
         'format': format,
-        'size': bytes.length,
+        'size': size,
         'unpack': unpack,
         'all_formats': allFormats,
       };
@@ -150,7 +155,7 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
         content: [TextContent(text: jsonEncode(response))],
       );
     } catch (e) {
-      return _errorResult('Failed to hash URL: $e');
+      return _downloadErrorResult('Failed to hash URL', e);
     }
   }
 
@@ -165,8 +170,8 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     }
 
     try {
-      final bytes = await _downloadUrl(url);
-      final allFormats = _computeHashes(bytes, unpack: unpack, url: url);
+      final (hashes: allFormats, :size) =
+          await _downloadAndHash(url, unpack: unpack);
 
       final nix32 = allFormats['nix32']!;
       final sri = allFormats['sri']!;
@@ -186,14 +191,14 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
         'matches': matches,
         'unpack': unpack,
         'actual': allFormats,
-        'size': bytes.length,
+        'size': size,
       };
 
       return CallToolResult.fromContent(
         content: [TextContent(text: jsonEncode(response))],
       );
     } catch (e) {
-      return _errorResult('Failed to verify URL: $e');
+      return _downloadErrorResult('Failed to verify URL', e);
     }
   }
 
@@ -264,22 +269,48 @@ convert -- Convert hash between formats (requires 'hash' and 'from_format')
     }
   }
 
-  /// Downloads URL content as bytes.
-  Future<Uint8List> _downloadUrl(String url) async {
-    final uri = Uri.parse(url);
-    final response = await http.get(uri);
+  /// Downloads [url] and hashes it on the way, or with [unpack] the content of
+  /// the archive. The body is never in memory as a whole.
+  Future<({Map<String, String> hashes, int size})> _downloadAndHash(String url,
+      {required bool unpack}) async {
+    Future<void> download(void Function(List<int> part) onData) =>
+        downloadHttps(url, onData,
+            maxBytes: maxBytes, maxTime: maxTime, newClient: newClient);
 
-    if (response.statusCode != 200) {
-      throw Exception('HTTP ${response.statusCode}: ${response.reasonPhrase}');
+    if (!unpack) {
+      final hash = Sha256Hasher();
+      await download(hash.add);
+      return (hashes: hash.close(), size: hash.length);
     }
 
-    return response.bodyBytes;
+    final type = ArchiveUnpacker.detectType(url);
+    final folder = Directory.systemTemp.createTempSync('nix_infra_prefetch_');
+    try {
+      final file = File('${folder.path}/archive');
+      final output = file.openSync(mode: FileMode.writeOnly);
+      try {
+        await download(output.writeFromSync);
+      } finally {
+        output.closeSync();
+      }
+      return (
+        hashes: NixHash.sha256UnpackFile(file, type,
+            scratchFile: File('${folder.path}/archive.tar'),
+            maxUnpackedBytes: maxUnpackedBytes),
+        size: file.lengthSync(),
+      );
+    } finally {
+      folder.deleteSync(recursive: true);
+    }
+  }
+
+  /// The answer to a download that failed with [error].
+  CallToolResult _downloadErrorResult(String what, Object error) {
+    if (error is DownloadException && error.isRefusal) reportRefusal();
+    return _errorResult('$what: $error');
   }
 
   /// Creates error result.
-  CallToolResult _errorResult(String message) {
-    return CallToolResult.fromContent(
-      content: [TextContent(text: jsonEncode({'error': message}))],
-    );
-  }
+  CallToolResult _errorResult(String message) =>
+      callToolProblem(jsonEncode({'error': message}));
 }

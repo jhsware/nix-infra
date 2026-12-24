@@ -75,4 +75,74 @@ void main() {
       expect(isInNixComment(comments, source.length - 1), isTrue);
     });
   });
+
+  group('nixContextAt', () {
+    /// The context of the first placeholder in [source].
+    NixContext contextOf(String source) =>
+        nixContextAt(source, source.indexOf('[%%'));
+
+    test('in code', () {
+      expect(contextOf('[%%x%%]'), NixContext.code);
+      expect(contextOf('a = [ [%%x%%] ];'), NixContext.code);
+      expect(contextOf('imports = [ ./[%%nodeName%%].nix ];'), NixContext.code);
+      expect(contextOf('a = "b"; c = [%%x%%];'), NixContext.code);
+    });
+
+    test('in a "..." string', () {
+      expect(contextOf('a = "[%%x%%]";'), NixContext.string);
+      expect(contextOf(r'a = "\"[%%x%%]";'), NixContext.string);
+      expect(contextOf(r'a = "${b}[%%x%%]";'), NixContext.string);
+    });
+
+    test("in a ''...'' string", () {
+      expect(contextOf("a = ''[%%x%%]'';"), NixContext.indentedString);
+      expect(contextOf("a = ''\n  # b\n  [%%x%%]'';"),
+          NixContext.indentedString);
+      expect(contextOf(r"a = '' ''$[%%x%%] '';"), NixContext.indentedString);
+      expect(contextOf(r"a = '' '''[%%x%%] '';"), NixContext.indentedString);
+    });
+
+    test('in an interpolation it is code, and a string in it a string', () {
+      expect(contextOf(r'a = "${ [%%x%%] }";'), NixContext.code);
+      expect(contextOf(r"a = ''${ [%%x%%] }'';"), NixContext.code);
+      expect(contextOf(r"a = ''${ b { c = 1; } [%%x%%] }'';"), NixContext.code);
+      expect(contextOf(r"""a = ''${ f "[%%x%%]" }'';"""), NixContext.string);
+    });
+
+    test('in a comment', () {
+      expect(contextOf('a = 1; # [%%x%%]'), NixContext.comment);
+      expect(contextOf('/* [%%x%%] */ a = 1;'), NixContext.comment);
+      expect(contextOf('/* b */ a = [%%x%%];'), NixContext.code);
+    });
+
+    test("after a'' (an identifier) it is code", () {
+      expect(contextOf("let a'' = 1; in [ a'' [%%x%%] ]"), NixContext.code);
+    });
+  });
+
+  test('nixTokens has no gaps, also for an unterminated text', () {
+    for (final source in [
+      '',
+      r'''a = "\"$$${b}" + ''x''$ ''\n $${ ''; # c''',
+      r'a = "\',
+      r"a = ''b''\",
+      'a = /* b',
+    ]) {
+      var end = 0;
+      for (final token in nixTokens(source)) {
+        expect(token.start, end);
+        expect(token.end, greaterThan(token.start));
+        end = token.end;
+      }
+      expect(end, source.length);
+    }
+  });
+
+  test('nixTokenIndexAt', () {
+    final tokens = nixTokens(r'"\"a"'); // `"`, `\"`, `a`, `"`
+    expect([for (var i = 0; i < 5; i++) nixTokenIndexAt(tokens, i)],
+        [0, 1, 1, 2, 3]);
+    expect(() => nixTokenIndexAt(tokens, 5), throwsRangeError);
+    expect(() => nixTokenIndexAt(const [], 0), throwsRangeError);
+  });
 }

@@ -1,6 +1,7 @@
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/ssh.dart';
 import 'mcp_tool.dart';
+import 'utils/call_log.dart';
 import 'utils/system_stats_commands.dart';
 
 class SystemStats extends McpTool {
@@ -34,7 +35,12 @@ Operations:
     required super.sshKeyName,
     required super.provider,
     super.sshConnectTimeout,
+    super.commandLimits,
+    this.runRemote = runCommandOverSsh,
   });
+
+  /// Runs a command on a node; a test passes a function that records it.
+  final RemoteCommandRunner runRemote;
 
   @override
   Future<CallToolResult> callback({args, extra}) async {
@@ -56,6 +62,7 @@ Operations:
     final validation = SystemStatsCommandParser.validate(operation);
     
     if (!validation.isAllowed) {
+      reportRefusal();
       return CallToolResult.fromContent(
         content: [
           TextContent(
@@ -95,12 +102,16 @@ Operations:
     }
 
     // Run command on all nodes in parallel
+    var failed = false;
     final List<Future<String>> futures = nodes.map((node) async {
       try {
-        final output = await runCommandOverSsh(workingDir, node, command,
-            connectTimeout: sshConnectTimeout);
+        final output = await runRemote(workingDir, node, command,
+            connectTimeout: sshConnectTimeout,
+            runTimeout: commandLimits.timeout,
+            maxOutputBytes: commandLimits.maxOutputBytes);
         return '--- ${node.name} (${node.ipAddr}) ---\n$output';
       } catch (e) {
+        failed = true;
         return '--- ${node.name} (${node.ipAddr}) ---\nError: $e';
       }
     }).toList();
@@ -114,6 +125,7 @@ Operations:
           text: result,
         ),
       ],
+      isError: failed,
     );
   }
 }

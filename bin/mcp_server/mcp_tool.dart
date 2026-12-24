@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:nix_infra/providers/providers.dart';
 import 'package:mcp_dart/mcp_dart.dart';
+import 'command_limits.dart';
 
 /// Abstract base class defining the interface for MCP tools
 abstract class McpTool {
@@ -20,11 +21,15 @@ abstract class McpTool {
   /// `--ssh-timeout=<seconds>` CLI argument when on a slow connection.
   final Duration sshConnectTimeout;
 
+  /// The limits of each command that a tool runs on a node.
+  final CommandLimits commandLimits;
+
   McpTool({
     required this.workingDir,
     required this.provider,
     required this.sshKeyName,
     this.sshConnectTimeout = const Duration(seconds: 10),
+    this.commandLimits = const CommandLimits(),
   });
   
   /// Callback method that executes the tool's functionality

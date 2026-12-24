@@ -6,10 +6,16 @@ import 'mcp_server/server_keys.dart';
 import 'mcp_server/test_environment.dart';
 import 'mcp_server/test_runner.dart';
 import 'mcp_server/nix_prefetch_url.dart';
+import 'mcp_server/utils/call_log.dart';
+import 'mcp_server/utils/script_environment.dart';
+import 'mcp_server/utils/stdio_server.dart';
 import 'package:nix_infra/helpers.dart';
 
+void main(List<String> arguments) =>
+    runMcpServer((transport) => _start(arguments, transport));
 
-void main(List<String> arguments) async {
+Future<void> _start(
+    List<String> arguments, StdioServerTransport transport) async {
   String? projectDir;
 
   // Parse arguments
@@ -18,6 +24,10 @@ void main(List<String> arguments) async {
       projectDir = arg.substring('--project-dir='.length);
     }
   }
+
+  // One line for each tool call, on stderr and in the file of
+  // --call-log=<file>.
+  final callLog = callLogOrExit("nix-infra-dev-mcp", arguments);
 
   late final Directory workingDir;
   try {
@@ -28,16 +38,21 @@ void main(List<String> arguments) async {
     exit(2);
   }
 
-  final env = await loadEnv('.env', workingDir);
+  // null: <workingDir>/.env, which may be missing.
+  final env = await loadEnv(null, workingDir);
 
   // SSH_KEY, or a key map (SSH_KEY_MAP_PATH) with SSH_AUTH_SOCK.
   final keys = mcpKeySettingsOrExit(env, workingDir);
   final sshKeyName = keys.sshKeyName;
 
-  // The scripts that test-runner and test-environment start get the key
-  // map (as an absolute path) and the agent socket, also when they come
-  // from .env (design §6.3, §14).
-  final scriptEnvironment = sshAgentScriptEnvironment(env, workingDir);
+  // The scripts that test-runner and test-environment start get a few
+  // variables of this process, those that --pass-env=<NAME,...> names, and the
+  // key map (as an absolute path) and the agent socket, also when these two
+  // come from .env (design §6.3, §14).
+  final scriptEnvironment = {
+    ...passedEnvironmentOrExit(arguments),
+    ...sshAgentScriptEnvironment(env, workingDir),
+  };
 
   // Use ProviderFactory to create the appropriate provider
   late final InfrastructureProvider provider;
@@ -117,7 +132,7 @@ void main(List<String> arguments) async {
     "test-runner",
     description: TestRunner.description,
     inputSchemaProperties: TestRunner.inputSchemaProperties,
-    callback: testRunner.callback,
+    callback: callLog.wrap("test-runner", testRunner.callback),
   );
 
   final testEnvronment = TestEnvironment(
@@ -131,7 +146,7 @@ void main(List<String> arguments) async {
     "test-environment",
     description: TestEnvironment.description,
     inputSchemaProperties: TestEnvironment.inputSchemaProperties,
-    callback: testEnvronment.callback,
+    callback: callLog.wrap("test-environment", testEnvronment.callback),
   );
 
   // *** Nix Prefetch URL ***
@@ -146,8 +161,8 @@ void main(List<String> arguments) async {
     "nix-prefetch-url",
     description: NixPrefetchUrl.description,
     inputSchemaProperties: NixPrefetchUrl.inputSchemaProperties,
-    callback: nixPrefetchUrl.callback,
+    callback: callLog.wrap("nix-prefetch-url", nixPrefetchUrl.callback),
   );
 
-  server.connect(StdioServerTransport());
+  await server.connect(transport);
 }

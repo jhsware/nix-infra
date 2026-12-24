@@ -60,8 +60,7 @@ void main() {
   final String testDirName = '_filesystem_test_temp';
 
   setUp(() async {
-    // Create a test directory under current working directory
-    // since getAbsolutePath uses Directory.current
+    // The current folder is the project folder of these tests
     testDir = Directory('${Directory.current.path}/$testDirName');
     if (await testDir.exists()) {
       await testDir.delete(recursive: true);
@@ -160,7 +159,7 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No absolute paths allowed');
+        expect(text, 'No absolute paths allowed: /absolute/path');
       });
 
       test('rejects paths outside allowed directories', () async {
@@ -279,7 +278,7 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No absolute paths allowed');
+        expect(text, 'No absolute paths allowed: /absolute/path/file.txt');
       });
 
       test('rejects hidden files', () async {
@@ -293,7 +292,8 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No hidden files or directories allowed');
+        expect(text,
+            'No hidden files or directories allowed: $testDirName/.hidden');
       });
 
       test('rejects paths with hidden directories', () async {
@@ -309,7 +309,8 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No hidden files or directories allowed');
+        expect(text,
+            'No hidden files or directories allowed: $testDirName/.hidden_dir/file.txt');
       });
 
       test('rejects paths outside allowed directories', () async {
@@ -390,9 +391,9 @@ void main() {
 
         final text = (result.content.first as TextContent).text;
         expect(
-            text, contains('/absolute/path1.txt: No absolute paths allowed'));
+            text, contains('No absolute paths allowed: /absolute/path1.txt'));
         expect(
-            text, contains('/absolute/path2.txt: No absolute paths allowed'));
+            text, contains('No absolute paths allowed: /absolute/path2.txt'));
       });
 
       test('reports error for hidden files in list', () async {
@@ -412,7 +413,7 @@ void main() {
         expect(
             text,
             contains(
-                '$testDirName/.hidden: No hidden files or directories allowed'));
+                'No hidden files or directories allowed: $testDirName/.hidden'));
       });
 
       test('reports error for paths outside allowed directories', () async {
@@ -456,6 +457,23 @@ Line three
         expect(matches[0]['file'], contains('file1.txt'));
         expect(matches[0]['line'], 2);
         expect(matches[0]['content'], contains('target'));
+      });
+
+      test('a pattern that starts with "-" is not an option of grep', () async {
+        await File('${testDir.path}/file1.txt')
+            .writeAsString('one\nwith --include=x here\n');
+
+        final result = await fs.callback(
+          args: {
+            'operation': 'search-text',
+            'path': testDirName,
+            'pattern': '--include=x',
+          },
+        );
+
+        final text = (result.content.first as TextContent).text;
+        final matches = jsonDecode(text) as List;
+        expect(matches.single['line'], 2);
       });
 
       test('finds multiple matches in single file', () async {
@@ -860,72 +878,167 @@ Match 匹配
     });
   });
 
-  group('Utility functions', () {
-    group('getAbsolutePath', () {
-      test('returns current directory for "."', () {
-        final result = getAbsolutePath('.');
-        expect(result, Directory.current.absolute.path);
-      });
+  // A project folder that is not the current folder of the process, with the
+  // allowed folder modules/ and the allowed file flake.nix.
+  group('a project folder elsewhere', () {
+    late Directory base;
+    late Directory project;
 
-      test('appends relative path to current directory', () {
-        final result = getAbsolutePath('some/path');
-        expect(result, '${Directory.current.absolute.path}/some/path');
-      });
+    void write(String relative, String content) =>
+        File('${project.path}/$relative')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(content);
 
-      test('normalizes path with ..', () {
-        final result = getAbsolutePath('some/path/../other');
-        expect(result, '${Directory.current.absolute.path}/some/other');
-      });
+    void link(String relative, String target) =>
+        Link('${project.path}/$relative').createSync(target, recursive: true);
 
-      test('normalizes path with .', () {
-        final result = getAbsolutePath('some/./path');
-        expect(result, '${Directory.current.absolute.path}/some/path');
-      });
+    setUp(() {
+      base = Directory.systemTemp.createTempSync('nix_infra_filesystem_');
+      project = Directory('${base.path}/proj')..createSync();
+      write('modules/a.nix', 'needle in a\n');
+      write('modules/sub/b.nix', 'needle in b\n');
+      write('modules/.hidden/c.nix', 'needle hidden\n');
+      write('modules/node.key', 'needle in a key file\n');
+      write('modules/settings', 'needle in the env file\n');
+      write('modules/bundle.crt',
+          'needle\n-----BEGIN PRIVATE KEY-----\nAAAA\n');
+      write('modules-private/p.nix', 'needle private\n');
+      write('app_modules/d.nix', 'needle in d\n');
+      write('ca/node.txt', 'needle in ca\n');
+      write('flake.nix', 'needle in flake\n');
+      File('${base.path}/outside.nix').writeAsStringSync('needle outside\n');
+
+      link('modules/link-a.nix', 'a.nix');
+      link('modules/link-ca', '../ca');
+      link('modules/link-ca.nix', '../ca/node.txt');
+      link('modules/link-private', '../modules-private');
+      link('modules/link-out.nix', '../../outside.nix');
+      link('modules/link-hidden', '.hidden');
+      link('modules/link-key.nix', 'node.key');
+      link('modules/link-settings.nix', 'settings');
+      link('modules/link-broken', 'missing');
+      link('modules/sub/up', '..');
     });
 
-    group('isHiddenPath', () {
-      test('returns true for hidden files', () {
-        expect(isHiddenPath('.hidden'), isTrue);
-        expect(isHiddenPath('path/to/.hidden'), isTrue);
-      });
+    tearDown(() => base.deleteSync(recursive: true));
 
-      test('returns false for visible files', () {
-        expect(isHiddenPath('visible'), isFalse);
-        expect(isHiddenPath('path/to/visible'), isFalse);
-      });
+    Future<String> call(String operation, String path,
+        {Map<String, dynamic> more = const {}}) async {
+      final tool = FileSystem(
+        workingDir: project,
+        sshKeyName: 'fake',
+        provider: MockProvider(),
+        allowedPaths: [
+          '${project.path}/modules',
+          '${project.path}/missing_folder',
+          '${project.path}/flake.nix',
+        ],
+        refusedFiles: ['${project.path}/modules/settings'],
+      );
+      final result = await tool
+          .callback(args: {'operation': operation, 'path': path, ...more});
+      return (result.content.first as TextContent).text;
+    }
 
-      test('checks only the last path component', () {
-        // A file in a hidden directory but with a visible name
-        expect(isHiddenPath('.hidden/visible'), isFalse);
-      });
+    Future<List<String>> search(String path, String pattern) async {
+      final text =
+          await call('search-text', path, more: {'pattern': pattern});
+      return [
+        for (final match in jsonDecode(text) as List)
+          '${match['file']}:${match['line']}'
+      ];
+    }
+
+    test('read-file: paths are counted from the project folder', () async {
+      expect(await call('read-file', 'modules/a.nix'), 'L1: needle in a\nL2: ');
+      expect(await call('read-file', 'flake.nix'), 'L1: needle in flake\nL2: ');
+      expect(await call('read-file', 'modules/link-a.nix'),
+          'L1: needle in a\nL2: ');
     });
 
-    group('isAllowedPath', () {
-      test('returns true for paths within allowed directories', () {
-        final allowed = ['/home/user/project'];
-        expect(isAllowedPath(allowed, '/home/user/project'), isTrue);
-        expect(isAllowedPath(allowed, '/home/user/project/sub'), isTrue);
-        expect(isAllowedPath(allowed, '/home/user/project/sub/dir'), isTrue);
+    for (final (path, message) in [
+      ('modules-private/p.nix', 'Not allowed for'),
+      ('ca/node.txt', 'Not allowed for'),
+      ('app_modules/d.nix', 'Not allowed for'),
+      ('modules/link-private/p.nix', 'Not allowed for'),
+      ('modules/link-ca.nix', 'No files from ssh/, secrets/ or ca/ allowed'),
+      ('modules/link-ca/node.txt',
+          'No files from ssh/, secrets/ or ca/ allowed'),
+      ('modules/link-out.nix', 'Path is outside the project folder'),
+      ('modules/link-hidden/c.nix', 'No hidden files or directories allowed'),
+      ('modules/../ca/node.txt', 'No hidden files or directories allowed'),
+      ('modules/node.key', 'No server list, env file or key file allowed'),
+      ('modules/link-key.nix', 'No server list, env file or key file allowed'),
+      ('modules/settings', 'No server list, env file or key file allowed'),
+      ('modules/link-settings.nix',
+          'No server list, env file or key file allowed'),
+      ('modules/bundle.crt', 'No file with a private key in it allowed'),
+      ('modules/link-broken', 'Local path not found'),
+      ('modules/sub', 'File not found'),
+    ]) {
+      test('read-file and read-files refuse $path', () async {
+        expect(await call('read-file', path), '$message: $path');
+        expect(await call('read-files', '$path,modules/a.nix'),
+            '$message: $path\nmodules/a.nix:\nL1: needle in a\nL2: ');
       });
+    }
 
-      test('returns false for paths outside allowed directories', () {
-        final allowed = ['/home/user/project'];
-        expect(isAllowedPath(allowed, '/home/user/other'), isFalse);
-        expect(isAllowedPath(allowed, '/root'), isFalse);
-        expect(isAllowedPath(allowed, '/home/user'), isFalse);
-      });
+    test('list-content: relative paths, no refused entry, no end in a link up',
+        () async {
+      final lines = (await call('list-content', 'modules')).split('\n');
+      expect(
+          lines.map((l) => l.split(' -- ').first),
+          unorderedEquals([
+            'modules/a.nix',
+            'modules/sub',
+            'modules/link-a.nix',
+            'modules/bundle.crt',
+            'modules/sub/b.nix',
+            'modules/sub/up',
+          ]));
+      expect(lines, contains('modules/a.nix -- size: 12; type: file'));
+    });
 
-      test('handles multiple allowed paths', () {
-        final allowed = ['/home/user/project1', '/home/user/project2'];
-        expect(isAllowedPath(allowed, '/home/user/project1/file'), isTrue);
-        expect(isAllowedPath(allowed, '/home/user/project2/file'), isTrue);
-        expect(isAllowedPath(allowed, '/home/user/project3/file'), isFalse);
+    for (final (path, message) in [
+      ('.', 'Not allowed for'),
+      ('ca', 'Not allowed for'),
+      ('modules-private', 'Not allowed for'),
+      ('modules/link-private', 'Not allowed for'),
+      ('modules/link-ca', 'No files from ssh/, secrets/ or ca/ allowed'),
+      ('modules/.hidden', 'No hidden files or directories allowed'),
+      ('modules/link-hidden', 'No hidden files or directories allowed'),
+      ('flake.nix', 'Directory not found'),
+    ]) {
+      test('list-content and search-text refuse $path', () async {
+        expect(await call('list-content', path), '$message: $path');
+        expect(
+            await call('search-text', path, more: {'pattern': 'needle'}),
+            'Error: $message: $path');
       });
+    }
 
-      test('returns false for empty allowed list', () {
-        final allowed = <String>[];
-        expect(isAllowedPath(allowed, '/any/path'), isFalse);
+    // The second pattern is one that `grep -E` does not know, so that the
+    // search in Dart runs.
+    for (final pattern in ['needle', r'needle[^]']) {
+      test('search-text finds "$pattern" only in files that may be read',
+          () async {
+        expect(await search('modules', pattern),
+            unorderedEquals(['modules/a.nix:1', 'modules/sub/b.nix:1']));
+        expect(await search('modules/sub', pattern), ['modules/sub/b.nix:1']);
       });
+    }
+
+    test('search-text: a pattern that looks like an option of grep is text',
+        () async {
+      write('modules/options.txt', 'x\n-f/etc/passwd\n--help\n');
+      expect(await search('modules', '-f/etc/passwd'),
+          ['modules/options.txt:2']);
+      expect(await search('modules', '--help'), ['modules/options.txt:3']);
+    });
+
+    test('search-text: a file name with a colon', () async {
+      write('modules/a:1:b.txt', 'colon\n');
+      expect(await search('modules', 'colon'), ['modules/a:1:b.txt:1']);
     });
   });
 }

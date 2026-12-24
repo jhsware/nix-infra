@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
-import 'package:process_run/shell.dart';
 
+import 'package:nix_infra/action_script.dart';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
+import 'package:nix_infra/local_process.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
 import 'package:nix_infra/types.dart';
@@ -251,48 +255,273 @@ String sshConnectErrorMessage(ClusterNode node, Object? error) {
   return '${_failedToConnect(node)}$reason${vpnRequiredHint(node)}';
 }
 
+/// The output and the exit status of a command that ran on a machine.
+class SshCommandResult {
+  const SshCommandResult(this.output, this.exitStatus);
+
+  /// What the command wrote to stdout and stderr, in the order it arrived.
+  final String output;
+
+  /// The exit status of the command. Null when the command was killed by a
+  /// signal, or the server sent no status; that counts as a failure.
+  final int? exitStatus;
+
+  /// Whether the command exited with status 0.
+  bool get succeeded => exitStatus == 0;
+
+  /// The exit status for a message: `exit 3`, or `no exit status`.
+  String get exitText =>
+      exitStatus == null ? 'no exit status' : 'exit $exitStatus';
+}
+
+/// Runs [cmd] on the open connection [sshClient] and returns its output and
+/// exit status. A command that fails does not throw; an SSH error does.
+Future<SshCommandResult> runWithStatus(SSHClient sshClient, String cmd) async {
+  final res = await sshClient.runWithResult(cmd);
+  return SshCommandResult(utf8.decode(res.output), res.exitCode);
+}
+
+/// Runs [cmd] on the open connection [sshClient] to the machine [nodeName],
+/// and throws an [Exception] that names [step], the machine, the exit status
+/// and the output when the command fails.
+Future<void> runOrThrow(SSHClient sshClient, String cmd,
+    {required String nodeName, required String step}) async {
+  final result = await runWithStatus(sshClient, cmd);
+  if (result.succeeded) return;
+  final output = result.output.trim();
+  throw Exception('$step failed on $nodeName (${result.exitText})'
+      '${output.isEmpty ? '' : ':\n$output'}');
+}
+
+/// Runs [run] for each of [nodes] in parallel and prints the output of each
+/// node ([echoFromNode]) when it is there.
+///
+/// Returns the nodes where the command failed, in the order of [nodes], each
+/// as `<name> (exit <n>)`; empty when it succeeded on every node.
+///
+/// Every node is waited for, so a failure does not cut off the output of the
+/// others. When [run] throws for a node (such as a node that cannot be
+/// reached), the first such error is rethrown at the end, after a line that
+/// names the nodes where the command failed.
+Future<List<String>> runOnNodes(Iterable<ClusterNode> nodes,
+    Future<SshCommandResult> Function(ClusterNode node) run) async {
+  final targets = nodes.toList();
+  final failures = List<String?>.filled(targets.length, null);
+  (Object, StackTrace)? firstError;
+
+  await Future.wait([
+    for (final (index, node) in targets.indexed)
+      () async {
+        try {
+          final result = await run(node);
+          echoFromNode(node.name, result.output);
+          if (!result.succeeded) {
+            failures[index] = '${node.name} (${result.exitText})';
+          }
+        } catch (error, stackTrace) {
+          firstError ??= (error, stackTrace);
+        }
+      }(),
+  ]);
+
+  final failed = failures.nonNulls.toList();
+  if (firstError case (final error, final stackTrace)) {
+    if (failed.isNotEmpty) {
+      echo('ERROR! Command failed on: ${failed.join(', ')}');
+    }
+    Error.throwWithStackTrace(error, stackTrace);
+  }
+  return failed;
+}
+
+/// How long after the end of the run time the machine kills a command that
+/// ignored the first signal (`timeout -k`).
+const _killAfter = Duration(seconds: 5);
+
+/// How long nix-infra waits for the machine to end a command before it gives
+/// up: [_killAfter] and time for the answer.
+const _localGrace = Duration(seconds: 10);
+
+/// Runs [cmd] like [runWithStatus], but not longer than [runTimeout], and
+/// reads at most [maxOutputBytes] of its output (stdout and stderr together).
+///
+/// The machine ends the command itself (`timeout`), so nothing is left there
+/// when the connection breaks. When a limit was reached, the output so far is
+/// returned with a last line that says so, and the caller must close
+/// [sshClient]. The command gets no input. Output that is not UTF-8 is shown
+/// with replacement characters.
+Future<SshCommandResult> _runWithLimits(SSHClient sshClient, String cmd,
+    {required Duration? runTimeout, required int? maxOutputBytes}) async {
+  // `timeout` takes whole seconds here, at least one.
+  final seconds = runTimeout == null
+      ? null
+      : max(1, (runTimeout.inMilliseconds / 1000).ceil());
+  // `timeout` puts itself and the command in a process group of their own,
+  // and signals the whole group. `exec`: the signal below reaches `timeout`.
+  final limited = seconds == null
+      ? cmd
+      : 'exec timeout -k ${_killAfter.inSeconds} $seconds '
+          'sh -c ${shellQuoteScript(cmd)} </dev/null';
+
+  // The login has its own time limit.
+  await sshClient.authenticated;
+
+  final output = BytesBuilder(copy: false);
+  final stopped = Completer<String>(); // the reason, for the last line
+  void stop(String reason) {
+    if (!stopped.isCompleted) stopped.complete(reason);
+  }
+
+  void add(Uint8List data) {
+    if (stopped.isCompleted) return;
+    final room = maxOutputBytes == null
+        ? data.length
+        : maxOutputBytes - output.length;
+    if (data.length <= room) {
+      output.add(data);
+    } else {
+      output.add(Uint8List.sublistView(data, 0, room));
+      stop('output cut at $maxOutputBytes bytes');
+    }
+  }
+
+  final clock = Stopwatch()..start();
+  final timer = seconds == null
+      ? null
+      : Timer(Duration(seconds: seconds) + _localGrace,
+          () => stop('stopped after $seconds s'));
+
+  SSHSession? session;
+  Future<int?> run() async {
+    final started = session = await sshClient.execute(limited);
+    await Future.wait(
+        [started.stdout.forEach(add), started.stderr.forEach(add)]);
+    await started.done;
+    return started.exitCode;
+  }
+
+  int? exitStatus;
+  try {
+    // An error of the command after a stop is not looked at.
+    await Future.any([
+      run().then((status) => exitStatus = status),
+      stopped.future,
+    ]);
+  } finally {
+    timer?.cancel();
+  }
+
+  if (stopped.isCompleted) {
+    exitStatus = null;
+    try {
+      session?.kill(SSHSignal.TERM);
+    } on SSHError {
+      // The channel is closed: the command ended by itself just as the limit
+      // was reached. dartssh2 then throws "Channel closed before receiving
+      // request reply". The output so far is the result.
+    }
+  } else if (seconds != null &&
+      (exitStatus == 124 ||
+          // Killed, because it ignored the first signal.
+          (exitStatus == null || exitStatus == 137) &&
+              clock.elapsed.inSeconds >= seconds)) {
+    stop('stopped after $seconds s');
+  }
+
+  final text = utf8.decode(output.takeBytes(), allowMalformed: true);
+  if (!stopped.isCompleted) return SshCommandResult(text, exitStatus);
+  final lineBreak = text.isEmpty || text.endsWith('\n') ? '' : '\n';
+  return SshCommandResult(
+      '$text$lineBreak[nix-infra: ${await stopped.future}]\n', exitStatus);
+}
+
 /// Runs [cmd] on [node] over SSH and returns its output.
 ///
+/// The exit status is not reported: a command that fails returns its output
+/// like one that succeeds. Use [runCommandOverSshWithStatus] when a failure
+/// matters. (There, a null exit status means that the command was killed by
+/// a signal or the server sent no status, which counts as a failure.)
+///
+/// Identities, errors, the limits, [connectTimeout] and [port] are as in
+/// [runCommandOverSshWithStatus].
+Future<String> runCommandOverSsh(
+        Directory workingDir, ClusterNode node, String cmd,
+        {Duration? connectTimeout,
+        Duration? runTimeout,
+        int? maxOutputBytes,
+        int port = 22}) async =>
+    (await runCommandOverSshWithStatus(workingDir, node, cmd,
+            connectTimeout: connectTimeout,
+            runTimeout: runTimeout,
+            maxOutputBytes: maxOutputBytes,
+            port: port))
+        .output;
+
+/// The form of [runCommandOverSsh]: runs a command on a node and returns its
+/// output. A test passes a function that records what would be sent.
+typedef RemoteCommandRunner = Future<String> Function(
+    Directory workingDir, ClusterNode node, String cmd,
+    {Duration? connectTimeout, Duration? runTimeout, int? maxOutputBytes});
+
+/// Runs [cmd] on [node] over SSH and returns its output and exit status.
+///
+/// A command that fails does not throw: check [SshCommandResult.succeeded].
+/// A null [SshCommandResult.exitStatus] means that the command was killed by
+/// a signal, or that the server sent no status; it counts as a failure.
+///
 /// The identities of [node] are resolved first ([identitiesOf]): a machine
-/// whose key is not available is not contacted. Every error is thrown as an
+/// whose key is not available is not contacted, and in [HostKeyMode.strict]
+/// neither is one without a recorded host key. A host key that is refused is
+/// thrown as a [HostKeyException], before the login; every other error as an
 /// [Exception] with the text of [sshCommandErrorMessage].
 ///
 /// [connectTimeout], when given, bounds the TCP connect, the SSH handshake
 /// and the login, each of them (the MCP tools pass `--ssh-timeout`), and
 /// each request to the ssh-agent. [port] is a seam for the tests against a
 /// local `sshd`; nix-infra always uses 22.
-Future<String> runCommandOverSsh(
+///
+/// [runTimeout] bounds how long the command runs, in whole seconds, and
+/// [maxOutputBytes] how much of its output is read. The MCP tools pass both;
+/// without them there is no limit. A command that reached a limit does not
+/// throw: the last line of its output says so (`[nix-infra: stopped after
+/// 60 s]`, `[nix-infra: output cut at 1048576 bytes]`), and it counts as a
+/// failure. With [runTimeout] the command gets no input and is run by `sh`.
+Future<SshCommandResult> runCommandOverSshWithStatus(
     Directory workingDir, ClusterNode node, String cmd,
-    {Duration? connectTimeout, int port = 22}) async {
+    {Duration? connectTimeout,
+    Duration? runTimeout,
+    int? maxOutputBytes,
+    int port = 22}) async {
   SSHSocket? socket;
   SSHClient? sshClient;
 
   try {
+    requireRecordedHost(workingDir, node, port: port);
     final identities =
         await identitiesOf(workingDir, node, agentTimeout: connectTimeout);
 
     socket =
         await SSHSocket.connect(node.ipAddr, port, timeout: connectTimeout);
 
-    sshClient = SSHClient(
-      socket,
-      username: node.username,
-      // algorithms: SSHAlgorithms(
-      //   kex: const [SSHKexType.x25519],
-      //   cipher: const [SSHCipherType.aes256ctr, ],
-      //   // mac: const [SSHMacType.hmacSha1],
-      // ),
-      identities: identities,
-      handshakeTimeout: connectTimeout,
-      authTimeout: connectTimeout,
-    );
+    sshClient = _newSshClient(workingDir, node, socket,
+        identities: identities, timeout: connectTimeout, port: port);
 
-    final res = await sshClient.run(cmd);
-    await closeSshQuietly(sshClient);
-    return utf8.decode(res);
+    if (runTimeout == null && maxOutputBytes == null) {
+      final res = await runWithStatus(sshClient, cmd);
+      await closeSshQuietly(sshClient);
+      return res;
+    }
+
+    final res = await _runWithLimits(sshClient, cmd,
+        runTimeout: runTimeout, maxOutputBytes: maxOutputBytes);
+    // Not longer than this: the machine may not answer any more.
+    await closeSshQuietly(sshClient)
+        .timeout(_killAfter, onTimeout: socket.destroy);
+    return res;
   } catch (e) {
     socket?.destroy();
     await closeSshQuietly(sshClient);
+    if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
     throw Exception(sshCommandErrorMessage(node, e));
   }
 }
@@ -385,7 +614,23 @@ Future<void> forwardLocalPort(SSHClient sshClient, ServerSocket serverSocket,
   }
 }
 
-Future<String> runActionScriptOverSsh(
+/// Uploads `app_modules/<appModule>/action.sh` to [target], runs it with the
+/// arguments [cmd] and the variables [envVars] (each `<name>=<value>`), and
+/// returns its output and exit status.
+///
+/// [cmd] is split into words as a shell does it, but nothing in it is
+/// expanded ([splitShellWords]). Placeholders in the values of [envVars] are
+/// replaced. The script and the variables are sent as files in a new folder
+/// that only the user of the connection can open.
+///
+/// An action that fails does not throw: check [SshCommandResult.succeeded].
+/// The folder is removed from [target] afterwards, also when it fails.
+/// Throws before any node is contacted when [appModule], [cmd] or [envVars]
+/// cannot be used.
+///
+/// [port] and [remoteParentDir] are seams for the tests against a local
+/// `sshd`; nix-infra always uses the defaults.
+Future<SshCommandResult> runActionScriptOverSsh(
   Directory workingDir,
   Iterable<ClusterNode> cluster, {
   required ClusterNode target,
@@ -394,7 +639,14 @@ Future<String> runActionScriptOverSsh(
   required Iterable<String> envVars,
   bool debug = false,
   bool overlayNetwork = true,
+  int port = 22,
+  String remoteParentDir = '/root',
 }) async {
+  checkPathSegment(appModule, 'app module');
+  final variables = parseActionVariables(envVars);
+  final remoteDir = '$remoteParentDir/.nix-infra-action-${randomHex(8)}';
+  final actionCommand = runActionCommand(remoteDir, splitShellWords(cmd));
+
   // Create list of variable substitutions
   final substitutions = Map.fromEntries(
       cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
@@ -414,51 +666,44 @@ Future<String> runActionScriptOverSsh(
           '-- overlayIp not found in etcd --';
 
   final script = File('${workingDir.path}/app_modules/$appModule/action.sh');
+  final envFile = actionEnvFile([
+    for (final (:name, :value) in variables)
+      (name: name, value: substitute(value, nodeSubstitutions)),
+  ]);
 
-  final enviromentVariables =
-      envVars.map((envVar) => substitute(envVar, nodeSubstitutions)).join('\n');
-  final envVarsToRemote = enviromentVariables.contains('=')
-      ? enviromentVariables
-          .split('\n')
-          .map((e) => '${e.split('=')[0]}="${e.split('=')[1]}"')
-          .join(' ')
-      : '';
-  // final envVarsToRemote = Map.fromEntries(enviromentVariables.split('\n').map((e) => MapEntry(e.split('=')[0], e.split('=')[1])));
+  // Never print the values of the variables, [cmd] or the command line that
+  // is built from it, also not with [debug]: users pass secrets in both,
+  // and the output ends up in terminals and CI logs.
   if (debug) {
     echoDebug(jsonEncode(nodeSubstitutions));
-    echoDebug("env-vars: $envVarsToRemote");
-    echoDebug("Command to run: /root/action.sh $cmd");
+    echoDebug('Script: app_modules/$appModule/action.sh');
+    echoDebug('Variables: ${variables.map((v) => v.name).join(', ')}');
   }
-  // Don't print this on debug. There is a risk that user passes secrets that are left in the logs
-  // print('$envVarsToRemote bash /root/action.sh $cmd');
 
-  final SSHSocket connection = await waitAndGetSshConnection(target);
+  final SSHSocket connection =
+      await waitAndGetSshConnection(target, port: port);
   final SSHClient sshClient =
-      await getSshClient(workingDir, target, connection);
-  final sftp = await sshClient.sftp();
+      await getSshClient(workingDir, target, connection, port: port);
+  SftpClient? sftp;
+  try {
+    // The files exist with their mode before anything is written to them.
+    await runOrThrow(sshClient, createActionFolderCommand(remoteDir),
+        nodeName: target.name, step: 'Creating the folder for the action');
+    sftp = await sshClient.sftp();
+    await sftpWrite(sftp, envFile, '$remoteDir/env');
+    await sftpSend(sftp, script.path, '$remoteDir/action.sh');
 
-  await sftpSend(sftp, script.path, '/root/action.sh');
-
-  echoDebug('$envVarsToRemote bash /root/action.sh $cmd');
-  final res = await sshClient.run(
-    // '$envVarsToRemote bash -s < /root/action.sh -- $cmd',
-    '$envVarsToRemote bash /root/action.sh $cmd',
-  );
-
-  // Cleanup
-  await sshClient.run('rm /root/action.sh');
-
-  await closeSshQuietly(sshClient, sftp: sftp);
-  return utf8.decode(res);
-}
-
-Future<void> clearKnownHosts(Iterable<ClusterNode> nodes) async {
-  final knownHosts = File('${Platform.environment['HOME']}/.ssh/known_hosts');
-  final lines = knownHosts.readAsLinesSync();
-  final newLines = lines.where((line) {
-    return !nodes.any((node) => line.startsWith(node.ipAddr));
-  });
-  await knownHosts.writeAsString(newLines.join('\n'));
+    return await runWithStatus(sshClient, actionCommand);
+  } finally {
+    // Cleanup, also when the action failed or an error is thrown. An error
+    // of the cleanup must not hide the result or that error.
+    try {
+      await sshClient.run(removeActionFolderCommand(remoteDir));
+    } catch (_) {
+      // Ignored, see above.
+    }
+    await closeSshQuietly(sshClient, sftp: sftp);
+  }
 }
 
 Future<void> waitForSsh(Iterable<ClusterNode> nodes) async {
@@ -486,8 +731,12 @@ Future<void> waitForSsh(Iterable<ClusterNode> nodes) async {
   print(''); // Add a newline
 }
 
+/// A TCP connection to the SSH port of [node], tried again until it answers.
+///
+/// [port] is a seam for the tests against a local `sshd`; nix-infra always
+/// uses 22.
 Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
-    {int maxTries = 20, Duration? totalBudget}) async {
+    {int maxTries = 20, Duration? totalBudget, int port = 22}) async {
   Object? lastError;
 
   if (totalBudget != null) {
@@ -500,7 +749,7 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
     try {
       final socket = await SSHSocket.connect(
         node.ipAddr,
-        22,
+        port,
         timeout: sshTimeoutDuration,
       );
       print(''); // Add a newline
@@ -515,9 +764,77 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
   throw Exception(sshConnectErrorMessage(node, lastError));
 }
 
-/// An SSH client on [connection] that logs in to [node] with its key
+/// The only place that creates an [SSHClient], so that no connection is made
+/// without a check of the host key ([checkHostKey]).
+///
+/// The client logs in after the check. When the check fails, `authenticated`
+/// and the first use of the client throw an error that [hostKeyErrorOf]
+/// reads. [onHostKey] replaces the check: the client goes on when it returns
+/// true.
+SSHClient _newSshClient(
+  Directory workingDir,
+  ClusterNode node,
+  SSHSocket socket, {
+  required List<SSHIdentity> identities,
+  String? username,
+  Duration? timeout,
+  int port = 22,
+  bool Function(Uint8List hostKey)? onHostKey,
+}) =>
+    SSHClient(
+      socket,
+      username: username ?? node.username,
+      identities: identities,
+      algorithms: SSHAlgorithms(
+          hostkey: hostKeyAlgorithmsFor(workingDir, node, port: port)),
+      onVerifyHostKeyBlob: (type, fingerprint, hostKey) async {
+        if (onHostKey != null) return onHostKey(hostKey);
+        await checkHostKey(workingDir, node, hostKey, port: port);
+        return true;
+      },
+      handshakeTimeout: timeout,
+      authTimeout: timeout,
+    );
+
+/// The host key (its blob) that [node] offers now, without a check and
+/// without a login.
+///
+/// [timeout] bounds the TCP connect and the SSH handshake, each of them.
+/// [port] is a seam for the tests; nix-infra always uses 22. Throws an
+/// [Exception] with the text of [sshCommandErrorMessage] when the machine
+/// cannot be reached.
+Future<Uint8List> fetchHostKey(Directory workingDir, ClusterNode node,
+    {Duration timeout = const Duration(seconds: 10), int port = 22}) async {
+  SSHSocket? socket;
+  SSHClient? sshClient;
+  Uint8List? offered;
+  try {
+    socket = await SSHSocket.connect(node.ipAddr, port, timeout: timeout);
+    sshClient = _newSshClient(workingDir, node, socket,
+        identities: const [], timeout: timeout, port: port, onHostKey: (key) {
+      offered = key;
+      return false; // Ends the connection.
+    });
+    await sshClient.authenticated;
+  } catch (e) {
+    if (offered == null) {
+      if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
+      throw Exception(sshCommandErrorMessage(node, e));
+    }
+  } finally {
+    await closeSshQuietly(sshClient);
+    socket?.destroy();
+  }
+  return offered!;
+}
+
+/// An SSH client on [connection] that is logged in to [node] with its key
 /// ([identitiesOf]: the key file, or the key of the ssh-agent that the key
 /// map gives [node]).
+///
+/// The host key of [node] is checked before the login ([checkHostKey]): when
+/// it is refused, [connection] is closed and a [HostKeyException] is thrown.
+/// Another error of the login is thrown at the first use of the client.
 ///
 /// [identities], when given, are used as they are: a caller that resolved
 /// them before it connected (so a machine whose key is not available is not
@@ -528,24 +845,35 @@ Future<SSHSocket> waitAndGetSshConnection(ClusterNode node,
 /// them (dartssh2 `handshakeTimeout` and `authTimeout`), and each request to
 /// the ssh-agent. The MCP tools pass `--ssh-timeout`; the CLI passes nothing
 /// and waits as it always did.
+///
+/// [username] replaces the one of [node]. [port] is the port of [connection],
+/// a seam for the tests against a local `sshd`; nix-infra always uses 22.
 Future<SSHClient> getSshClient(
     Directory workingDir, ClusterNode node, connection,
-    {Duration? timeout, List<SSHIdentity>? identities}) async {
-  final List<SSHIdentity> keys;
+    {Duration? timeout,
+    List<SSHIdentity>? identities,
+    String? username,
+    int port = 22}) async {
+  final SSHClient sshClient;
   try {
-    keys = identities ??
-        await identitiesOf(workingDir, node, agentTimeout: timeout);
+    sshClient = _newSshClient(workingDir, node, connection as SSHSocket,
+        identities: identities ??
+            await identitiesOf(workingDir, node, agentTimeout: timeout),
+        username: username,
+        timeout: timeout,
+        port: port);
   } catch (_) {
     if (connection is SSHSocket) connection.destroy();
     rethrow;
   }
-  final sshClient = SSHClient(
-    connection,
-    username: node.username,
-    identities: keys,
-    handshakeTimeout: timeout,
-    authTimeout: timeout,
-  );
+  try {
+    await sshClient.authenticated;
+  } catch (e) {
+    if (hostKeyErrorOf(e) case final hostKeyError?) {
+      await closeSshQuietly(sshClient);
+      throw hostKeyError;
+    }
+  }
   return sshClient;
 }
 
@@ -574,16 +902,7 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
 
     socket = await SSHSocket.connect(node.ipAddr, 22);
 
-    sshClient = SSHClient(
-      socket,
-      username: node.username,
-      // algorithms: SSHAlgorithms(
-      //   kex: const [SSHKexType.x25519],
-      //   cipher: const [SSHCipherType.aes256ctr, ],
-      //   // mac: const [SSHMacType.hmacSha1],
-      // ),
-      identities: identities,
-    );
+    sshClient = _newSshClient(workingDir, node, socket, identities: identities);
 
     shell = await sshClient.shell(
         pty: SSHPtyConfig(
@@ -617,53 +936,55 @@ Future<void> openShellOverSsh(Directory workingDir, ClusterNode node) async {
     await closeSshQuietly(sshClient);
     socket?.destroy();
 
+    if (hostKeyErrorOf(e) case final hostKeyError?) throw hostKeyError;
     throw Exception(sshShellErrorMessage(node, e));
   }
 }
 
+/// Makes the Ed25519 key pair `ssh/<sshKeyName>` and `ssh/<sshKeyName>.pub`
+/// in [workingDir], with the comment [email], unless the private key exists.
+///
+/// The private key has no passphrase, because nix-infra cannot use a key with
+/// one: a text about this is printed. No file is overwritten: an
+/// `<sshKeyName>.pub` without its private key throws an [Exception].
+///
+/// [batch] has no effect: `ssh-keygen` asks nothing.
 Future<void> createSshKeyPair(
     Directory workingDir, String email, String sshKeyName,
-    {bool debug = false, required bool batch}) async {
-  final controller = StreamController<List<int>>();
-  controller.stream.listen((inp) {
-    final str = utf8.decode(inp);
-    if (debug) {
-      stdout.write(str);
-    } else {
-      stdout.write('§');
-    }
-  }, onError: (inp) {
-    final str = utf8.decode(inp);
-    stderr.write('ERROR: $str');
-  }, onDone: () {
-    stdout.write('!');
-  });
-
-  final shell = Shell(
-    environment: {},
-    runInShell: true,
-    stdout: controller.sink,
-    verbose: debug,
-  );
+    {bool debug = false, bool batch = false}) async {
+  // It becomes the name of a file in `ssh/`.
+  checkPathSegment(sshKeyName, 'SSH key name');
+  checkNoControlChars(email, 'SSH e-mail');
 
   final sshKeysDir = Directory('${workingDir.path}/ssh');
   if (!sshKeysDir.existsSync()) {
     echo('Create ssh dir');
     mkdir(sshKeysDir.path);
-    await shell.run('chmod 700 ${sshKeysDir.path}');
+    await runLocal('chmod', ['700', sshKeysDir.path], debug: debug);
   }
 
   final sshKeyFile = File('${sshKeysDir.path}/$sshKeyName');
   if (!sshKeyFile.existsSync()) {
+    if (File('${sshKeyFile.path}.pub').existsSync()) {
+      // ssh-keygen would replace it without a question.
+      throw Exception('ssh/$sshKeyName.pub exists without its private key '
+          'ssh/$sshKeyName. Move it away, or choose another key name.');
+    }
     echo('Creating SSH key $sshKeyName...');
-    await shell.run([
-      // 'ssh-keygen -t ed25519 -C $email -f ${sshKeyFile.path} -N ""${debug ? "" : " -q"}');
-      'ssh-keygen -t rsa -b 2048',
-      '-C $email',
-      '-f ${sshKeyFile.path}',
-      (batch ? '-N ""' : ''),
-      (debug ? '' : '-q'),
-    ].join(' '));
+    await runLocal(
+        'ssh-keygen',
+        [
+          '-t', 'ed25519', //
+          '-N', '',
+          '-C', email,
+          '-f', sshKeyFile.path,
+          if (!debug) '-q',
+        ],
+        debug: debug);
+    echo('The private key file ssh/$sshKeyName is not encrypted: whoever can '
+        'read it can log in to the machines.\n'
+        'To keep the key out of a file, use an SSH agent and a key map '
+        '(SSH_KEY_MAP_PATH).');
     if (debug) echoDebug('Created $sshKeyName ($email)');
   } else {
     echo('SSH key $sshKeyName exists');

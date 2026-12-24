@@ -78,9 +78,10 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('help is allowed', () {
-        final result = SystemctlCommandParser.validate('help');
-        expect(result.isAllowed, isTrue);
+      test('help is refused: it starts man', () {
+        final result = SystemctlCommandParser.validate('help nginx');
+        expect(result.isAllowed, isFalse);
+        expect(result.reason, contains('"help"'));
       });
 
       test('no command (defaults to list-units) is allowed', () {
@@ -233,8 +234,6 @@ void main() {
 
     group('quoted strings handling', () {
       test('single quoted strings preserve content', () {
-        // Single quotes should protect the content, but we still deny $ inside
-        // because some shells might process it differently
         final result = SystemctlCommandParser.validate("status 'my-service'");
         expect(result.isAllowed, isTrue);
       });
@@ -244,9 +243,10 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('escaped quotes work', () {
+      test('a backslash is denied', () {
         final result = SystemctlCommandParser.validate('status my\\"service');
-        expect(result.isAllowed, isTrue);
+        expect(result.isAllowed, isFalse);
+        expect(result.reason, contains(r'"\"'));
       });
     });
 
@@ -271,9 +271,28 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('--root option is denied', () {
-        final result = SystemctlCommandParser.validate('status nginx --root=/mnt');
-        expect(result.isAllowed, isFalse);
+      test('options that reach another place are denied with a reason', () {
+        for (final option in [
+          '--root=/mnt',
+          '--image=/x.raw',
+          '--host=web-2',
+          '-H web-2',
+          '--machine=c1',
+          '-M c1',
+        ]) {
+          final result = SystemctlCommandParser.validate('status nginx $option');
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains(option.split(RegExp('[ =]')).first));
+          expect(result.reason, contains(' - it re'), reason: option);
+        }
+      });
+
+      test('unknown and abbreviated options are denied', () {
+        for (final option in ['--force', '-f', '--now', '--wait', '--roo=/', '--']) {
+          final result = SystemctlCommandParser.validate('status nginx $option');
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"${option.split('=').first}"'));
+        }
       });
     });
 
@@ -299,6 +318,19 @@ void main() {
         expect(result.isAllowed, isTrue);
         expect(result.parsedCommand?.units, ['nginx', 'sshd', 'docker']);
       });
+
+      test('patterns work', () {
+        final result = SystemctlCommandParser.validate("list-units 'podman-*' a?");
+        expect(result.parsedCommand?.units, ['podman-*', 'a?']);
+      });
+
+      test('other characters are denied', () {
+        for (final unit in ['/etc/shadow', "'a b'", '""', 'a#b', '{a,b}']) {
+          final result = SystemctlCommandParser.validate('status $unit');
+          expect(result.isAllowed, isFalse, reason: unit);
+          expect(result.reason, contains('Unit name'));
+        }
+      });
     });
 
     group('isAllowed convenience method', () {
@@ -312,26 +344,27 @@ void main() {
     });
 
     group('buildCommand method', () {
-      test('builds valid commands', () {
-        final cmd = SystemctlCommandParser.buildCommand(
-          command: 'status',
-          units: ['nginx', 'sshd'],
-          options: ['--full'],
-        );
-        expect(cmd, 'status nginx sshd --full');
+      String build(String input) => SystemctlCommandParser.buildCommand(
+          SystemctlCommandParser.validate(input).parsedCommand!);
+
+      test('quotes every word', () {
+        expect(build('status nginx sshd --full'),
+            "'systemctl' '--no-pager' 'status' '--full' 'nginx' 'sshd'");
       });
 
-      test('returns null for invalid commands', () {
-        final cmd = SystemctlCommandParser.buildCommand(
-          command: 'restart',
-          units: ['nginx'],
-        );
-        expect(cmd, isNull);
+      test('writes option values as the program reads them', () {
+        expect(build('show nginx -p MainPID --state "failed,active"'),
+            "'systemctl' '--no-pager' 'show' '-p' 'MainPID' '--state=failed,active' 'nginx'");
       });
 
-      test('handles null units and options', () {
-        final cmd = SystemctlCommandParser.buildCommand(command: 'list-units');
-        expect(cmd, 'list-units');
+      test('has --no-pager once', () {
+        expect(build('list-units --no-pager'),
+            "'systemctl' '--no-pager' 'list-units'");
+      });
+
+      test('works without a command', () {
+        expect(build('--type=service'),
+            "'systemctl' '--no-pager' '--type=service'");
       });
     });
 

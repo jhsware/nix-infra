@@ -110,14 +110,14 @@ fi
 
 if [ "$CMD" = "update" ]; then
   (cd $WORK_DIR && git pull --force)
-  $NIX_INFRA update-node -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA update-node -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="$REST" \
     --node-module="node_types/cluster_node.nix" \
     --ctrl-nodes="$CTRL" \
     --rebuild
 
-  $NIX_INFRA deploy-apps -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA deploy-apps -d $WORK_DIR --batch \
     --target="$TARGET"
   $NIX_INFRA cmd -d $WORK_DIR --target="$TARGET" "nixos-rebuild switch --fast"
   exit 0
@@ -200,7 +200,7 @@ $NIX_INFRA init -d $WORK_DIR --batch
 # We need to add the ssh-key for it to work for some reason
 ssh-add $WORK_DIR/ssh/$SSH_KEY
 
-$NIX_INFRA provision -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA provision -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --ssh-key=$SSH_KEY \
     --location=hel1 \
@@ -210,35 +210,35 @@ cleanupOnFail $? "WARNING: Provisioning failed! Cleaning up..."
 
 _provision=`date +%s`
 
-$NIX_INFRA init-ctrl -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA init-ctrl -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --cluster-uuid="d6b76143-bcfa-490a-8f38-91d79be62fab" \
     --target="$CTRL"
 
 _init_ctrl=`date +%s`
 
-$NIX_INFRA init-node -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA init-node -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="registry001" \
     --node-module="node_types/cluster_node.nix" \
     --service-group="" \
     --ctrl-nodes="$CTRL" &
 
-$NIX_INFRA init-node -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA init-node -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="worker001" \
     --node-module="node_types/cluster_node.nix" \
     --service-group="backends services" \
     --ctrl-nodes="$CTRL" &
 
-$NIX_INFRA init-node -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA init-node -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="service001" \
     --node-module="node_types/cluster_node.nix" \
     --service-group="services" \
     --ctrl-nodes="$CTRL" &
 
-$NIX_INFRA init-node -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA init-node -d $WORK_DIR --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="ingress001" \
     --node-module="node_types/ingress_node.nix" \
@@ -254,7 +254,7 @@ _init_nodes=`date +%s`
 
 # Now the nodes are up an running, let install apps
 
-$NIX_INFRA deploy-apps -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA deploy-apps -d $WORK_DIR --batch \
   --target="registry001"
 $NIX_INFRA cmd -d $WORK_DIR --target="registry001" "nixos-rebuild switch --fast"
 $NIX_INFRA cmd -d $WORK_DIR --target="registry001" "systemctl restart confd"
@@ -262,11 +262,11 @@ $NIX_INFRA cmd -d $WORK_DIR --target="registry001" "systemctl restart confd"
 publishImageToRegistry app-pod "$WORK_DIR/app_images/app-pod.tar.gz"
 publishImageToRegistry app-mongodb-pod "$WORK_DIR/app_images/app-mongodb-pod.tar.gz"
 
-$NIX_INFRA store-secret -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA store-secret -d $WORK_DIR --batch \
   --secret="super_secret_secret" \
   --save-as-secret="my.test"
 echo "---"
-$NIX_INFRA deploy-apps -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+$NIX_INFRA deploy-apps -d $WORK_DIR --batch \
   --target="service001 worker001"
 $NIX_INFRA cmd -d $WORK_DIR --target="service001 worker001" "nixos-rebuild switch --fast"
 $NIX_INFRA cmd -d $WORK_DIR --target="service001 worker001" "systemctl restart confd"

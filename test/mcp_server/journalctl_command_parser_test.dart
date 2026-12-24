@@ -30,11 +30,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('-f/--follow option is allowed', () {
-        final result = JournalctlCommandParser.validate('-f');
-        expect(result.isAllowed, isTrue);
-      });
-
       test('-p/--priority option is allowed', () {
         final result = JournalctlCommandParser.validate('-p err');
         expect(result.isAllowed, isTrue);
@@ -155,11 +150,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('-D/--directory option is allowed', () {
-        final result = JournalctlCommandParser.validate('-D /var/log/journal');
-        expect(result.isAllowed, isTrue);
-      });
-
       test('--cursor option is allowed', () {
         final result = JournalctlCommandParser.validate('--cursor="s=abc123"');
         expect(result.isAllowed, isTrue);
@@ -238,6 +228,34 @@ void main() {
         final result = JournalctlCommandParser.validate('-u nginx --flush');
         expect(result.isAllowed, isFalse);
       });
+
+      test('options without end or limit are denied', () {
+        for (final option in ['-f', '--follow', '--no-tail', '-n all', '--lines=all']) {
+          final result = JournalctlCommandParser.validate(option);
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"${option.split(RegExp('[ =]')).first}"'));
+        }
+        expect(JournalctlCommandParser.isAllowed('-xf'), isFalse);
+      });
+
+      test('options that write or read another journal are denied', () {
+        for (final option in [
+          '--cursor-file=/tmp/c',
+          '-D /var/log/journal',
+          '--directory=/var/log/journal',
+          '-i /tmp/x',
+          '--file=/tmp/x',
+          '--root=/mnt',
+          '--image=/x.raw',
+          '-M c1',
+          '--machine=c1',
+          '--update-catalog',
+        ]) {
+          final result = JournalctlCommandParser.validate(option);
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"${option.split(RegExp('[ =]')).first}"'));
+        }
+      });
     });
 
     group('command chaining prevention', () {
@@ -314,6 +332,14 @@ void main() {
         expect(result.isAllowed, isFalse);
         expect(result.reason, contains('traversal'));
       });
+
+      test('words that are not a field match are denied', () {
+        for (final word in ['/usr/bin/sshd', 'nginx', 'pid=1', '=1', '""']) {
+          final result = JournalctlCommandParser.validate(word);
+          expect(result.isAllowed, isFalse, reason: word);
+          expect(result.reason, contains('FIELD=value'));
+        }
+      });
     });
 
     group('combined options and matches', () {
@@ -337,14 +363,16 @@ void main() {
       });
 
       test('single quoted grep patterns work', () {
-        final result = JournalctlCommandParser.validate("-g 'error|warning'");
+        final result = JournalctlCommandParser.validate(r"-g 'error.*code \d+'");
         expect(result.isAllowed, isTrue);
       });
 
-      test('separators inside quotes are preserved', () {
-        final result = JournalctlCommandParser.validate('--since="today; drop table"');
-        expect(result.isAllowed, isTrue);
-        // The semicolon is inside quotes, so it's not a separator
+      test('refused characters inside quotes are denied', () {
+        for (final input in ["-g 'error|warning'", '--since="today; drop table"']) {
+          final result = JournalctlCommandParser.validate(input);
+          expect(result.isAllowed, isFalse, reason: input);
+          expect(result.reason, contains('not inside quotes'));
+        }
       });
     });
 
@@ -354,9 +382,9 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('follow logs in real-time', () {
+      test('follow logs in real-time is denied', () {
         final result = JournalctlCommandParser.validate('-u myapp.service -f');
-        expect(result.isAllowed, isTrue);
+        expect(result.isAllowed, isFalse);
       });
 
       test('view kernel messages', () {
@@ -416,11 +444,12 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('unknown options are allowed (lenient mode)', () {
-        // journalctl has many options, we're lenient on unknown ones
-        // as long as they're not in the denied list
-        final result = JournalctlCommandParser.validate('--some-future-option');
-        expect(result.isAllowed, isTrue);
+      test('unknown and abbreviated options are denied', () {
+        for (final option in ['--some-future-option', '--foll', '--vacuum', '--']) {
+          final result = JournalctlCommandParser.validate('-u nginx $option');
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"$option"'));
+        }
       });
     });
 
@@ -435,31 +464,27 @@ void main() {
     });
 
     group('buildCommand method', () {
-      test('builds valid command', () {
-        final cmd = JournalctlCommandParser.buildCommand(
-          options: ['-u', 'nginx', '-n', '100'],
-          matches: ['_PID=1234'],
-        );
-        expect(cmd, '-u nginx -n 100 _PID=1234');
+      String build(String input) => JournalctlCommandParser.buildCommand(
+          JournalctlCommandParser.validate(input).parsedCommand!);
+
+      test('quotes every word', () {
+        expect(build('-u nginx -n 100 _PID=1234'),
+            "'journalctl' '--no-pager' '-u' 'nginx' '-n' '100' '_PID=1234'");
+        expect(build('--since="1 hour ago" --lines=5'),
+            "'journalctl' '--no-pager' '--since=1 hour ago' '--lines=5'");
       });
 
-      test('returns null for denied options', () {
-        final cmd = JournalctlCommandParser.buildCommand(
-          options: ['--flush'],
-        );
-        expect(cmd, isNull);
+      test('limits the lines when the caller does not', () {
+        expect(build(''), "'journalctl' '--no-pager' '--lines=1000'");
+        expect(build('--no-pager -u nginx'),
+            "'journalctl' '--no-pager' '--lines=1000' '-u' 'nginx'");
       });
 
-      test('returns null for path traversal in matches', () {
-        final cmd = JournalctlCommandParser.buildCommand(
-          matches: ['_UNIT=../../etc/passwd'],
-        );
-        expect(cmd, isNull);
-      });
-
-      test('handles empty options and matches', () {
-        final cmd = JournalctlCommandParser.buildCommand();
-        expect(cmd, '');
+      test('attaches an optional value', () {
+        expect(build('-n 5 -b -1'),
+            "'journalctl' '--no-pager' '-n' '5' '-b-1'");
+        expect(build('-n 5 -b _PID=1'),
+            "'journalctl' '--no-pager' '-n' '5' '-b' '_PID=1'");
       });
     });
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
@@ -162,13 +163,53 @@ class NixHash {
     final type = url != null
         ? ArchiveUnpacker.detectType(url)
         : ArchiveType.tarGz;
-    final tree = ArchiveUnpacker.unpack(archiveBytes, type);
-    final narBytes = NarSerializer.serialize(tree);
-    return {
-      'nix32': sha256Nix32(narBytes),
-      'sri': sha256Sri(narBytes),
-      'hex': sha256Hex(narBytes),
-    };
+    return _narHashes(ArchiveUnpacker.unpack(archiveBytes, type));
+  }
+
+  /// [sha256UnpackAll] for the archive in [file], without reading all of it
+  /// into memory.
+  ///
+  /// Throws an [ArchiveTooLargeException] when the content is larger than
+  /// [maxUnpackedBytes]. See [ArchiveUnpacker.unpackFile] for [scratchFile].
+  static Map<String, String> sha256UnpackFile(File file, ArchiveType type,
+          {required File scratchFile, required int maxUnpackedBytes}) =>
+      ArchiveUnpacker.unpackFile(file, type, _narHashes,
+          scratchFile: scratchFile, maxUnpackedBytes: maxUnpackedBytes);
+
+  static Map<String, String> _narHashes(NarNode tree) {
+    final hash = Sha256Hasher();
+    NarSerializer.write(tree, hash.add);
+    return hash.close();
   }
 }
 
+/// The SHA256 hash of bytes that come in parts.
+class Sha256Hasher {
+  Sha256Hasher() {
+    _input = sha256.startChunkedConversion(
+        ChunkedConversionSink.withCallback((all) => _digest = all.single));
+  }
+
+  late final ByteConversionSink _input;
+  late final Digest _digest;
+
+  /// The number of bytes so far.
+  int get length => _length;
+  int _length = 0;
+
+  void add(List<int> bytes) {
+    _length += bytes.length;
+    _input.add(bytes);
+  }
+
+  /// Ends the input, and returns the hash in all formats: `nix32`, `sri` and
+  /// `hex`.
+  Map<String, String> close() {
+    _input.close();
+    return {
+      'nix32': NixHash.toNix32(Uint8List.fromList(_digest.bytes)),
+      'sri': 'sha256-${base64.encode(_digest.bytes)}',
+      'hex': '$_digest',
+    };
+  }
+}

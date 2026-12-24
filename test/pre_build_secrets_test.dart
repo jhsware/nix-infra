@@ -133,7 +133,7 @@ void main() {
   });
 
   group('substitute() - Nix comments', () {
-    test('placeholders in comments are left alone with skipNixComments', () {
+    test('placeholders in comments are left alone with isNix', () {
       final expectedSecrets = <String>[];
       final expectedNetrcSecrets = <String>[];
       const input = '''
@@ -146,7 +146,7 @@ host = "[%%nodeName%%]"; # [%%nodeName%%]
       final result = substitute(input, {'nodeName': 'worker001'},
           expectedSecrets: expectedSecrets,
           expectedNetrcSecrets: expectedNetrcSecrets,
-          skipNixComments: true);
+          isNix: true);
 
       expect(expectedSecrets, equals(['db-password']));
       expect(expectedNetrcSecrets, isEmpty);
@@ -164,7 +164,7 @@ host = "worker001"; # [%%nodeName%%]
           'url = "https://example.com/#top"; key = "[%%secrets/api-key%%]";',
           {},
           expectedSecrets: expectedSecrets,
-          skipNixComments: true);
+          isNix: true);
 
       expect(result,
           equals('url = "https://example.com/#top"; key = "api-key";'));
@@ -175,13 +175,13 @@ host = "worker001"; # [%%nodeName%%]
       final expectedSecrets = <String>[];
       final result = substitute(
           "script = ''\n  # token: [%%secrets/token%%]\n'';", {},
-          expectedSecrets: expectedSecrets, skipNixComments: true);
+          expectedSecrets: expectedSecrets, isNix: true);
 
       expect(result, equals("script = ''\n  # token: token\n'';"));
       expect(expectedSecrets, equals(['token']));
     });
 
-    test('without skipNixComments, comments are substituted as before', () {
+    test('without isNix, comments are substituted as before', () {
       final expectedSecrets = <String>[];
       final result =
           substitute('# [%%secrets/a%%]', {}, expectedSecrets: expectedSecrets);

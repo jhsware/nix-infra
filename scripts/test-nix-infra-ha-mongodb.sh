@@ -163,7 +163,7 @@ if [ "$CMD" = "port-forward" ]; then
   IFS=: read -r LOCAL_PORT REMOTE_PORT <<< "$PORT_MAPPING"
   IFS=$OLD_IFS  # Restore IFS to original value
 
-  $NIX_INFRA cluster port-forward -d "$WORK_DIR" --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster port-forward -d "$WORK_DIR" \
     --target="$TARGET" \
     --local-port="$LOCAL_PORT" \
     --remote-port="$REMOTE_PORT"
@@ -299,7 +299,7 @@ if [ "$CMD" = "create" ]; then
   # We split the provisioning calls so we can select --placement-groups
   # where it makes sense. Since provisioning takes a while we run
   # them in parallel as background jobs.
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -307,7 +307,7 @@ if [ "$CMD" = "create" ]; then
       --node-names="$CTRL" \
       --placement-group="ctrl-plane" &
   pid1=$!
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -315,7 +315,7 @@ if [ "$CMD" = "create" ]; then
       --node-names="$SERVICE" \
       --placement-group="service-workers" &
   pid2=$!
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -330,35 +330,35 @@ if [ "$CMD" = "create" ]; then
 
   _provision=$(date +%s)
 
-  $NIX_INFRA cluster init-ctrl -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-ctrl -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --cluster-uuid="d6b76143-bcfa-490a-8f38-91d79be62fab" \
       --target="$CTRL"
 
   _init_ctrl=$(date +%s)
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="registry001" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="worker001 worker002" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="backends services" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="service001 service002 service003" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="services" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="ingress001" \
       --node-module="node_types/ingress_node.nix" \

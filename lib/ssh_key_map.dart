@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dotenv/dotenv.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:nix_infra/key_file_mode.dart';
 import 'package:nix_infra/types.dart';
 
 // The key map of the agent mode (docs/design/ssh_agent_keys.md §4.1, §4.2):
@@ -159,7 +160,8 @@ final class SshKeyMapException implements Exception {
 }
 
 /// Reads the key map at [path]. The file is read at each call; nothing is
-/// cached, so the caller may replace the file between two calls.
+/// cached, so the caller may replace the file between two calls. Warns once
+/// when other users of the computer can access it (lib/key_file_mode.dart).
 ///
 /// Throws an [SshKeyMapException] when the file cannot be read, is not one
 /// JSON object, has another `version` than [sshKeyMapVersion], or has an
@@ -208,6 +210,8 @@ SshKeyMap loadSshKeyMap(String path) {
       nodes[key] = _entry(value, 'machine ${jsonEncode(key)}', fail);
     }
   }
+  // Who can write it chooses the key of a machine.
+  warnIfOthersHaveAccess(path, 'key map ($kSshKeyMapPathEnv)');
   return SshKeyMap(defaultEntry: defaultEntry, nodes: nodes);
 }
 

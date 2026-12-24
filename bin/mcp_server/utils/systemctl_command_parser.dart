@@ -1,16 +1,22 @@
-/// Parsed systemctl command with validation support
+import 'package:nix_infra/escape.dart';
+
+import 'strict_command.dart';
+
+/// A systemctl command that [SystemctlCommandParser.validate] accepted
 class ParsedSystemctlCommand {
   final String? command;
   final List<String> units;
-  final List<String> options;
-  final String rawInput;
+  final List<CheckedOption> checkedOptions;
 
-  ParsedSystemctlCommand({
-    this.command,
-    this.units = const [],
-    this.options = const [],
-    required this.rawInput,
+  // Private: only a checked command can reach buildCommand
+  ParsedSystemctlCommand._({
+    required this.command,
+    required this.units,
+    required this.checkedOptions,
   });
+
+  /// The options as words for systemctl
+  List<String> get options => [for (final o in checkedOptions) ...o.words];
 
   @override
   String toString() {
@@ -46,11 +52,10 @@ class SystemctlValidationResult {
 class SystemctlCommandParser {
   /// Commands that are safe (read-only, query-only operations)
   static const Set<String> allowedCommands = {
-    // Query commands
+    // Query commands (not `help`: it starts `man`, also with --no-pager)
     'status',
     'show',
     'cat',
-    'help',
 
     // List commands
     'list-units',
@@ -146,352 +151,110 @@ class SystemctlCommandParser {
     'service-watchdogs',
   };
 
-  /// Options that are safe for read operations
-  static const Set<String> safeOptions = {
-    // Output formatting
-    '-t', '--type',
-    '-a', '--all',
-    '--state',
-    '-l', '--full',
-    '-r', '--recursive',
-    '--reverse',
-    '--after',
-    '--before',
-    '-n', '--lines',
-    '-o', '--output',
-    '--plain',
-    '--no-legend',
-    '--no-pager',
-    '-q', '--quiet',
-    '-H', '--host',
-    '-M', '--machine',
-    '--user',
-    '--system',
-    '--global',
-    '-p', '--property',
-    '--value',
-    '--failed',
-    '--now', // Only safe when used with query commands
-    '--runtime',
-    '-f', '--force', // Only safe in query context
-    '--show-types',
-    '--job-mode',
-    '--fail',
-    '--no-block',
-    '--wait',
-    '--no-wall',
-    '--no-reload',
-    '--no-ask-password',
-    '--kill-who',
-    '--signal',
-    '-i', '--ignore-inhibitors',
-    '--firmware-setup',
-    '--boot-loader-menu',
-    '--boot-loader-entry',
-    '--check-inhibitors',
-    '--dry-run', // Safe - preview only
-    '--timestamp',
-    '--mkdir',
-    '-h', '--help',
-    '--version',
-    '--no-warn',
-    '--marked',
-    '--with-dependencies',
-    '--json',
-    '--legend',
+  /// The options that a caller may use: they choose what is shown and how.
+  static const List<OptionSpec> allowedOptions = [
+    // Which units
+    OptionSpec.value(['-t', '--type']),
+    OptionSpec.value(['--state']),
+    OptionSpec.flag(['--failed']),
+    OptionSpec.flag(['-a', '--all']),
+    OptionSpec.flag(['-r', '--recursive']),
+    OptionSpec.flag(['--reverse']),
+    OptionSpec.flag(['--after']),
+    OptionSpec.flag(['--before']),
+    OptionSpec.flag(['--with-dependencies']),
+    OptionSpec.flag(['--user']),
+    OptionSpec.flag(['--system']),
+    OptionSpec.flag(['--global']),
+
+    // What is shown of them
+    OptionSpec.value(['-p', '--property']),
+    OptionSpec.value(['-P']),
+    OptionSpec.flag(['--value']),
+    OptionSpec.flag(['--show-types']),
+    OptionSpec.value(['-n', '--lines'], pattern: r'\d+'),
+
+    // Output
+    OptionSpec.value(['-o', '--output']),
+    OptionSpec.value(['--timestamp']),
+    OptionSpec.flag(['-l', '--full']),
+    OptionSpec.flag(['--plain']),
+    OptionSpec.value(['--legend']),
+    OptionSpec.flag(['--no-legend']),
+    OptionSpec.flag(['--no-pager']),
+    OptionSpec.flag(['-q', '--quiet']),
+    OptionSpec.flag(['--no-warn']),
+
+    OptionSpec.flag(['-h', '--help']),
+    OptionSpec.flag(['--version']),
+  ];
+
+  static const _otherMachine = 'it reaches another machine; use "target"';
+  static const _otherFileSystem = 'it reads another file system';
+
+  /// Why some options are not in [allowedOptions].
+  static const Map<String, String> refusedOptions = {
+    '-H': _otherMachine,
+    '--host': _otherMachine,
+    '-M': _otherMachine,
+    '--machine': _otherMachine,
+    '--root': _otherFileSystem,
+    '--image': _otherFileSystem,
   };
 
-  /// Options that could be dangerous (modify state)
-  static const Set<String> dangerousOptions = {
-    '--root', // Operates on different root filesystem
-  };
+  /// A unit name, or a pattern for unit names (`*`, `?`), which systemd reads
+  /// itself.
+  static final _unitPattern = RegExp(r'^[a-zA-Z0-9._@:\-*?]+$');
 
   /// Parses and validates a systemctl command string
   /// Returns a validation result indicating if the command is allowed
   static SystemctlValidationResult validate(String input) {
-    final trimmed = input.trim();
-    if (trimmed.isEmpty) {
-      return SystemctlValidationResult.denied('Empty command');
+    try {
+      final words = splitStrict(input);
+      if (words.isEmpty) {
+        return SystemctlValidationResult.denied('Empty command');
+      }
+      final checked =
+          checkOptions(words, allowedOptions, refused: refusedOptions);
+      return _validateOperands(checked);
+    } on StrictCommandException catch (e) {
+      return SystemctlValidationResult.denied(e.reason);
     }
-
-    // Check for command chaining attempts
-    if (_containsCommandChaining(trimmed)) {
-      return SystemctlValidationResult.denied(
-        'Command chaining (;, &&, ||, |) is not allowed for security reasons',
-      );
-    }
-
-    // Check for shell expansion attempts
-    if (_containsShellExpansion(trimmed)) {
-      return SystemctlValidationResult.denied(
-        'Shell expansion (\$, `, subshells) is not allowed for security reasons',
-      );
-    }
-
-    // Tokenize the command
-    final tokens = _tokenize(trimmed);
-    if (tokens.isEmpty) {
-      return SystemctlValidationResult.denied('Empty command after parsing');
-    }
-
-    // Parse into command, options, and units
-    final parsed = _parseTokens(tokens, trimmed);
-
-    // Validate the command
-    return _validateParsedCommand(parsed);
   }
 
-  /// Check for command chaining attempts
-  static bool _containsCommandChaining(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
+  static SystemctlValidationResult _validateOperands(CheckedWords checked) {
+    // Without a command, systemctl defaults to list-units, which is safe
+    final command = checked.operands.firstOrNull?.toLowerCase();
+    final units = checked.operands.skip(1).toList();
 
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\') {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote) {
-        // Check for dangerous characters
-        if (char == ';' || char == '|') return true;
-        if (char == '&' && next == '&') return true;
-        if (char == '|' && next == '|') return true;
-      }
-    }
-
-    return false;
-  }
-
-  /// Check for shell expansion attempts
-  static bool _containsShellExpansion(String input) {
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-      final next = i + 1 < input.length ? input[i + 1] : null;
-
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      // Inside single quotes, no expansion occurs
-      if (inSingleQuote) continue;
-
-      // Check for expansion characters
-      if (char == '\$') return true;
-      if (char == '`') return true;
-      if (char == '(' && next == '(') return true;
-    }
-
-    return false;
-  }
-
-  /// Tokenize command string respecting quotes
-  static List<String> _tokenize(String input) {
-    List<String> tokens = [];
-    StringBuffer current = StringBuffer();
-    bool inSingleQuote = false;
-    bool inDoubleQuote = false;
-    bool escaped = false;
-
-    void addToken() {
-      if (current.isNotEmpty) {
-        tokens.add(current.toString());
-        current.clear();
-      }
-    }
-
-    for (int i = 0; i < input.length; i++) {
-      final char = input[i];
-
-      if (escaped) {
-        current.write(char);
-        escaped = false;
-        continue;
-      }
-
-      if (char == '\\' && !inSingleQuote) {
-        escaped = true;
-        continue;
-      }
-
-      if (char == "'" && !inDoubleQuote) {
-        inSingleQuote = !inSingleQuote;
-        continue;
-      }
-
-      if (char == '"' && !inSingleQuote) {
-        inDoubleQuote = !inDoubleQuote;
-        continue;
-      }
-
-      if (!inSingleQuote && !inDoubleQuote && char.trim().isEmpty) {
-        addToken();
-        continue;
-      }
-
-      current.write(char);
-    }
-
-    addToken();
-    return tokens;
-  }
-
-  /// Parse tokens into structured command
-  static ParsedSystemctlCommand _parseTokens(List<String> tokens, String rawInput) {
-    String? command;
-    List<String> options = [];
-    List<String> units = [];
-    bool expectingOptionValue = false;
-    String? currentOption;
-
-    // Options that expect a value
-    const optionsWithValues = {
-      '-t', '--type',
-      '-n', '--lines',
-      '-o', '--output',
-      '-H', '--host',
-      '-M', '--machine',
-      '-p', '--property',
-      '--state',
-      '--signal',
-      '--kill-who',
-      '--job-mode',
-      '--timestamp',
-      '--boot-loader-menu',
-      '--boot-loader-entry',
-    };
-
-    for (final token in tokens) {
-      if (expectingOptionValue) {
-        options.add('$currentOption=$token');
-        expectingOptionValue = false;
-        currentOption = null;
-        continue;
-      }
-
-      if (token.startsWith('-')) {
-        // Handle combined option=value format
-        if (token.contains('=')) {
-          options.add(token);
-        } else if (optionsWithValues.contains(token)) {
-          expectingOptionValue = true;
-          currentOption = token;
-        } else {
-          options.add(token);
-        }
-      } else if (command == null) {
-        // First non-option token is the command
-        command = token.toLowerCase();
-      } else {
-        // Everything else is a unit name
-        units.add(token);
-      }
-    }
-
-    return ParsedSystemctlCommand(
-      command: command,
-      units: units,
-      options: options,
-      rawInput: rawInput,
-    );
-  }
-
-  /// Validate the parsed command
-  static SystemctlValidationResult _validateParsedCommand(ParsedSystemctlCommand parsed) {
-    // If no command specified, systemctl defaults to list-units which is safe
-    if (parsed.command == null) {
-      return SystemctlValidationResult.allowed(parsed);
-    }
-
-    final command = parsed.command!;
-
-    // Check if explicitly denied
     if (deniedCommands.contains(command)) {
       return SystemctlValidationResult.denied(
         'Command "$command" is not allowed - it modifies system state',
       );
     }
 
-    // Check if explicitly allowed
-    if (allowedCommands.contains(command)) {
-      // Validate options
-      final optionValidation = _validateOptions(parsed.options);
-      if (!optionValidation.isAllowed) {
-        return optionValidation;
-      }
-      return SystemctlValidationResult.allowed(parsed);
+    // Unknown command - deny by default for safety
+    if (command != null && !allowedCommands.contains(command)) {
+      return SystemctlValidationResult.denied(
+        'Command "$command" is not in the allowed list. '
+        'Only read-only commands are permitted: ${allowedCommands.join(", ")}',
+      );
     }
 
-    // Unknown command - deny by default for safety
-    return SystemctlValidationResult.denied(
-      'Command "$command" is not in the allowed list. '
-      'Only read-only commands are permitted: ${allowedCommands.join(", ")}',
-    );
-  }
-
-  /// Validate options
-  static SystemctlValidationResult _validateOptions(List<String> options) {
-    for (final option in options) {
-      // Extract the option name (handle --option=value format)
-      String optionName;
-      if (option.contains('=')) {
-        optionName = option.split('=').first;
-      } else {
-        optionName = option;
-      }
-
-      // Check for dangerous options
-      if (dangerousOptions.contains(optionName)) {
+    for (final unit in units) {
+      if (!_unitPattern.hasMatch(unit)) {
         return SystemctlValidationResult.denied(
-          'Option "$optionName" is not allowed for security reasons',
+          'Unit name "$unit" is not allowed. A unit name has letters, digits '
+          'and . _ @ : -, and * and ? in a pattern',
         );
       }
-
-      // We don't strictly validate against safeOptions since there are many
-      // harmless options we might not have listed. The main security comes
-      // from restricting commands, not options.
     }
 
-    return SystemctlValidationResult.allowed(null);
+    return SystemctlValidationResult.allowed(ParsedSystemctlCommand._(
+      command: command,
+      units: units,
+      checkedOptions: checked.options,
+    ));
   }
 
   /// Convenience method to check if a command string is allowed
@@ -499,44 +262,14 @@ class SystemctlCommandParser {
     return validate(input).isAllowed;
   }
 
-  /// Build a safe systemctl command string from validated components
-  static String? buildCommand({
-    required String? command,
-    List<String>? units,
-    List<String>? options,
-  }) {
-    // Validate the command first
-    final parts = <String>[];
-    
-    if (command != null) {
-      if (!allowedCommands.contains(command.toLowerCase())) {
-        return null;
-      }
-      parts.add(command);
-    }
-
-    if (units != null) {
-      for (final unit in units) {
-        // Basic sanitization - only allow alphanumeric, dash, underscore, dot, @
-        if (!_isValidUnitName(unit)) {
-          return null;
-        }
-        parts.add(unit);
-      }
-    }
-
-    if (options != null) {
-      parts.addAll(options);
-    }
-
-    return parts.join(' ');
-  }
-
-  /// Validate unit name format
-  static bool _isValidUnitName(String name) {
-    // Unit names should only contain safe characters
-    // Pattern: alphanumeric, dash, underscore, dot, @, and optionally colon for templates
-    final validPattern = RegExp(r'^[a-zA-Z0-9._@:\-]+$');
-    return validPattern.hasMatch(name) && !name.contains('..');
-  }
+  /// The shell command for [parsed], with every word quoted. This, and not
+  /// the text of the caller, is what runs on a node.
+  static String buildCommand(ParsedSystemctlCommand parsed) => shellCommand([
+        'systemctl',
+        '--no-pager',
+        if (parsed.command != null) parsed.command!,
+        for (final option in parsed.checkedOptions)
+          if (!option.isNamed('--no-pager')) ...option.words,
+        ...parsed.units,
+      ]);
 }

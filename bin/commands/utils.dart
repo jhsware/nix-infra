@@ -1,18 +1,23 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/providers/providers.dart';
+import 'package:nix_infra/secret_codec.dart';
+import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh_key_map.dart' show kSshKeyMapPathEnv;
+import 'package:nix_infra/types.dart';
 
-
-
+/// Asks for [label] and shows what is typed. Not for a secret: use
+/// [readPassword].
 String readInput(String label, bool batch) {
   // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
   String? inp;
   if (!batch) {
     stdout.write('Enter $label: ');
-    // TODO: Hide input
     inp = stdin.readLineSync();
   }
 
@@ -32,13 +37,13 @@ final caPasswordLabel = {
   ReadPasswordEnum.secrets: 'secrets',
 };
 
+/// Asks for an existing password, once. What is typed in a terminal is not
+/// shown; from a pipe one line is read.
 String readPassword(ReadPasswordEnum type, bool batch) {
   // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
   String? pwd;
   if (!batch) {
-    stdout.write('Enter ${caPasswordLabel[type]} password: ');
-    // TODO: Hide input
-    pwd = stdin.readLineSync();
+    pwd = _readHiddenLine('Enter ${caPasswordLabel[type]} password: ');
   }
 
   if (pwd == null || pwd == '') {
@@ -49,7 +54,92 @@ String readPassword(ReadPasswordEnum type, bool batch) {
   return pwd;
 }
 
-String getSecretsPassword(DotEnv env, bool batch) {
+/// Asks for a password that is set now, as [readPassword].
+///
+/// In a terminal it is asked twice, until both are the same: a typing error
+/// is not visible, and would lock the user out. From a pipe one line is read.
+String readNewPassword(ReadPasswordEnum type, bool batch) {
+  while (true) {
+    final pwd = readPassword(type, batch);
+    if (!stdin.hasTerminal) return pwd;
+    if (_readHiddenLine('Repeat ${caPasswordLabel[type]} password: ') == pwd) {
+      return pwd;
+    }
+    echo('The passwords are not the same, try again');
+  }
+}
+
+/// Writes [prompt] and reads a line from stdin. In a terminal the line is
+/// not shown, and the echo mode is restored afterwards, also on an error and
+/// on Ctrl-C (exit code 130).
+String? _readHiddenLine(String prompt) {
+  if (!stdin.hasTerminal) {
+    stdout.write(prompt);
+    return stdin.readLineSync();
+  }
+
+  final echoMode = stdin.echoMode;
+  _watchInterrupt(echoMode);
+  try {
+    stdin.echoMode = false;
+    stdout.write(prompt);
+    return stdin.readLineSync();
+  } finally {
+    stdin.echoMode = echoMode;
+    stdout.writeln(); // The line break that was typed is not shown either.
+  }
+}
+
+/// Starts [_restoreEchoOnInterrupt], and stops it when the event loop runs
+/// again, so when the prompt is done.
+///
+/// It needs its own isolate: `readLineSync` blocks this one, so a listener
+/// here would not run before the line is complete, and Ctrl-C would do
+/// nothing.
+void _watchInterrupt(bool echoMode) {
+  final port = RawReceivePort();
+  port.handler = (SendPort stop) {
+    stop.send(null);
+    port.close();
+  };
+  unawaited(Isolate.spawn(_restoreEchoOnInterrupt, (port.sendPort, echoMode))
+      // Without the watcher Ctrl-C still ends the program.
+      .then((_) {}, onError: (_) => port.close()));
+}
+
+/// The isolate of [_watchInterrupt]: on Ctrl-C it sets the echo mode of the
+/// terminal to the second value of [args] and exits with 130. It sends a port
+/// to the first value of [args]; a message to that port ends it.
+void _restoreEchoOnInterrupt((SendPort, bool) args) {
+  final (started, echoMode) = args;
+  final interrupts = ProcessSignal.sigint.watch().listen((_) {
+    stdin.echoMode = echoMode;
+    stdout.writeln();
+    exit(130);
+  });
+  final stop = ReceivePort();
+  stop.listen((_) {
+    interrupts.cancel();
+    stop.close();
+  });
+  started.send(stop.sendPort);
+}
+
+/// Whether the files key of [workingDir] is set by the command that asks for
+/// it: no secret file there needs a key yet.
+bool isNewSecretsPassword(Directory workingDir) =>
+    !listSecretFiles(workingDir).any((row) =>
+        row.secretFormat == SecretFileFormat.v2 ||
+        row.secretFormat == SecretFileFormat.opensslSalted);
+
+/// Whether [env] gives the files key, so [getSecretsPassword] does not ask.
+bool hasSecretsPassword(DotEnv env) =>
+    ['SECRETS_PASS', 'SECRETS_PWD'].any((name) => env[name]?.isNotEmpty ?? false);
+
+/// The files key: `SECRETS_PASS` of [env], else `SECRETS_PWD` (deprecated),
+/// else asked for. With [isNew] (see [isNewSecretsPassword]) it is asked for
+/// twice.
+String getSecretsPassword(DotEnv env, bool batch, {bool isNew = false}) {
 
   // 1. Check SECRETS_PASS first (preferred)
   final fromPass = env['SECRETS_PASS'];
@@ -66,7 +156,9 @@ String getSecretsPassword(DotEnv env, bool batch) {
   }
 
   // 3. Fall back to interactive prompt
-  return readPassword(ReadPasswordEnum.secrets, batch);
+  return isNew
+      ? readNewPassword(ReadPasswordEnum.secrets, batch)
+      : readPassword(ReadPasswordEnum.secrets, batch);
 }
 
 /// The SSH key name of a command: --ssh-key of the parent command, else a
@@ -141,14 +233,45 @@ ArgResults? ancestorArgsWithOption(Command command, String name) {
   return declaredBy;
 }
 
+/// The names in [value], which are separated by spaces, each once. Throws an
+/// [Exception] that names [what], the option, when there is none.
+List<String> splitNames(String? value, {required String what}) {
+  final names = {
+    for (final name in (value ?? '').split(' '))
+      if (name.isNotEmpty) name,
+  };
+  if (names.isEmpty) throw Exception('No names in $what');
+  return names.toList();
+}
 
-void areYouSure(String txt, bool batch) {
-  // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
+/// [node] for the list of a question: its name, address and provider.
+String describeNode(ClusterNode node, InfrastructureProvider provider) =>
+    '${node.name} (${node.ipAddr}, ${provider.providerName})';
+
+/// Prints [affected], one per line, and asks [txt]. Every answer other than
+/// `y` or `yes` ends the program with exit code 1.
+///
+/// [affected] names what the command changes. The caller prints a heading
+/// for it first. With [batch] it is printed too, but nothing is asked.
+///
+/// Throws an [Exception] that names `--batch` when stdin is not a terminal:
+/// then nobody can answer.
+void areYouSure(String txt, bool batch, {List<String> affected = const []}) {
+  for (final item in affected) {
+    echo('  $item');
+  }
   if (batch) return;
 
+  if (!stdin.hasTerminal) {
+    throw Exception('This command asks for a confirmation, but there is no '
+        'terminal to answer in. Nothing was changed. Pass --batch to run it '
+        'without the question.\nThe question was: $txt');
+  }
+
+  // TODO: Consider using (interact)[https://github.com/frencojobs/interact] for input
   stdout.write('$txt [y/n] ');
-  final inp = stdin.readLineSync();
-  if (inp != 'y') {
+  final answer = stdin.readLineSync()?.trim();
+  if (answer != 'y' && answer != 'yes') {
     echo('Aborted');
     exit(1);
   }

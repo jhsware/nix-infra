@@ -147,40 +147,109 @@ servers:
     });
 
     final ssh = findSshTool('ssh');
-    test('ssh with the command line of sshCommand logs in with that key',
+    // The second socket has a path as the one of 1Password, with a blank.
+    for (final socketName in ['the agent socket', null]) {
+      test(
+          'ssh with the command line of sshCommand logs in with that key'
+          '${socketName == null ? '' : ' (socket "$socketName")'}', () async {
+        final String? socket;
+        if (socketName == null) {
+          socket = null;
+        } else {
+          socket = path.join(project.path, socketName);
+          Link(socket).createSync(env.agentSocket);
+        }
+        final node = await listed({
+          'version': 1,
+          'default': {'agent_key': fp('ed25519')},
+        }, socket: socket);
+        final mark = env.sshdLogMark;
+        String? keyFile;
+
+        final result = await withSshCommand(project, node, (command) {
+          keyFile = command.publicKeyFile;
+          // The test user, the port of the test sshd and no ssh config of the
+          // developer; the options of nix-infra are kept as they are. A user
+          // given with -o before root@<ip> wins over it.
+          return Process.run(
+              ssh!,
+              [
+                '-F', '/dev/null', '-o', 'User=${env.user}', //
+                '-p', '${env.port}',
+                '-o', 'BatchMode=yes', '-o', 'UserKnownHostsFile=/dev/null',
+                ...command.arguments,
+                'echo ok',
+              ],
+              environment: {'PATH': Platform.environment['PATH'] ?? ''},
+              includeParentEnvironment: false);
+        });
+
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        expect('${result.stdout}', contains(RegExp(r'^ok$', multiLine: true)));
+        expect(File(keyFile!).existsSync(), isFalse,
+            reason: 'the public key file is deleted after the command');
+        final accepted = await env.waitForSshdLog(
+            (l) => l.contains('Accepted publickey'),
+            from: mark);
+        expect(accepted, contains(fp('ed25519')));
+        final offered = offeredKeys(mark);
+        expect(names(offered, 'rsa'), isFalse,
+            reason: 'only the key of the map is offered:\n$offered');
+      }, skip: ssh == null ? 'ssh not on PATH' : false);
+    }
+
+    test('ssh with a key file offers that key only, not those of an agent',
         () async {
-      final node = await listed({
-        'version': 1,
-        'default': {'agent_key': fp('ed25519')},
-      });
-      final mark = env.sshdLogMark;
-      String? keyFile;
+      // sshd does not accept the key file, but both keys of the agent.
+      final keyFile = File(path.join(project.path, 'ssh', 'file-key'))
+        ..parent.createSync();
+      final made = await Process.run(findSshTool('ssh-keygen')!, [
+        '-q', '-t', 'ed25519', '-N', '', '-C', 'file-key', '-f', keyFile.path, //
+      ]);
+      expect(made.exitCode, 0, reason: '${made.stderr}');
+      final chosen = sshKeyFingerprint(base64.decode(
+          File('${keyFile.path}.pub').readAsStringSync().split(' ')[1]));
+      final node = ClusterNode('local', '127.0.0.1', 1, 'file-key');
 
-      final result = await withSshCommand(project, node, (command) {
-        keyFile = RegExp(r'-i "([^"]+)"').firstMatch(command)!.group(1);
-        // The test user, the port of the test sshd and no ssh config of the
-        // developer; the options of nix-infra are kept as they are. A user
-        // given with -o before root@<ip> wins over it.
-        final testCommand = command.replaceFirst(
-            'ssh ',
-            '$ssh -F /dev/null -o User=${env.user} -p ${env.port} '
-                '-o BatchMode=yes -o UserKnownHostsFile=/dev/null ');
-        return Process.run('/bin/sh', ['-c', '$testCommand "echo ok"'],
-            environment: {'PATH': Platform.environment['PATH'] ?? ''},
-            includeParentEnvironment: false);
-      });
+      /// The exit code of `ssh`, and the fingerprints that sshd saw. The first
+      /// value of an option wins, so [first] replaces options of nix-infra.
+      Future<(int, Set<String>)> login({List<String> first = const []}) async {
+        final mark = env.sshdLogMark;
+        final result = await withSshCommand(
+            project,
+            node,
+            (command) => Process.run(
+                ssh!,
+                [
+                  '-F', '/dev/null', '-o', 'User=${env.user}', //
+                  '-p', '${env.port}', '-o', 'BatchMode=yes',
+                  '-o', 'UserKnownHostsFile=/dev/null',
+                  ...first,
+                  ...command.arguments,
+                  'echo ok',
+                ],
+                environment: {
+                  'PATH': Platform.environment['PATH'] ?? '',
+                  'SSH_AUTH_SOCK': env.agentSocket,
+                },
+                includeParentEnvironment: false));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final seen = RegExp(r'SHA256:[A-Za-z0-9+/]+')
+            .allMatches(offeredKeys(mark))
+            .map((m) => m[0]!);
+        return (result.exitCode, seen.toSet());
+      }
 
-      expect(result.exitCode, 0, reason: '${result.stderr}');
-      expect('${result.stdout}', contains(RegExp(r'^ok$', multiLine: true)));
-      expect(File(keyFile!).existsSync(), isFalse,
-          reason: 'the public key file is deleted after the command');
-      final accepted = await env.waitForSshdLog(
-          (l) => l.contains('Accepted publickey'),
-          from: mark);
-      expect(accepted, contains(fp('ed25519')));
-      final offered = offeredKeys(mark);
-      expect(names(offered, 'rsa'), isFalse,
-          reason: 'only the key of the map is offered:\n$offered');
+      final (exitCode, offered) = await login();
+      expect(offered, {chosen});
+      expect(exitCode, 255);
+
+      // The agent runs: without the options ssh logs in with one of its keys.
+      final (otherExitCode, otherOffered) = await login(first: [
+        '-o', 'IdentitiesOnly=no', '-o', 'IdentityAgent=SSH_AUTH_SOCK', //
+      ]);
+      expect(otherExitCode, 0);
+      expect(otherOffered.intersection({fp('rsa'), fp('ed25519')}), isNotEmpty);
     }, skip: ssh == null ? 'ssh not on PATH' : false);
 
     test(

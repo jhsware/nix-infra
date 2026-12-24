@@ -167,7 +167,8 @@ class MigrateCommand extends Command {
 
     if (dryRun) return;
 
-    final oldKey = getSecretsPassword(env, batch);
+    final oldKey = getSecretsPassword(env, batch,
+        isNew: isNewSecretsPassword(workingDir));
     if (newKey != null && newKey == oldKey) {
       echo('ERROR! $newKeyEnv holds the same key as SECRETS_PASS');
       exit(2);
@@ -221,16 +222,18 @@ class StoreCommand extends Command {
   @override
   final name = 'store';
   @override
-  final description = 'Store a secret';
+  final description = 'Store a secret (from stdin, --secret-file or --secret)';
 
   StoreCommand() {
     argParser.addFlag('batch', defaultsTo: false);
     argParser.addFlag('overwrite',
         defaultsTo: false, help: 'Replace an existing secret with this name');
     argParser.addOption('secret',
-        help: 'Secret value as a string (for single-line secrets)');
+        help: 'Secret value as a string (one line only). Other programs on '
+            'this computer can see it (ps), and it stays in the shell '
+            'history: prefer --secret-file or stdin');
     argParser.addOption('secret-file',
-        help: 'Path to a file containing the secret (for multi-line secrets)');
+        help: 'Path to a file containing the secret');
     argParser.addOption('name', mandatory: true);
   }
 
@@ -246,13 +249,33 @@ class StoreCommand extends Command {
     final String? secretFilePath = argResults!['secret-file'];
     final String secretName = argResults!['name'];
 
+    // The args parser does not take `--secret=<value>` as an option when the
+    // value has a line break: it becomes an argument, and the secret would be
+    // read from stdin instead. Do not print the argument, it holds the value.
+    if (argResults!.rest.isNotEmpty) {
+      echo('ERROR! Unexpected argument. A secret with several lines cannot be '
+          'given with --secret=<value>: use --secret-file or pipe it via stdin.');
+      exit(2);
+    }
+
+    // stdin holds the secret, so the files key cannot be asked for there.
+    if (secretOption == null &&
+        secretFilePath == null &&
+        !stdin.hasTerminal &&
+        !hasSecretsPassword(env)) {
+      echo('ERROR! With the secret on stdin, the files key cannot be asked '
+          'for: set SECRETS_PASS in the environment or in .env.');
+      exit(2);
+    }
+
     // Resolve secret value from --secret, --secret-file, or stdin
     final String secret = await resolveSecret(
       secretOption: secretOption,
       secretFilePath: secretFilePath,
     );
 
-    final secretsPwd = getSecretsPassword(env, batch);
+    final secretsPwd = getSecretsPassword(env, batch,
+        isNew: isNewSecretsPassword(workingDir));
 
     try {
       await saveSecret(workingDir, secretsPwd, secretName, secret,
@@ -326,12 +349,18 @@ Future<String> resolveSecret({
 
   // Try reading from stdin (for piped input)
   if (!stdin.hasTerminal) {
-    final input = await stdin.transform(const SystemEncoding().decoder).join();
+    final String input;
+    try {
+      input = await stdin.transform(const SystemEncoding().decoder).join();
+    } on FormatException {
+      echo('ERROR! The secret on stdin is not UTF-8 text');
+      exit(2);
+    }
     if (input.isNotEmpty) {
       return input;
     }
   }
 
-  echo('ERROR! No secret provided. Use --secret, --secret-file, or pipe via stdin');
+  echo('ERROR! No secret provided. Use --secret-file, pipe via stdin, or --secret');
   exit(2);
 }

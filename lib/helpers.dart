@@ -1,11 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:dotenv/dotenv.dart';
 import 'package:path/path.dart' as path;
 
 import 'package:ansi_escapes/ansi_escapes.dart';
+import 'package:nix_infra/escape.dart';
+import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/nix_comments.dart';
+import 'package:nix_infra/provision_plan.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -61,29 +65,61 @@ final writeCreateMode = SftpFileOpenMode.write |
     SftpFileOpenMode.create |
     SftpFileOpenMode.truncate;
 
+final _placeholder = RegExp(r'\[%%(.*?)%%\]');
+
 /// Replaces the `[%%<key>%%]` placeholders in [contents].
 ///
 /// `[%%secrets/<name>%%]` and `[%%secrets.netrc/<name>%%]` become `<name>`,
 /// and the name is added to [expectedSecrets] (and, for netrc secrets, to
 /// [expectedNetrcSecrets]). Other keys are replaced with their value in
-/// [substitutions]; unknown keys are left as they are.
+/// [substitutions] or [nixExpressions]; unknown keys are left as they are.
 ///
-/// With [skipNixComments], [contents] is Nix source and the placeholders in
-/// its comments are left as they are: they are not replaced and not added to
-/// the lists. A comment that shows the syntax, such as
-/// `# [%%secrets/<name>%%]`, is then not taken for a secret.
+/// With [isNix], [contents] is Nix source:
+///
+/// - The placeholders in its comments are left as they are: they are not
+///   replaced and not added to the lists. A comment that shows the syntax,
+///   such as `# [%%secrets/<name>%%]`, is then not taken for a secret.
+/// - A value of [substitutions] is escaped for the place where the
+///   placeholder stands: in a `"..."` or a `''...''` string, Nix reads
+///   exactly the value. In code only a plain value is accepted (letters,
+///   digits and `._/+:=@-`, no `..` in a path).
+/// - A value of [nixExpressions] is Nix code that the caller built (see
+///   `nixStringLiteral` in lib/escape.dart). It is inserted as it is, and
+///   only in code.
+///
+/// Throws an [UnsafeValueException] that names the placeholder and [source],
+/// the file that [contents] comes from, for a value that cannot be used: also
+/// for each value with a control character.
+///
+/// Without [isNix] every value is inserted unchanged. Text for a shell, such
+/// as the variables of an action, is escaped where the command is built.
 String substitute(String contents, Map<String, String> substitutions,
     {List<String>? expectedSecrets,
     List<String>? expectedNetrcSecrets,
-    bool skipNixComments = false}) {
-  final comments =
-      skipNixComments ? nixComments(contents) : const <NixComment>[];
-  return contents.replaceAllMapped(RegExp(r'\[\%\%(.*?)\%\%\]'), (match) {
-    if (isInNixComment(comments, match.start)) return match.group(0)!;
-    final key = match.group(1);
+    Map<String, String> nixExpressions = const {},
+    bool isNix = false,
+    String? source}) {
+  // A key can hold any character of a node name, also a quote. It is not in
+  // the result, so it must not count when the strings are looked for.
+  final tokens = isNix
+      ? nixTokens(contents.replaceAllMapped(
+          _placeholder,
+          (match) => substitutions.containsKey(match[1]) ||
+                  nixExpressions.containsKey(match[1])
+              ? '[${'x' * (match[0]!.length - 2)}]'
+              : match[0]!))
+      : const <NixToken>[];
+
+  return contents.replaceAllMapped(_placeholder, (match) {
+    final placeholder = match[0]!;
+    final key = match[1]!;
+    final tokenIndex = isNix ? nixTokenIndexAt(tokens, match.start) : -1;
+    final context = isNix ? tokens[tokenIndex].context : null;
+    if (context == NixContext.comment) return placeholder;
+
     // Netrc secrets are deployed as encrypted files AND pre-decrypted into
     // combined-netrc before nixos-rebuild to solve the bootstrap problem.
-    if (key != null && key.startsWith('secrets.netrc/')) {
+    if (key.startsWith('secrets.netrc/')) {
       final secretName = key.split('/').last;
       expectedSecrets?.add(secretName);
       expectedNetrcSecrets?.add(secretName);
@@ -91,17 +127,100 @@ String substitute(String contents, Map<String, String> substitutions,
     }
     // Secrets are deployed as encrypted files in /root/secrets of target node
     // so they won't exist in substitions.
-    if (key != null && key.startsWith('secrets/')) {
+    if (key.startsWith('secrets/')) {
       final secretName = key.split('/').last;
       expectedSecrets?.add(secretName);
       return secretName;
     }
-    if (substitutions.containsKey(key)) {
-      return substitutions[key]!;
-    } else {
-      return match.group(0)!;
+
+    final what = source == null ? placeholder : '$placeholder in $source';
+    final expression = nixExpressions[key];
+    if (expression != null) {
+      if (isNix && context != NixContext.code) {
+        throw UnsafeValueException(
+            what, 'it is a Nix expression, which cannot stand in a string');
+      }
+      return expression;
     }
+    final value = substitutions[key];
+    if (value == null) return placeholder;
+    if (!isNix) return value;
+
+    checkNoControlChars(value, what);
+    if (context == NixContext.code) return _checkNixCodeValue(value, what);
+
+    // The template text around the placeholder can form an escape or an
+    // interpolation together with the value.
+    final token = tokens[tokenIndex];
+    final previous = tokenIndex == 0 ? null : tokens[tokenIndex - 1];
+    return _escapeInNixString(
+      value,
+      what,
+      indented: context == NixContext.indentedString,
+      isEscaped: token.start < match.start,
+      before: previous != null && previous.context == context
+          ? contents.substring(previous.start, previous.end)
+          : '',
+      after: contents.substring(match.end),
+    );
   });
+}
+
+final _plainNixCode = RegExp(r'^[A-Za-z0-9._/+:=@-]+$');
+
+/// Returns [value] when it can stand in Nix code without changing the
+/// expression around it, such as a node name in `./nodes/[%%nodeName%%].nix`.
+String _checkNixCodeValue(String value, String what) {
+  if (!_plainNixCode.hasMatch(value) || value.split('/').contains('..')) {
+    throw UnsafeValueException(
+        what,
+        'outside a string only letters, digits and ._/+:=@- are allowed, '
+        'and no ".." in a path',
+        value: value);
+  }
+  return value;
+}
+
+/// [value] escaped for a place in a Nix string, a `''...''` string when
+/// [indented] and else a `"..."` string.
+///
+/// [before] is the token of the string right before the value, or empty at
+/// the start of the string, and [after] is the text that follows. With
+/// [isEscaped] a backslash of the template escapes the first character of
+/// the value.
+String _escapeInNixString(String value, String what,
+    {required bool indented,
+    required bool isEscaped,
+    required String before,
+    required String after}) {
+  if (indented &&
+      before == "'" &&
+      (value.isEmpty || value.startsWith("'") || value.startsWith(r'$'))) {
+    // The quote before the value would join the quotes of the escape (or,
+    // without a value, the quote after it): '[%%x%%]' in a shell script.
+    return '\${${nixStringLiteral(value, what: what)}}';
+  }
+
+  var escaped = indented
+      ? value.replaceAllMapped(
+          RegExp(r"['$]"), (m) => m[0] == "'" ? r"''\'" : r"''$")
+      : escapeNixString(value, what: what);
+  if (isEscaped && (value.isEmpty || escaped != value)) {
+    throw UnsafeValueException(
+        what, 'it cannot stand after the backslash in the template',
+        value: value);
+  }
+  if (before == r'$') {
+    // `$` in the template and `{` in the value would be an interpolation.
+    if (value.startsWith('{')) {
+      escaped = indented ? "''\\$escaped" : '\\$escaped';
+    } else if (value.isEmpty && after.startsWith(RegExp(r'[{$]|\[%%'))) {
+      throw UnsafeValueException(
+          what, 'it cannot be empty after the "\$" in the template',
+          value: value);
+    }
+  }
+  return escaped;
 }
 
 Stream<Uint8List> convertToUint8List(Stream<List<int>> input) {
@@ -110,26 +229,32 @@ Stream<Uint8List> convertToUint8List(Stream<List<int>> input) {
 
 /// Sends the local file [localPath] to [remotePath].
 ///
-/// With [substitutions], the placeholders are replaced first (see
-/// [substitute]); in a `.nix` file the placeholders in comments are left
-/// as they are.
+/// With [substitutions] or [nixExpressions], the placeholders are replaced
+/// first (see [substitute]). In a `.nix` file the values are escaped and the
+/// placeholders in comments are left as they are. A value that cannot be
+/// used throws an error that names [localPath], and the remote file is not
+/// changed.
 Future<void> sftpSend(SftpClient sftp, String localPath, String remotePath,
     {Map<String, String>? substitutions,
+    Map<String, String>? nixExpressions,
     List<String>? expectedSecrets,
     List<String>? expectedNetrcSecrets}) async {
   final local = File(localPath);
-  final remote = await sftp.open(remotePath, mode: writeCreateMode);
-  if (substitutions == null) {
+  if (substitutions == null && nixExpressions == null) {
+    final remote = await sftp.open(remotePath, mode: writeCreateMode);
     final readStream = local.openRead();
     await remote.write(convertToUint8List(readStream));
   } else {
     // Do variable substitution [%%sshKeyPubPath%%] => { sshKeyPubPath }
-    final contents = await local.readAsString();
-    final newContents = substitute(contents, substitutions,
+    // Before the remote file is opened, because that empties it.
+    final contents = substitute(
+        await local.readAsString(), substitutions ?? const {},
         expectedSecrets: expectedSecrets,
         expectedNetrcSecrets: expectedNetrcSecrets,
-        skipNixComments: localPath.endsWith('.nix'));
-    await remote.writeBytes(Uint8List.fromList(utf8.encode(newContents)));
+        nixExpressions: nixExpressions ?? const {},
+        isNix: localPath.endsWith('.nix') || remotePath.endsWith('.nix'),
+        source: localPath);
+    await sftpWrite(sftp, contents, remotePath);
   }
 }
 
@@ -164,6 +289,22 @@ Future<void> sftpWrite(
 ) async {
   final remote = await sftp.open(remotePath, mode: writeCreateMode);
   await remote.writeBytes(Uint8List.fromList(utf8.encode(contents)));
+}
+
+/// Reads the text file [remotePath]. Null when it does not exist.
+Future<String?> sftpReadString(SftpClient sftp, String remotePath) async {
+  final SftpFile remote;
+  try {
+    remote = await sftp.open(remotePath);
+  } on SftpStatusError catch (e) {
+    if (e.code == 2) return null; // 2 = file not found
+    rethrow;
+  }
+  try {
+    return utf8.decode(await remote.readBytes(), allowMalformed: true);
+  } finally {
+    await remote.close();
+  }
 }
 
 Future<bool> sftpExists(
@@ -217,21 +358,23 @@ void printBar(int val) {
   }
 }
 
+/// Those of [nodes] that do not run NixOS, by their `/etc/os-release`.
+///
+/// Throws when a node cannot be reached. [debug] prints the system of each.
 Future<List<ClusterNode>> getServersWithoutNixos(
     Directory workingDir, Iterable<ClusterNode> nodes,
     {bool debug = false}) async {
-  List<ClusterNode> nodesWithUbuntu = [];
+  final withoutNixos = <ClusterNode>[];
   await Future.wait(nodes.map((node) async {
-    final res = await runCommandOverSsh(workingDir, node, 'uname -v');
-    if (res.contains('Ubuntu')) {
-      nodesWithUbuntu.add(node);
-      if (debug) echoDebug('- ${node.name}: Ubuntu');
-    } else {
-      if (debug) echoDebug('+ ${node.name}: NixOS');
+    final system = await readNodeSystem(workingDir, node);
+    final isNixos = system.kind == SystemKind.nixos;
+    if (!isNixos) withoutNixos.add(node);
+    if (debug) {
+      echoDebug('${isNixos ? '+' : '-'} ${node.name}: ${system.label}');
     }
   }));
 
-  return nodesWithUbuntu;
+  return withoutNixos;
 }
 
 class AsciiProgressBar {
@@ -255,57 +398,152 @@ class AsciiProgressBar {
   }
 }
 
+const _overlaySubnetsPrefix = '/coreos.com/network/subnets';
+
+/// The command on the control node [etcdNode] that prints the subnets that
+/// Flannel gave to the nodes, for [parseOverlayIps].
+String overlaySubnetsCommand(ClusterNode etcdNode) =>
+    etcdctlCommand(etcdNode.name, [
+      etcdEndpointOption(etcdNode),
+      'get',
+      '--prefix',
+      _overlaySubnetsPrefix,
+    ]);
+
+/// The key of a subnet in etcd: `<prefix>/<address>-<prefix length>`.
+final _overlaySubnetKey = RegExp('^${RegExp.escape(_overlaySubnetsPrefix)}'
+    r'/([^/]+)-[0-9]{1,3}$');
+
+/// The overlay address of each node of [cluster], by node name, from
+/// [etcdOutput], what [overlaySubnetsCommand] printed: a line with the key
+/// and a line with the value (JSON with a `PublicIP`) for each subnet.
+///
+/// Every node that runs Flannel can probably write there, so nothing in the
+/// text is trusted. An entry whose address is not an IP address, whose value
+/// has another form, or whose `PublicIP` belongs to no node of [cluster] is
+/// skipped, and [warn] gets a message. Throws an [Exception] when a node has
+/// two different overlay addresses, or two nodes have the same: then it is
+/// not clear which entry is right.
+Map<String, String> parseOverlayIps(
+  String etcdOutput,
+  Iterable<ClusterNode> cluster, {
+  void Function(String message) warn = echo,
+}) {
+  final overlayIps = <String, String>{};
+  final nodeNames = <InternetAddress, String>{};
+
+  void skip(String line, String reason) => warn('WARNING! Skipped the entry '
+      '${quoteForMessage(line)} of the overlay network in etcd: $reason');
+
+  void addEntry(String key, String value) {
+    final keyMatch = _overlaySubnetKey.firstMatch(key);
+    if (keyMatch == null) {
+      return skip(key,
+          'the key is not $_overlaySubnetsPrefix/<address>-<prefix length>');
+    }
+    final InternetAddress overlayIp;
+    try {
+      overlayIp =
+          InternetAddress(checkIpAddress(keyMatch[1]!, 'overlay address'));
+    } on UnsafeValueException catch (e) {
+      return skip(key, 'the address in the key: ${e.reason}');
+    }
+
+    Object? json;
+    try {
+      json = jsonDecode(value);
+    } on FormatException {
+      // Reported below.
+    }
+    if (json case {'PublicIP': final String publicIp}) {
+      final address = InternetAddress.tryParse(publicIp);
+      final node = address == null
+          ? null
+          : cluster
+              .where((node) => InternetAddress.tryParse(node.ipAddr) == address)
+              .firstOrNull;
+      if (node == null) {
+        return skip(key,
+            'no node has its PublicIP ${quoteForMessage(publicIp)}');
+      }
+
+      final known = overlayIps[node.name];
+      if (known != null && InternetAddress(known) != overlayIp) {
+        throw Exception('The node ${quoteForMessage(node.name)} has two '
+            'overlay addresses in etcd: $known and ${overlayIp.address}. '
+            'Delete the entry below $_overlaySubnetsPrefix that is wrong.');
+      }
+      final owner = nodeNames[overlayIp];
+      if (owner != null && owner != node.name) {
+        throw Exception('The nodes ${quoteForMessage(owner)} and '
+            '${quoteForMessage(node.name)} have the same overlay address in '
+            'etcd: ${overlayIp.address}. Delete the entry below '
+            '$_overlaySubnetsPrefix that is wrong.');
+      }
+      overlayIps[node.name] = overlayIp.address;
+      nodeNames[overlayIp] = node.name;
+    } else {
+      skip(key, 'its value is not JSON with a PublicIP');
+    }
+  }
+
+  String? key;
+  for (final line in const LineSplitter().convert(etcdOutput)) {
+    if (line.isEmpty) continue;
+    if (line.startsWith('/')) {
+      if (key != null) skip(key, 'it has no value');
+      key = line;
+    } else if (key == null) {
+      skip(line, 'it has no key');
+    } else {
+      addEntry(key, line);
+      key = null;
+    }
+  }
+  if (key != null) skip(key, 'it has no value');
+  return overlayIps;
+}
+
+/// The overlay address of each node of [cluster], by node name, read from
+/// etcd on the control node `etcd001`. See [parseOverlayIps].
 Future<Map<String, String>> getOverlayMeshIps(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
 ) async {
-  final etcdNode = cluster.firstWhere((node) => node.name == 'etcd001');
+  final etcdNode = cluster.where((node) => node.name == 'etcd001').firstOrNull;
+  if (etcdNode == null) {
+    throw Exception('The cluster has no node "etcd001". The overlay '
+        'addresses of the nodes are read from etcd on that node.');
+  }
+  final command = overlaySubnetsCommand(etcdNode);
   final SSHSocket connection = await waitAndGetSshConnection(etcdNode);
   final SSHClient sshClient =
       await getSshClient(workingDir, etcdNode, connection);
-  final res = await sshClient.run('''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/${etcdNode.name}-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/${etcdNode.name}-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${etcdNode.ipAddr}:2379 get --prefix /coreos.com/network/subnets
-    ''', stdout: true, stderr: true);
-  await closeSshQuietly(sshClient);
-  final resStr = utf8.decode(res);
-
-  Map<String, String> overlayIps = {};
-  String subnet = '';
-  for (final line in resStr.split('\n')) {
-    if (line.isEmpty) {
-      continue;
-    }
-
-    if (line.startsWith('/')) {
-      subnet = line.split('/').last;
-      continue;
-    }
-
-    if (line.startsWith('{')) {
-      final json = jsonDecode(line);
-      final nodeName = cluster.firstWhere((node) {
-        return node.ipAddr == json['PublicIP'];
-      }).name;
-      // overlayIps[nodeName] = {
-      //   'subnet': subnet,
-      //   'overlayIp': subnet.split('-').first,
-      // };
-      overlayIps[nodeName] = subnet.split('-').first;
-    }
+  final SSHRunResult result;
+  try {
+    result = await sshClient.runWithResult(command);
+  } finally {
+    await closeSshQuietly(sshClient);
+  }
+  if (result.exitCode != 0) {
+    // etcdctl writes its log first, and the error on the last line.
+    final errors = utf8.decode(result.stderr, allowMalformed: true).trim();
+    echo('WARNING! Reading the overlay addresses from etcd failed on '
+        '${etcdNode.name}: ${quoteForMessage(errors.split('\n').last)}');
   }
 
+  final overlayIps = parseOverlayIps(
+      utf8.decode(result.stdout, allowMalformed: true), cluster);
   echo(overlayIps.toString());
   return overlayIps;
 }
 
-String multi(Iterable<String> lines) {
-  return lines.toList().join('\n');
-}
+/// [bytes] random bytes as hexadecimal characters.
+String randomHex(int bytes) => List.generate(
+        bytes, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+    .join();
+
+final _random = Random.secure();
 
 /// The configuration of one nix-infra invocation: the variables of
 /// [envFile] (when it exists) overlaid with the process environment.
@@ -330,8 +568,17 @@ DotEnv envWithProcessPrecedence(File? envFile,
   return env;
 }
 
-/// Loads the configuration from [envFileName] (default `.env`, resolved
-/// relative to [workingDir]) and the process environment.
+/// Loads the configuration from an env file and the process environment.
+///
+/// The env file is:
+/// - `<workingDir>/.env` when [envFileName] is null. It is optional: when it
+///   does not exist, the result is the process environment only.
+/// - [envFileName] when it is an absolute path.
+/// - [envFileName] resolved against [workingDir] (not the current folder)
+///   when it is a relative path.
+///
+/// A file that was named must exist: throws an [Exception] with the resolved
+/// path when it does not. Pass null, not `'.env'`, for the optional default.
 ///
 /// A non-empty variable in the process environment wins over the same name
 /// in the file; an empty one does not hide a file value. See
@@ -339,11 +586,18 @@ DotEnv envWithProcessPrecedence(File? envFile,
 /// [Platform.environment] and exists for tests and library callers.
 Future<DotEnv> loadEnv(String? envFileName, Directory workingDir,
     {Map<String, String>? processEnvironment}) async {
-  envFileName ??= '.env';
-  final envFile = File(path.normalize('${workingDir.path}/$envFileName'));
+  final envFile = File(envFilePath(envFileName, workingDir));
+  if (envFileName != null && !envFile.existsSync()) {
+    throw Exception('The --env file does not exist: ${envFile.path}');
+  }
   return envWithProcessPrecedence(envFile,
       processEnvironment: processEnvironment);
 }
+
+/// The path of the env file that [loadEnv] reads. The file may be missing.
+String envFilePath(String? envFileName, Directory workingDir) =>
+    // path.join drops workingDir when envFileName is absolute.
+    path.normalize(path.join(workingDir.path, envFileName ?? '.env'));
 
 Future<Directory> getWorkingDirectory(String dirName) async {
   final workingDir = Directory(path.normalize(path.absolute(dirName)));

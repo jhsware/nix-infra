@@ -37,34 +37,50 @@ systemd --> application : decrypt
 
 ## Storing Secrets
 
-The `secrets store` command accepts secret values from three sources:
+The `secrets store` command accepts secret values from three sources. Use a file or stdin; both take values with one or several lines.
 
-### Inline Value (single-line secrets)
-
-```sh
-nix-infra secrets store --name="api-key" --secret="sk-xxxxxxxxxxxxx"
-```
-
-### From a File (multi-line secrets)
+### From a File
 
 ```sh
 nix-infra secrets store --name="github-netrc" --secret-file="./github-netrc"
 ```
 
+Delete the file afterwards, and do not commit it.
+
 ### Piped via stdin
 
 ```sh
-cat ./github-netrc | nix-infra secrets store --name="github-netrc"
+# From a program that prints the secret, such as a password manager
+pass show api-key | nix-infra secrets store --name="api-key"
+
+# Typed, without showing it (bash and zsh)
+read -rs VALUE && printf '%s' "$VALUE" | nix-infra secrets store --name="api-key"; unset VALUE
 ```
 
+stdin holds the secret here, so the files key cannot be asked for: set `SECRETS_PASS` in the environment or in `.env`.
+
+### Inline Value (not recommended)
+
+```sh
+nix-infra secrets store --name="log-level-token" --secret="not-a-real-secret"
+```
+
+> **Warning:** a value given with `--secret` is visible to other programs on your computer (`ps`) while the command runs, and it stays in the history of your shell. Use it only for values that are not secret, such as in a test.
+
+`--secret=<value>` takes one line only. A value with a line break is refused.
+
+### Rules for all sources
+
 The `--secret` and `--secret-file` options are mutually exclusive. If neither is provided and stdin has piped data, it will be read automatically. If no secret is provided from any source, the command exits with an error.
+
+The value must be UTF-8 text. It is stored as it is given. When it is read (`secrets read`, deployment), one line break at the end is left out and CRLF becomes LF.
 
 ### Replacing a secret
 
 `secrets store` does not replace an existing secret; it exits with an error. Add `--overwrite` to replace it:
 
 ```sh
-nix-infra secrets store --name="api-key" --secret="sk-yyyyyyyyyyyyy" --overwrite
+nix-infra secrets store --name="github-netrc" --secret-file="./github-netrc" --overwrite
 ```
 
 ## Reading Secrets
@@ -97,7 +113,23 @@ nix-infra fleet action \
   --save-as-secret="pg-credentials"
 ```
 
-The action's stdout output is captured, encrypted, and stored as a secret. This only works with a single target node (you cannot save multiple secrets at once).
+The output of the action is encrypted and stored as a secret: stdout and stderr together, so `action.sh` must print nothing but the secret, also no warning. This only works with a single target node (you cannot save multiple secrets at once).
+
+When the action fails (`action.sh` exits with another status than 0), nothing is saved and the command exits with code 1: `ERROR! The action failed on <node> (exit <n>); nothing was saved.` The output is not printed, because it may hold a part of the secret; to see why it failed, run the action without `--save-as-secret`.
+
+## Using Secrets in Actions
+
+Do not pass a secret with `action --env-vars` or `--cmd`. nix-infra does not print them (with `--debug` it prints the names of the variables only), but both are part of the command line on your computer: `ps` can show them there, and your shell history keeps them. On the node, `ps` can show the arguments of `--cmd`; the variables are sent in a file that only root can read, which is removed before `action.sh` starts.
+
+Let `action.sh` read a secret that is deployed on the node instead:
+
+```sh
+# app_modules/postgresql/action.sh
+PGPASSWORD="$(systemd-creds decrypt /root/secrets/db-password -)"
+export PGPASSWORD
+```
+
+The secret is on the node when the configuration of that node refers to it (`[%%secrets/db-password%%]`, see [Secret Placeholders in Configuration](#secret-placeholders-in-configuration)) and was deployed. A placeholder in `--env-vars` does not help: `[%%secrets/db-password%%]` becomes the name of the secret, `db-password`, not its value.
 
 ## Encryption
 
@@ -128,7 +160,7 @@ nix-infra looks for the files key in this order and uses the first non-empty val
 1. `SECRETS_PASS` in the process environment, for example `SECRETS_PASS=… nix-infra …`, an exported variable, a CI secret, or a sysops terminal that has `SECRETS_PASS` in its grants;
 2. `SECRETS_PASS` in the project `.env` (or the file given with `--env`);
 3. `SECRETS_PWD` (deprecated), process environment then `.env`;
-4. the interactive prompt, which is not used with `--batch`.
+4. the interactive prompt, which is not used with `--batch`. What you type is not shown. In a project without encrypted secrets the key is new, so it is asked for twice.
 
 An empty variable in the environment (`SECRETS_PASS=`) does not hide the `.env` value. A `SECRETS_PASS` in `.env` still wins over a `SECRETS_PWD` in the environment. Before 0.18.0-beta, `.env` won over the environment.
 
@@ -158,13 +190,15 @@ Secret files are stored in the `secrets/` directory with file mode `400` (owner 
 
 nix-infra reads three formats and writes only v2:
 
-| Format | `secrets list` shows | What it is | Key needed to read |
-|---|---|---|---|
-| `nix-infra-secret/v2` | `v2` | AES-256-GCM, described above | Yes |
-| Legacy OpenSSL | `openssl` | `openssl enc -aes-256-cbc [-pbkdf2] -a` output (`Salted__`, AES-256-CBC). nix-infra tries, in order, PBKDF2-HMAC-SHA256 with 10000 iterations, EVP_BytesToKey with SHA-256 and EVP_BytesToKey with MD5 | Yes |
-| Legacy base64 | `plain` | Base64 of the plain value | No |
+| Format | `secrets list` shows | What it is | Protection | Key needed to read |
+|---|---|---|---|---|
+| `nix-infra-secret/v2` | `v2` | AES-256-GCM, described above | Encrypted; a changed file is refused | Yes |
+| Legacy OpenSSL | `openssl` | `openssl enc -aes-256-cbc [-pbkdf2] -a` output (`Salted__`, AES-256-CBC). nix-infra tries, in order, PBKDF2-HMAC-SHA256 with 10000 iterations, EVP_BytesToKey with SHA-256 and EVP_BytesToKey with MD5 | Encrypted, but a change to the file may not be noticed | Yes |
+| Legacy base64 | `plain` | Base64 of the plain value | None | No |
 
-> **Warning: secret files made by nix-infra before 0.18.0-beta are NOT encrypted.** Earlier versions ran `openssl enc -pbkdf2 -a` without a cipher, which only encodes the value as base64. Anyone who can read such a file can read the secret. nix-infra prints a warning that lists these files when it reads one. Run `nix-infra secrets migrate` (see below).
+> **A coming release will refuse the two legacy formats**, unless a flag allows them. `secrets list` and `secrets migrate` will keep reading them. This release still reads them, and prints one warning that lists the files of each format when it reads one. Run `nix-infra secrets migrate` now (see below).
+
+> **Warning: secret files made by nix-infra before 0.18.0-beta are NOT encrypted.** Earlier versions ran `openssl enc -pbkdf2 -a` without a cipher, which only encodes the value as base64. Anyone who can read such a file can read the secret, and anyone who can write to `secrets/` can replace a secret with such a file without knowing the key.
 
 An OpenSSL file made with another cipher (for example AES-128) cannot be read. Decrypt it manually with `openssl enc -d -a -<cipher> [-pbkdf2] [-md <digest>] -in <file>` and store the value again.
 
@@ -265,21 +299,33 @@ Secret values can themselves contain placeholders that are resolved during deplo
 
 ## Deployment Flow
 
-When `deploy-apps` runs, the deployment pipeline handles secrets automatically. It first prepares every target node locally, and only then changes the nodes:
+When `deploy-apps` runs, the deployment pipeline handles secrets automatically. It first prepares every target node, and only then changes the nodes:
 
 1. **Scan config files** — The `substitute()` function replaces the placeholders in the node config file and collects the `[%%secrets/...%%]` and `[%%secrets.netrc/...%%]` names, building a list of expected secrets (and a separate list of netrc secrets). Placeholders in Nix comments are skipped.
 
-2. **Check and read the secrets locally** — `prepareAppDeployment()` checks each name, and `loadSecretsForDeploy()` processes each expected secret once, before anything is written to a node:
-   - Reads and decrypts the secret locally using `SECRETS_PASS`
-   - Applies variable substitutions (node IPs, overlay IPs, etc.)
-3. **Deploy secrets** — `deploySecretsOnNode()` encrypts each secret on the remote node with `systemd-creds encrypt` into `/root/secrets/`.
-4. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` (chmod 0400) on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build.
+2. **Check and read the secrets locally** — `prepareAppDeployments()` checks each name, and reads and decrypts each expected secret once with `SECRETS_PASS`, before any node is contacted. In cluster mode it then reads the overlay addresses from etcd. Last, it applies the variable substitutions (node IPs, overlay IPs, etc.) to the secrets and the node config.
+3. **Deploy secrets** — `deploySecretsOnNode()` encrypts each secret on the remote node with `systemd-creds encrypt` into `/root/secrets/`. When that fails, the command stops with `ERROR: Encrypting the secret "<name>" failed on <node> (exit <n>)`.
+4. **Bootstrap netrc** — If any `secrets.netrc/` placeholders were found, nix-infra decrypts and combines them into `/run/keys/combined-netrc` on the remote machine via SSH. This happens before `nixos-rebuild` so that Nix can authenticate to private repos during the build. The file is written under another name that only root can read, and gets its own name, with mode 0400, when it is complete. When a step fails, the command stops with `ERROR: The netrc bootstrap failed on <node> (exit <n>)`, before the app modules and the node config of that node are written. The error names a secret that the node cannot decrypt, and the netrc file of the deployment before stays in place. A netrc secret that is missing locally and on the node is skipped (see the warning below).
 5. **App modules and node config** — `app_modules/` is copied to the node, then the node config file. The node config is written after the modules it imports.
-6. **Garbage collect** — `removeUnusedSecretsOnNode()` removes the secrets on the remote node that are not in the expected list. This is the last step, so the secrets of the previous configuration stay until the new configuration is in place.
+6. **Rebuild** — With `--rebuild`, `nixos-rebuild` runs on the node.
+7. **Remove unused secrets** — Only on a node where `nixos-rebuild` succeeded, see below.
 
-If a referenced secret doesn't exist in the local `secrets/` directory, the deployment prints a warning and continues. The warning includes instructions for creating the missing secret.
+If a referenced secret doesn't exist in the local `secrets/` directory, `deploy-apps` prints a warning and continues. The warning includes instructions for creating the missing secret.
 
 If a placeholder gives an invalid secret name (empty or starting with `.`, such as `[%%secrets/%%]` or `[%%secrets/.x%%]`), the command stops in step 2 with `ERROR: Invalid secret name "<name>" in <file>: ...`. If a referenced secret exists but cannot be read (wrong key, damaged file, unknown format), it stops in step 2 with `ERROR! Secret '<name>' could not be read: <reason>` (never the value). In both cases no node has been changed. Earlier versions skipped an unreadable secret silently, and wrote the node config before they read the secrets, so an error left the node with the new config and the old app modules.
+
+`cluster init-node` does steps 1 and 2 before it makes a certificate or changes a node. There, a secret that is missing locally is an error too: store every secret that the node config refers to first. The overlay address of a new node is not in etcd until the node has run its first configuration, so run `deploy-apps --rebuild` afterwards when a config or a secret uses it.
+
+### Unused secrets
+
+A secret in `/root/secrets` is unused when the node config (`nodes/<name>.nix`) no longer refers to it. The running system may still need it until the new configuration is active, so:
+
+- After a successful `nixos-rebuild` in `deploy-apps` or `cluster init-node`, the unused secrets of that node are removed, and the command prints the name of each one.
+- When `nixos-rebuild` fails on a node, nothing is removed from it.
+- Without a rebuild (the default of `cluster deploy-apps`, and `fleet deploy-apps --no-rebuild`), they stay. The command prints their names, and the next `deploy-apps` with `--rebuild` removes them.
+- When `nodes/<name>.nix` does not exist, nothing is removed, and a warning names the path.
+
+A `rollback` returns to an earlier configuration, which may need a secret that was removed. In that case, restore the reference in the node config and run `deploy-apps` again.
 
 ## Netrc Credentials for Private Repositories
 
@@ -379,8 +425,6 @@ Since `configuration.nix` (deployed during init) already imports `./modules/defa
 
 #### 2. Create the netrc files
 
-#### 2. Create the netrc files
-
 ```
 machine api.github.com
 login x-access-token
@@ -445,25 +489,30 @@ During deployment, nix-infra will:
 
 - **Encryption at rest** — Secret files written by this version are `nix-infra-secret/v2` files: AES-256-GCM with the header as authenticated data (see [Encryption](#encryption)). Files written by earlier versions are base64 only until you run `nix-infra secrets migrate`
 - **Encryption in transit** — Secrets are transmitted over SSH
-- **Encryption at runtime** — Secrets are encrypted on the target with systemd-creds and only decrypted by the owning systemd service
-
-- **File permissions** — All secret files are mode `0400` (owner read-only), the `secrets/` directory is mode `0700`
+- **Encryption on the node** — Secrets are encrypted on the target with systemd-creds, with a key of that machine. A service gets the plain value when it starts, and root on the node can always decrypt it. The combined netrc file is in plain text in `/run/keys`, readable by root only
+- **File permissions** — All secret files are mode `0400` (owner read-only). When nix-infra creates the `secrets/` directory, it gets mode `0700`; the mode of a directory that exists is not changed
 - **Atomic writes** — A secret file is written to a temporary file, read back and checked, then renamed into place; the value is never written to disk in plaintext
 - **Not in version control** — Keep `secrets/` ignored in git (the project templates have `secrets/*` in `.gitignore`)
-- **Garbage collection** — Unused secrets are automatically removed from target nodes during deployment
+- **Garbage collection** — Unused secrets are removed from a node after a successful `nixos-rebuild` (see [Unused secrets](#unused-secrets))
 - **SECRETS_PASS isolation** — The files key is sourced from the environment, `.env` or an interactive prompt (the environment wins over `.env`), never stored in configuration files
 
 ## Troubleshooting
 
-**"Secret file 'name' not found"** — The secret hasn't been stored yet. Run `nix-infra secrets store --name="name" --secret="value"` to create it.
+**"Secret file 'name' not found"** — The secret hasn't been stored yet. Run `nix-infra secrets store --name="name" --secret-file="./value"` to create it.
 
 **"WARNING! Secret 'name' not found in secrets directory, skipping deployment"** — The node config references a secret that doesn't exist locally. The deployment continues but the secret won't be available on the node.
 
-**"ERROR! Secret 'name' could not be read: ..."** — The secret file exists but cannot be decrypted: the key in `SECRETS_PASS` is wrong (a v2 file reports the `key_id` it expects), the file was modified or damaged, or the format is not known. The deployment of that node stops before anything is removed from `/root/secrets`. Earlier versions skipped such a secret silently. Check the key, run `nix-infra secrets list` to see the format of the file, and store the value again if the file is damaged.
+**"The secrets folder has no "name", which .../nodes/worker001.nix refers to"** — `cluster init-node` stops when a secret of the node is missing. Nothing has been changed. Store the secret and run the command again.
+
+**"ERROR! Secret 'name' could not be read: ..."** — The secret file exists but cannot be decrypted: the key in `SECRETS_PASS` is wrong (a v2 file reports the `key_id` it expects), the file was modified or damaged, or the format is not known. The deployment stops before any node is changed. Earlier versions skipped such a secret silently. Check the key, run `nix-infra secrets list` to see the format of the file, and store the value again if the file is damaged.
 
 **"ERROR! Secret "name" exists. Use --overwrite to replace it."** — `secrets store` and `--save-as-secret` do not replace an existing secret. Use `nix-infra secrets store --overwrite` to replace it.
 
-**"WARNING! These secret files are not encrypted, run `nix-infra secrets migrate`"** — Some files are legacy base64 files. See [Migrating existing secrets](#migrating-existing-secrets).
+**"WARNING! These secret files are not encrypted (base64 only): ..."** and **"WARNING! These secret files have no protection against changes (OpenSSL): ..."** — The files have an old format, which a coming release will refuse. Run `nix-infra secrets migrate`. See [Migrating existing secrets](#migrating-existing-secrets).
+
+**"WARNING! The configuration of <node> does not exist: ..."** — There is no `nodes/<node>.nix` in the project (or in the folder of `--test-dir`), so nix-infra does not know which secrets the node uses. It deploys none and removes none. Check the name of the node and the folder.
+
+**"The netrc secret "name" could not be decrypted"** — The node cannot decrypt the file in `/root/secrets/`, for example because it was encrypted on another machine. Run `deploy-apps` again with the secret in the local `secrets/` folder, which encrypts it again.
 
 **Wrong SECRETS_PASS** — A v2 file fails with a clear error (`SecretKeyMismatch` or `SecretDecryptFailed`), never with garbled output. Check which key nix-infra got: a non-empty `SECRETS_PASS` in the environment wins, else the one in `.env`, else `SECRETS_PWD` (see [The key](#the-key-secrets_pass)). It must match the key the secrets were stored with.
 
@@ -471,4 +520,8 @@ During deployment, nix-infra will:
 
 **"SecretKeyMismatch: The file was encrypted with the files key `<a>`, but the given key is `<b>`"** — nix-infra got a generated files key, but not the one the file was encrypted with. Find the key with id `<a>` (for example in the sysops vault) and supply that one.
 
-**"Cannot specify both --secret and --secret-file"** — The two options are mutually exclusive. Use `--secret` for inline values or `--secret-file` for file contents.
+**"Cannot specify both --secret and --secret-file"** — The two options are mutually exclusive. Use `--secret-file` (or stdin).
+
+**"Unexpected argument. A secret with several lines cannot be given with --secret=<value>"** — Use `--secret-file` or stdin. Earlier versions ignored such a value: they stored what was on stdin instead, or said that no secret was provided.
+
+**"With the secret on stdin, the files key cannot be asked for"** — Set `SECRETS_PASS` in the environment or in `.env`, or use `--secret-file` and type the key.

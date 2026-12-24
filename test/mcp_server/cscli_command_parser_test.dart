@@ -121,12 +121,6 @@ void main() {
         expect(result.isAllowed, isTrue);
       });
 
-      test('decisions list with --no-pager', () {
-        final result =
-            CscliCommandParser.validate('decisions list --no-pager');
-        expect(result.isAllowed, isTrue);
-      });
-
       test('hub list with --all', () {
         final result = CscliCommandParser.validate('hub list --all');
         expect(result.isAllowed, isTrue);
@@ -253,6 +247,37 @@ void main() {
       test('--force is denied', () {
         final result = CscliCommandParser.validate('hub list --force');
         expect(result.isAllowed, isFalse);
+      });
+
+      test('options that reach another place or show secrets are denied', () {
+        const refused = {
+          'decisions list -c /tmp/x.yaml': '-c',
+          'decisions list --config=/tmp/x.yaml': '--config',
+          'metrics --url http://evil:1/metrics': '--url',
+          'metrics show -u http://evil:1/metrics': '-u',
+          'explain --file /etc/shadow': '--file',
+          'explain -f /etc/shadow': '-f',
+          'explain --dsn file:///etc/shadow': '--dsn',
+          'explain -d file:///etc/shadow': '-d',
+          'explain --crowdsec /tmp/x': '--crowdsec',
+          'config show --key Config.DbConfig.Password': '--key',
+          'config show -o json': '-o',
+          'config show --output=raw': '--output',
+        };
+        refused.forEach((input, option) {
+          final result = CscliCommandParser.validate(input);
+          expect(result.isAllowed, isFalse, reason: input);
+          expect(result.reason, contains('Option "$option" is not allowed'));
+        });
+      });
+
+      test('unknown and abbreviated options are denied', () {
+        // cscli has no --no-pager
+        for (final option in ['--no-pager', '--outp=json', '--conf=/x', '--']) {
+          final result = CscliCommandParser.validate('decisions list $option');
+          expect(result.isAllowed, isFalse, reason: option);
+          expect(result.reason, contains('"${option.split('=').first}"'));
+        }
       });
     });
 
@@ -398,48 +423,26 @@ void main() {
     });
 
     group('buildCommand method', () {
-      test('builds valid command with subcommand', () {
-        final cmd = CscliCommandParser.buildCommand(
-          command: 'decisions',
-          subcommand: 'list',
-          options: ['--output', 'json'],
-        );
-        expect(cmd, 'decisions list --output json');
+      String build(String input) => CscliCommandParser.buildCommand(
+          CscliCommandParser.validate(input).parsedCommand!);
+
+      test('quotes every word', () {
+        expect(build('decisions list --output json --ip 1.2.3.4'),
+            "'sudo' 'cscli' 'decisions' 'list' '--output=json' '--ip=1.2.3.4'");
       });
 
-      test('builds valid standalone command', () {
-        final cmd = CscliCommandParser.buildCommand(
-          command: 'metrics',
-        );
-        expect(cmd, 'metrics');
+      test('works without a subcommand', () {
+        expect(build('metrics'), "'sudo' 'cscli' 'metrics'");
+        expect(build('metrics -o json'), "'sudo' 'cscli' 'metrics' '-o' 'json'");
       });
 
-      test('returns null for denied command', () {
-        final cmd = CscliCommandParser.buildCommand(
-          command: 'papi',
-          subcommand: 'sync',
-        );
-        expect(cmd, isNull);
-      });
-
-      test('returns null for denied subcommand', () {
-        final cmd = CscliCommandParser.buildCommand(
-          command: 'decisions',
-          subcommand: 'delete',
-        );
-        expect(cmd, isNull);
-      });
-
-      test('returns null for null command', () {
-        final cmd = CscliCommandParser.buildCommand(command: null);
-        expect(cmd, isNull);
-      });
-
-      test('returns null when subcommand required but missing', () {
-        final cmd = CscliCommandParser.buildCommand(
-          command: 'decisions',
-        );
-        expect(cmd, isNull);
+      test('keeps the arguments of a command', () {
+        expect(build('alerts inspect -d 42'),
+            "'sudo' 'cscli' 'alerts' 'inspect' '-d' '42'");
+        expect(build('metrics show engine lapi'),
+            "'sudo' 'cscli' 'metrics' 'show' 'engine' 'lapi'");
+        expect(build('explain --log "sshd[1]: a b" --type syslog'),
+            "'sudo' 'cscli' 'explain' '--log=sshd[1]: a b' '--type=syslog'");
       });
     });
   });

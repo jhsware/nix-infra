@@ -1,22 +1,25 @@
-// The limit of the MCP tool `file-upload` (docs/design/ssh_agent_keys.md
-// §9): local paths inside the project folder only, and not in ssh/ or
-// secrets/. Tested here:
+// The limits of the MCP tool `file-upload` (docs/design/ssh_agent_keys.md
+// §9, docs/SECURITY.md "File Upload"): local paths inside the project folder
+// only, no files that hold keys or passwords, and on the node only the
+// upload root. Tested here:
 // - the rule (resolveProjectPath of bin/mcp_server/utils/project_path.dart),
-//   with a temporary project folder and folders outside it;
+//   with a temporary project folder and folders outside it; more of it in
+//   project_path_test.dart;
 // - the check phase of the tool (uploadPlan): every entry of a folder;
 // - the tool (FileUpload.callback) with a fake provider and no network: a
 //   refused path does not even look up a machine;
-// - one upload over SFTP to a local `sshd` (skipped when `ssh-keygen` or
-//   `sshd` cannot be found). The tool itself connects to port 22 only, so
-//   this test drives the upload part (sendUploadPlan) on its own client.
+// - uploads over SFTP to a local `sshd` (skipped when `ssh-keygen` or
+//   `sshd` cannot be found), also with symbolic links on the node. The tool
+//   itself connects to port 22 only, so these tests drive the upload part
+//   (openRemoteFolder, sendUploadPlan) on their own client.
 @TestOn('mac-os || linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:mcp_dart/mcp_dart.dart';
-import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/providers/providers.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
@@ -25,9 +28,13 @@ import 'package:test/test.dart';
 
 import '../../bin/mcp_server/file_upload.dart';
 import '../../bin/mcp_server/utils/project_path.dart';
+import '../../bin/mcp_server/utils/remote_path.dart';
 import '../support/ssh_test_env.dart';
 
 const _timeout = Duration(seconds: 10);
+
+/// The form of a private key, with no key in it.
+const _pemKey = '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n';
 
 String textOf(CallToolResult result) =>
     (result.content.first as TextContent).text;
@@ -115,6 +122,7 @@ void main() {
     write(inProject('.env'), 'SECRET=1');
     write(inProject('ssh/test-key'));
     write(inProject('secrets/token'));
+    write(inProject('ca/node.crt'));
     write(p.join(base.path, 'outside.txt'));
     write(p.join(outside.path, 'outside.txt'));
     write(p.join(trap.path, 'file.txt'));
@@ -168,7 +176,7 @@ void main() {
       ('sub/', 'sub'),
       (' file.txt ', 'file.txt'),
       ('link-in', 'file.txt'),
-      // Only ssh/ and secrets/ at the top of the project are refused.
+      // Only the folders at the top of the project are refused.
       ('modules/ssh/config.nix', 'modules/ssh/config.nix'),
     ]) {
       test('allows "$input"', () {
@@ -187,7 +195,7 @@ void main() {
     const hidden = 'No hidden files or directories allowed';
     const notFound = 'Local path not found';
     const outsideText = 'Path is outside the project folder';
-    const protected = 'No files from ssh/ or secrets/ allowed';
+    const protected = 'No files from ssh/, secrets/ or ca/ allowed';
 
     for (final (input, reason) in [
       ('', 'Empty local path'),
@@ -227,15 +235,11 @@ void main() {
       expect(reasonFor(input), '$absolute: $input');
     });
 
-    // On a file system that ignores case (the default on macOS), `SSH/` is
-    // the folder ssh/: the real path has the case on disk, so the rule
-    // still refuses it. Elsewhere `SSH/` is another folder, here missing.
-    for (final input in ['SSH/test-key', 'Ssh', 'SECRETS/token']) {
-      test('refuses "$input", a case variant of ssh/ or secrets/', () {
-        final ignoresCase = FileSystemEntity.typeSync(inProject(input)) !=
-            FileSystemEntityType.notFound;
-        expect(reasonFor(input),
-            ignoresCase ? '$protected: $input' : '$notFound: $input');
+    // In any letter case, also on a file system that does not ignore it,
+    // where `SSH/` is another folder.
+    for (final input in ['SSH/test-key', 'Ssh', 'SECRETS/token', 'Ca/x']) {
+      test('refuses "$input", a case variant of a refused folder', () {
+        expect(reasonFor(input), '$protected: $input');
       });
     }
   });
@@ -332,12 +336,35 @@ void main() {
       (
         'a link into ssh/',
         () => link(inProject('f/key'), '../ssh/test-key'),
-        'No files from ssh/ or secrets/ allowed: f/key'
+        'No files from ssh/, secrets/ or ca/ allowed: f/key'
       ),
       (
         'a link into secrets/',
         () => link(inProject('f/s'), '../secrets'),
-        'No files from ssh/ or secrets/ allowed: f/s'
+        'No files from ssh/, secrets/ or ca/ allowed: f/s'
+      ),
+      (
+        'a link to ca/',
+        () => link(inProject('f/c'), '../ca'),
+        'No files from ssh/, secrets/ or ca/ allowed: f/c'
+      ),
+      (
+        'an env file',
+        () => write(inProject('f/prod.env')),
+        'No server list, env file or key file allowed: f/prod.env'
+      ),
+      (
+        'a link to a key file',
+        () {
+          write(inProject('tls/node.key'));
+          link(inProject('f/notes.txt'), '../tls/node.key');
+        },
+        'No server list, env file or key file allowed: f/notes.txt'
+      ),
+      (
+        'a file with a private key in it',
+        () => write(inProject('f/g/notes.txt'), _pemKey),
+        'No file with a private key in it allowed: f/g/notes.txt'
       ),
       (
         'a broken link',
@@ -393,8 +420,12 @@ void main() {
           sshConnectTimeout: const Duration(seconds: 2));
     });
 
-    Future<String> call(String localPath) async => textOf(await upload
-        .callback(args: {'target': 'web-1', 'local_path': localPath}));
+    Future<String> call(String localPath, {String? remotePath}) async =>
+        textOf(await upload.callback(args: {
+          'target': 'web-1',
+          'local_path': localPath,
+          'remote_path': ?remotePath,
+        }));
 
     for (final (localPath, text) in [
       ('link-out', 'ERROR: Path is outside the project folder: link-out'),
@@ -405,8 +436,14 @@ void main() {
         'ERROR: No hidden files or directories allowed: ../outside.txt'
       ),
       ('.env', 'ERROR: No hidden files or directories allowed: .env'),
-      ('ssh/test-key', 'ERROR: No files from ssh/ or secrets/ allowed: '
+      ('ssh/test-key', 'ERROR: No files from ssh/, secrets/ or ca/ allowed: '
           'ssh/test-key'),
+      ('ca/node.crt', 'ERROR: No files from ssh/, secrets/ or ca/ allowed: '
+          'ca/node.crt'),
+      ('servers.yaml', 'ERROR: No server list, env file or key file allowed: '
+          'servers.yaml'),
+      ('sub/bundle.crt', 'ERROR: No file with a private key in it allowed: '
+          'sub/bundle.crt'),
       ('missing.txt', 'ERROR: Local path not found: missing.txt'),
       // The current folder of the test process has a pubspec.yaml; the
       // project folder does not.
@@ -414,12 +451,88 @@ void main() {
       ('', 'ERROR: No local path given'),
     ]) {
       test('refuses "$localPath" before a machine is looked up', () async {
+        write(inProject('servers.yaml'));
+        write(inProject('sub/bundle.crt'), _pemKey);
         final result = await call(localPath);
         expect(result, text);
         expectNoOutsidePath(result);
         expect(provider.getServersCalls, 0);
       });
     }
+
+    for (final remotePath in [
+      '/etc/nixos',
+      '/',
+      '/root',
+      '/root/uploads-2',
+      '/root/uploads/..',
+      '/root/uploads/../../etc/nixos',
+      'uploads',
+      '~/uploads',
+      '/root/uploads/a\nb',
+    ]) {
+      test('refuses remote_path ${jsonEncode(remotePath)} before a machine is '
+          'looked up', () async {
+        final result = await call('file.txt', remotePath: remotePath);
+        expect(result, startsWith('ERROR: remote_path '));
+        expect(provider.getServersCalls, 0);
+      });
+    }
+
+    test('a file named by refusedFiles is refused', () async {
+      write(inProject('sub/settings'), 'SECRET=1');
+      final limited = FileUpload(
+          workingDir: project,
+          sshKeyName: 'web-1',
+          provider: provider,
+          refusedFiles: [inProject('sub/settings')]);
+      for (final (localPath, shown) in [
+        ('sub/settings', 'sub/settings'),
+        ('sub', 'sub/settings'),
+      ]) {
+        expect(
+            textOf(await limited.callback(
+                args: {'target': 'web-1', 'local_path': localPath})),
+            'ERROR: No server list, env file or key file allowed: $shown');
+      }
+      expect(provider.getServersCalls, 0);
+    });
+
+    test('the descriptions name the upload root in force', () {
+      String remotePathText(FileUpload tool) =>
+          tool.inputSchemaProperties['remote_path']['description'] as String;
+
+      expect(upload.description, contains('/root/uploads'));
+      expect(remotePathText(upload), contains('/root/uploads'));
+
+      final other = FileUpload(
+          workingDir: project,
+          sshKeyName: 'web-1',
+          provider: provider,
+          uploadRoot: '/srv/files');
+      for (final text in [other.description, remotePathText(other)]) {
+        expect(text, contains('/srv/files'));
+        expect(text, isNot(contains('/root/uploads')));
+      }
+    });
+
+    test('another upload root replaces /root/uploads', () async {
+      final other = FileUpload(
+          workingDir: project,
+          sshKeyName: 'web-1',
+          provider: provider,
+          uploadRoot: '/srv/files');
+      Future<String> callOther(String remotePath) async =>
+          textOf(await other.callback(args: {
+            'target': 'web-1',
+            'local_path': 'file.txt',
+            'remote_path': remotePath,
+          }));
+      expect(await callOther('/root/uploads'), startsWith('ERROR: '));
+      expect(provider.getServersCalls, 0);
+      expect(await callOther('/srv/files/a'), startsWith('web-1: '));
+      expect(provider.getServersCalls, 1);
+    });
 
     test('a folder with a link that leaves the project: refused, no lookup',
         () async {
@@ -431,31 +544,40 @@ void main() {
     });
 
     test('an allowed path reaches the machine', () async {
-      expect(await call('sub/file.txt,sub'),
-          'web-1: ERROR - The SSH key file of machine "web-1" does not exist.');
-      expect(provider.getServersCalls, 1);
+      for (final remotePath in [null, '', '/root/uploads/a']) {
+        expect(await call('sub/file.txt,sub', remotePath: remotePath),
+            'web-1: ERROR - The SSH key file of machine "web-1" does not exist.');
+      }
+      expect(provider.getServersCalls, 3);
     });
   });
 
   group('an upload over SFTP to a local sshd', () {
     late SshdKeyFileTestEnv env;
 
+    /// The upload root, a new folder for each test. On macOS its real path
+    /// is another one (/tmp is a link), as when the operator names a link.
+    late String uploadRoot;
+    var count = 0;
+
     setUpAll(() async {
       env = await SshdKeyFileTestEnv.start();
-    });
-
-    tearDownAll(() async => env.stop());
-
-    test('sub/file.txt and the folder sub, as file-upload sends them',
-        () async {
       // env.dir is the project folder: ssh/test-key is its key file.
       File(p.join(env.dir.path, 'sub', 'file.txt'))
         ..createSync(recursive: true)
         ..writeAsStringSync('hello over sftp\n');
       File(p.join(env.dir.path, 'sub', '.env')).writeAsStringSync('SECRET=1\n');
-      final plan = uploadPlan(env.dir, ['sub/file.txt', 'sub']);
+    });
 
-      final remoteDir = p.join(env.dir.path, 'remote', 'uploads');
+    tearDownAll(() async => env.stop());
+
+    setUp(() {
+      uploadRoot = p.join(env.dir.path, 'remote-${count++}', 'uploads');
+    });
+
+    /// Uploads [inputs] as the tool does, after the login.
+    Future<List<String>> uploadTo(String remotePath, List<String> inputs) async {
+      final plan = uploadPlan(env.dir, inputs);
       final node = ClusterNode('local', '127.0.0.1', 1, 'test-key')
         ..username = env.user;
       final socket =
@@ -463,21 +585,122 @@ void main() {
       final sshClient =
           await getSshClient(env.dir, node, socket, timeout: _timeout);
       SftpClient? sftp;
-      var sent = <String>[];
       try {
         sftp = await sshClient.sftp();
-        await sftpMkDirRecursive(sftp, remoteDir);
-        sent = await sendUploadPlan(sftp, plan, remoteDir);
+        final remote = await openRemoteFolder(
+            sftp, uploadRoot, resolveRemotePath(uploadRoot, remotePath));
+        return await sendUploadPlan(sftp, plan, remote.folder,
+            realRoot: remote.root);
       } finally {
         await closeSshQuietly(sshClient, sftp: sftp);
       }
+    }
 
-      expect(sent, ['file.txt', 'sub/file.txt']);
-      expect(File(p.join(remoteDir, 'file.txt')).readAsStringSync(),
+    final leadsOut = throwsA(isA<RemotePathException>().having((e) => e.message,
+        'message', contains('leads out of the upload root')));
+
+    test('sub/file.txt and the folder sub, as file-upload sends them',
+        () async {
+      expect(await uploadTo('', ['sub/file.txt', 'sub']),
+          ['file.txt', 'sub/file.txt']);
+      expect(File(p.join(uploadRoot, 'file.txt')).readAsStringSync(),
           'hello over sftp\n');
-      expect(File(p.join(remoteDir, 'sub', 'file.txt')).readAsStringSync(),
+      expect(File(p.join(uploadRoot, 'sub', 'file.txt')).readAsStringSync(),
           'hello over sftp\n');
-      expect(File(p.join(remoteDir, 'sub', '.env')).existsSync(), isFalse);
+      expect(File(p.join(uploadRoot, 'sub', '.env')).existsSync(), isFalse);
+    });
+
+    test('a folder below the upload root is made, and a file is replaced',
+        () async {
+      for (var i = 0; i < 2; i++) {
+        expect(await uploadTo('$uploadRoot/a/b', ['sub/file.txt']),
+            ['file.txt']);
+      }
+      expect(File(p.join(uploadRoot, 'a', 'b', 'file.txt')).readAsStringSync(),
+          'hello over sftp\n');
+    });
+
+    // The node side: links that are there before the upload.
+    late Directory system;
+
+    void prepareNode() {
+      Directory(uploadRoot).createSync(recursive: true);
+      system = Directory(p.join(p.dirname(uploadRoot), 'system'))..createSync();
+      write(p.join(system.path, 'file.txt'), 'system file');
+    }
+
+    void expectSystemUnchanged() {
+      expect(system.listSync().map((e) => p.basename(e.path)), ['file.txt']);
+      expect(File(p.join(system.path, 'file.txt')).readAsStringSync(),
+          'system file');
+    }
+
+    test('remote_path through a link out of the upload root: nothing is made',
+        () async {
+      prepareNode();
+      link(p.join(uploadRoot, 'out'), system.path);
+      await expectLater(
+          uploadTo('$uploadRoot/out', ['sub/file.txt']), leadsOut);
+      await expectLater(
+          uploadTo('$uploadRoot/out/new/deeper', ['sub/file.txt']), leadsOut);
+      expectSystemUnchanged();
+    });
+
+    test('a link to a folder named like the upload root plus a suffix',
+        () async {
+      prepareNode();
+      final trapFolder = Directory('$uploadRoot-2')..createSync();
+      link(p.join(uploadRoot, 'out'), trapFolder.path);
+      await expectLater(
+          uploadTo('$uploadRoot/out', ['sub/file.txt']), leadsOut);
+      expect(trapFolder.listSync(), isEmpty);
+    });
+
+    test('a folder of the upload that is a link on the node', () async {
+      prepareNode();
+      link(p.join(uploadRoot, 'sub'), system.path);
+      await expectLater(uploadTo('', ['sub']), leadsOut);
+      expectSystemUnchanged();
+    });
+
+    test('a file of the upload that is a link on the node', () async {
+      prepareNode();
+      link(p.join(uploadRoot, 'file.txt'), p.join(system.path, 'file.txt'));
+      await expectLater(uploadTo('', ['sub/file.txt']), leadsOut);
+      expectSystemUnchanged();
+    });
+
+    test('a broken link on the node does not make its target', () async {
+      prepareNode();
+      link(p.join(uploadRoot, 'file.txt'), p.join(system.path, 'new.txt'));
+      await expectLater(uploadTo('', ['sub/file.txt']), leadsOut);
+      expectSystemUnchanged();
+    });
+
+    test('a link that stays below the upload root is followed', () async {
+      prepareNode();
+      Directory(p.join(uploadRoot, 'real')).createSync();
+      link(p.join(uploadRoot, 'alias'), 'real');
+      await uploadTo('$uploadRoot/alias', ['sub/file.txt']);
+      expect(File(p.join(uploadRoot, 'real', 'file.txt')).existsSync(), isTrue);
+    });
+
+    test('the upload root itself may be a link', () async {
+      prepareNode();
+      Directory(uploadRoot).deleteSync();
+      final data = Directory(p.join(p.dirname(uploadRoot), 'data'))
+        ..createSync();
+      link(uploadRoot, data.path);
+      await uploadTo('$uploadRoot/x', ['sub/file.txt']);
+      expect(File(p.join(data.path, 'x', 'file.txt')).existsSync(), isTrue);
+    });
+
+    test('an upload root that is a link to / is refused', () async {
+      prepareNode();
+      Directory(uploadRoot).deleteSync();
+      link(uploadRoot, '/');
+      await expectLater(
+          uploadTo('', ['sub/file.txt']), throwsA(isA<RemotePathException>()));
     });
   }, skip: sshTestEnvSkip(SshdKeyFileTestEnv.tools));
 }

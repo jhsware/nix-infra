@@ -1,8 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:dotenv/dotenv.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:test/test.dart';
+import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/ssh_agent.dart' show sshKeyFingerprint;
 import 'package:nix_infra/types.dart';
 import 'package:nix_infra/providers/providers.dart';
+
+import 'support/fake_ssh_agent.dart' show fakeKeyBlob;
 
 /// A mock cloud provider for testing hybrid server configurations.
 /// Returns predefined IPs for known server names.
@@ -527,6 +534,86 @@ servers:
       
       expect(provider.getServerConfig('non-existent'), isNull);
     });
+
+    Future<SelfHosting> load(String servers) async {
+      await File('${tempDir.path}/servers.yaml').writeAsString(servers);
+      return SelfHosting.load(tempDir);
+    }
+
+    Future<ClusterNode> loadOne({
+      String name = 'web',
+      String ip = '192.168.1.10',
+      String more = '',
+    }) async {
+      final provider = await load(
+          'servers:\n  $name:\n    ip: $ip\n    ssh_key: ./ssh/key\n$more');
+      return (await provider.getServers()).single;
+    }
+
+    test('load accepts IP addresses and host names', () async {
+      expect((await loadOne(ip: 'web-1.example.com')).ipAddr,
+          'web-1.example.com');
+      expect((await loadOne(ip: '"2001:db8::1"')).ipAddr, '2001:db8::1');
+      expect((await loadOne(ip: '10.0.0.5')).ipAddr, '10.0.0.5');
+    });
+
+    test('load accepts a name with a space or a quote', () async {
+      expect((await loadOne(name: '"my web"')).name, 'my web');
+      expect((await loadOne(name: '"it\'s"')).name, "it's");
+    });
+
+    void refuses(String what, Future<Object?> Function() run, String text) {
+      test('load refuses $what', () async {
+        await expectLater(
+            run(),
+            throwsA(isA<Exception>().having(
+                (e) => '$e',
+                'message',
+                allOf(contains(text),
+                    isNot(matches(RegExp(r'[\x00-\x1F\x7F]')))))));
+      });
+    }
+
+    refuses('a command in ip', () => loadOne(ip: '1.2.3.4; id'),
+        'Server "web": ip "1.2.3.4; id": it is not an IP address');
+    refuses('an option in ip', () => loadOne(ip: '-oProxyCommand=id'),
+        'Server "web": ip ');
+    refuses('a number in ip', () => loadOne(ip: '10'),
+        'Server "web": ip must be text. Put it in quotes');
+    refuses('a name with "/"', () => loadOne(name: '../web'),
+        'Server "../web": name: ');
+    refuses('a line break in the name', () => loadOne(name: r'"a\nb"'),
+        r'Server "a\nb": name: ');
+    refuses('a line break in username',
+        () => loadOne(more: '    username: "a\\nb"\n'),
+        r'Server "web": username "a\nb": it contains a control character');
+    refuses('a number in username', () => loadOne(more: '    username: 7\n'),
+        'Server "web": username must be text');
+    refuses(
+        'a line break in ssh_key',
+        () => load(
+            'servers:\n  web:\n    ip: 10.0.0.5\n    ssh_key: "a\\nb"\n'),
+        'Server "web": ssh_key: it contains a control character');
+    refuses('metadata that is not a map',
+        () => loadOne(more: '    metadata: [a]\n'), 'Server "web": metadata ');
+    refuses('a name that is not text', () => loadOne(name: '10'),
+        'The server name "10" in servers.yaml must be text');
+    refuses('a server without fields', () => load('servers:\n  web: x\n'),
+        'Server "web": it must have fields');
+    refuses('servers as a list', () => load('servers: [web]\n'),
+        '"servers" in servers.yaml must hold');
+    refuses('a file that is a list', () => load('- web\n'),
+        'must contain a "servers" key');
+
+    test('getReferencedCloudProviders names a server with a wrong type',
+        () async {
+      await File('${tempDir.path}/servers.yaml')
+          .writeAsString('servers:\n  web:\n    provider: 7\n');
+      await expectLater(
+          SelfHosting.getReferencedCloudProviders(tempDir),
+          throwsA(isA<Exception>().having((e) => '$e', 'message',
+              contains('Server "web": provider must be text'))));
+    });
   });
 
   group('ProviderType', () {
@@ -976,6 +1063,37 @@ servers:
           equals('/project/ssh/my-key'));
     });
 
+    Map<String, Object?> apiServerWith({String name = 'web001', Object? ipv4}) =>
+        {
+          'name': name,
+          'id': 42,
+          'public_net': {'ipv4': ipv4},
+        };
+
+    void expectRefused(Map<String, Object?> server, Object text) {
+      final provider = HetznerCloud(token: 'test-token', sshKey: 'my-key');
+      expect(() => provider.nodeFromApiServer(server),
+          throwsA(isA<Exception>().having((e) => '$e', 'message', text)));
+    }
+
+    test('nodeFromApiServer refuses what is not an IP address', () {
+      for (final address in ['1.2.3.4; id', 'web001.example.com', '']) {
+        expectRefused(apiServerWith(ipv4: {'ip': address}),
+            contains('Server "web001": public IPv4 address "$address"'));
+      }
+    });
+
+    test('nodeFromApiServer names a server without an IPv4 address', () {
+      expectRefused(apiServerWith(ipv4: null),
+          contains('Server "web001": it has no public IPv4 address'));
+    });
+
+    test('nodeFromApiServer refuses a name that is not a file name', () {
+      expectRefused(
+          apiServerWith(name: '../x', ipv4: {'ip': '203.0.113.7'}),
+          contains('Server "../x": name'));
+    });
+
     test('publicKeyForRegistration reads ssh/<name>.pub', () async {
       await Directory('${tempDir.path}/ssh').create();
       await File('${tempDir.path}/ssh/my-key.pub')
@@ -983,10 +1101,10 @@ servers:
       final provider = HetznerCloud(token: 'test-token', sshKey: 'my-key');
 
       expect(await provider.publicKeyForRegistration(tempDir, 'my-key'),
-          equals('ssh-ed25519 AAAAproject comment\n'));
+          equals('ssh-ed25519 AAAAproject comment'));
     });
 
-    test('publicKeyForRegistration without ssh/<name>.pub fails as before',
+    test('publicKeyForRegistration without a key file fails as before',
         () async {
       final provider = HetznerCloud(token: 'test-token', sshKey: 'my-key');
 
@@ -994,4 +1112,148 @@ servers:
           throwsA(isA<FileSystemException>()));
     });
   });
+
+  group('HetznerCloud compares the public key of a registered key', () {
+    late Directory tempDir;
+    late String ownKey;
+
+    /// The requests that change something at Hetzner.
+    late List<http.Request> changes;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('nix-infra-test-');
+      ownKey = publicKey();
+      changes = [];
+      await File('${tempDir.path}/ssh/my-key.pub').create(recursive: true);
+      await File('${tempDir.path}/ssh/my-key.pub')
+          .writeAsString('$ownKey me@project\n');
+    });
+
+    tearDown(() async {
+      await tempDir.delete(recursive: true);
+    });
+
+    /// A provider for a Hetzner project whose key `my-key` is [registered],
+    /// or that has no such key.
+    HetznerCloud provider(String? registered) => HetznerCloud(
+        token: 'test-token',
+        sshKey: 'my-key',
+        client: MockClient((request) async {
+          if (request.method == 'GET') {
+            return http.Response(
+                jsonEncode({
+                  'ssh_keys': [
+                    if (registered != null)
+                      {'id': 12, 'name': 'my-key', 'public_key': registered},
+                  ],
+                }),
+                200);
+          }
+          changes.add(request);
+          return http.Response('', request.method == 'POST' ? 201 : 204);
+        }));
+
+    /// An error that names the key, both fingerprints and [advice].
+    Matcher isOtherKey(String registered, String advice) =>
+        throwsA(isA<Exception>().having(
+            (e) => '$e',
+            'message',
+            allOf(
+              contains('"my-key" at Hetzner Cloud is not the key of this '
+                  'project'),
+              contains('At Hetzner Cloud: $registered'),
+              contains('In this project:  ${fingerprint(ownKey)}'),
+              contains(advice),
+            )));
+
+    test('add: the same key with another comment is used', () async {
+      await provider('$ownKey someone@else')
+          .addSshKeyToCloudProvider(tempDir, 'my-key');
+      expect(changes, isEmpty);
+    });
+
+    test('add: another key stops, with both fingerprints', () async {
+      final other = publicKey();
+      await expectLater(
+          provider('$other me@project')
+              .addSshKeyToCloudProvider(tempDir, 'my-key'),
+          isOtherKey(fingerprint(other), 'does not use it'));
+      expect(changes, isEmpty);
+    });
+
+    test('add: a registered key that cannot be read is another key', () async {
+      await expectLater(
+          provider('nonsense').addSshKeyToCloudProvider(tempDir, 'my-key'),
+          isOtherKey('not readable', 'does not use it'));
+    });
+
+    test('add: no key of that name: the own key is registered', () async {
+      await provider(null).addSshKeyToCloudProvider(tempDir, 'my-key');
+      expect(changes.single.method, 'POST');
+      expect(jsonDecode(changes.single.body),
+          {'name': 'my-key', 'public_key': '$ownKey me@project'});
+    });
+
+    test('add: a public key file that is not a public key', () async {
+      await File('${tempDir.path}/ssh/my-key.pub').writeAsString('nonsense');
+      await expectLater(
+          provider(ownKey).addSshKeyToCloudProvider(tempDir, 'my-key'),
+          throwsA(isA<Exception>().having((e) => '$e', 'message',
+              contains('"my-key" of this project is not an OpenSSH'))));
+    });
+
+    test('createNodes: another key stops before a server is created', () async {
+      final other = publicKey();
+      await expectLater(
+          createNodes(tempDir, ['web001'],
+              provider: provider(other),
+              sshKeyName: 'my-key',
+              location: 'hel1',
+              machineType: 'cx22',
+              placementGroup: 'group'),
+          isOtherKey(fingerprint(other), 'does not use it'));
+      expect(changes, isEmpty);
+    });
+
+    test('remove: the same key with another comment is removed', () async {
+      await provider('$ownKey someone@else')
+          .removeSshKeyFromCloudProvider(tempDir, 'my-key');
+      expect(changes.single.method, 'DELETE');
+      expect(changes.single.url.path, '/v1/ssh_keys/12');
+    });
+
+    test('remove: another key is not removed', () async {
+      final other = publicKey();
+      await expectLater(
+          provider(other).removeSshKeyFromCloudProvider(tempDir, 'my-key'),
+          isOtherKey(fingerprint(other), 'It was not removed'));
+      expect(changes, isEmpty);
+    });
+
+    test('remove: no key of that name', () async {
+      await provider(null).removeSshKeyFromCloudProvider(tempDir, 'my-key');
+      expect(changes, isEmpty);
+    });
+
+    test('fingerprintOfKeyToRemove', () async {
+      final other = publicKey();
+      expect(
+          await provider('$ownKey someone@else')
+              .fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          fingerprint(ownKey));
+      expect(await provider(null).fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          isNull);
+      await expectLater(
+          provider(other).fingerprintOfKeyToRemove(tempDir, 'my-key'),
+          isOtherKey(fingerprint(other), 'It was not removed'));
+      expect(changes, isEmpty);
+    });
+  });
 }
+
+/// The line of a new Ed25519 public key, without a comment.
+String publicKey() =>
+    'ssh-ed25519 ${base64.encode(fakeKeyBlob('ssh-ed25519'))}';
+
+String fingerprint(String publicKey) =>
+    sshKeyFingerprint(base64.decode(publicKey.split(' ')[1]));

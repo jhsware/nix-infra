@@ -4,7 +4,9 @@ import 'dart:io';
 import 'package:path/path.dart';
 import 'package:process_run/shell.dart';
 import 'package:mcp_dart/mcp_dart.dart';
+import 'package:nix_infra/escape.dart';
 import 'mcp_tool.dart';
+import 'utils/script_environment.dart';
 import 'utils/shared.dart';
 import 'utils/test_target.dart';
 
@@ -153,9 +155,9 @@ cancel -- cancel a running session
 
   final SessionManager _sessionManager = SessionManager();
 
-  /// Added to the environment of the scripts this tool starts: the
-  /// variables of the agent mode (`sshAgentScriptEnvironment`), empty
-  /// without a key map.
+  /// Added to the environment of the scripts this tool starts
+  /// ([scriptProcessEnvironment]): the variables of `--pass-env` and of the
+  /// agent mode (`sshAgentScriptEnvironment`).
   final Map<String, String> scriptEnvironment;
 
   TestRunner({
@@ -177,7 +179,7 @@ cancel -- cancel a running session
 
     if (['run', 'reset'].contains(operation)) {
       if (testName == null || testName.isEmpty) {
-        return callToolText('Missing test-name parameter for $operation');
+        return callToolProblem('Missing test-name parameter for $operation');
       }
     }
 
@@ -193,13 +195,7 @@ cancel -- cancel a running session
       case 'cancel':
         return _cancelSession(sessionId);
       default:
-        return CallToolResult.fromContent(
-          content: [
-            TextContent(
-              text: 'No operation specified',
-            ),
-          ],
-        );
+        return callToolProblem('No operation specified');
     }
   }
 
@@ -211,33 +207,26 @@ cancel -- cancel a running session
   CallToolResult _startOperation(
       String operation, String? testName, Object? targetArg) {
     if (testName == null || testName.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing test-name parameter')],
-      );
+      return callToolProblem('Missing test-name parameter');
     }
 
-    if (testName.contains('/')) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'No "/" allowed')],
-      );
-    }
+    if (testName.contains('/')) return callToolRefusal('No "/" allowed');
 
     // null and '' mean no target: the script uses its own default.
     final (:target, :error) = parseTestTarget(targetArg);
-    if (error != null) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: error)],
-      );
-    }
+    if (error != null) return callToolRefusal(error);
 
     final directory = Directory(getAbsolutePath(workingDir, '__test__/$testName'));
     if (!directory.existsSync()) {
-      return CallToolResult.fromContent(
-        content: [
-          TextContent(
-              text: 'Test not found: $testName (${directory.absolute.path})')
-        ],
-      );
+      return callToolProblem(
+          'Test not found: $testName (${directory.absolute.path})');
+    }
+
+    final String command;
+    try {
+      command = runTestsCommand(operation, testName);
+    } on UnsafeValueException catch (e) {
+      return callToolRefusal('$e');
     }
 
     // Create session and start collecting output
@@ -249,17 +238,8 @@ cancel -- cancel a running session
     // command. Without a target the tool does not set TARGET.
     final environment = withTestTarget(scriptEnvironment, target);
 
-    // Start the appropriate command
-    Stream<String> outputStream;
-    if (operation == 'run') {
-      outputStream = streamCommand(
-          workingDir, '__test__/run-tests.sh run $testName',
-          environment: environment);
-    } else {
-      outputStream = streamCommand(
-          workingDir, '__test__/run-tests.sh reset $testName',
-          environment: environment);
-    }
+    final outputStream =
+        streamCommand(workingDir, command, environment: environment);
 
     // Start collecting output in the background
     session.collectOutput(outputStream);
@@ -283,9 +263,7 @@ cancel -- cancel a running session
   /// Gets output chunks from a session
   CallToolResult _getOutput(String? sessionId, int chunkIndex, int maxChunks) {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -294,9 +272,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     // Get the requested chunk range
@@ -372,9 +348,7 @@ cancel -- cancel a running session
   /// Cancels a running session
   Future<CallToolResult> _cancelSession(String? sessionId) async {
     if (sessionId == null || sessionId.isEmpty) {
-      return CallToolResult.fromContent(
-        content: [TextContent(text: 'Missing session_id parameter')],
-      );
+      return callToolProblem('Missing session_id parameter');
     }
 
     final session = _sessionManager.getSession(sessionId);
@@ -383,9 +357,7 @@ cancel -- cancel a running session
         'error': 'Session not found',
         'session_id': sessionId,
       };
-      return CallToolResult.fromContent(
-        content: [TextContent(text: jsonEncode(response))],
-      );
+      return callToolProblem(jsonEncode(response));
     }
 
     await _sessionManager.removeSession(sessionId);
@@ -414,7 +386,7 @@ cancel -- cancel a running session
       return;
     }
 
-    yield* streamCommand(workingDir, '__test__/run-tests.sh run $name',
+    yield* streamCommand(workingDir, runTestsCommand('run', name),
         environment: scriptEnvironment);
   }
 
@@ -430,17 +402,28 @@ cancel -- cancel a running session
       return;
     }
 
-    yield* streamCommand(workingDir, '__test__/run-tests.sh reset $name',
+    yield* streamCommand(workingDir, runTestsCommand('reset', name),
         environment: scriptEnvironment);
   }
+}
+
+/// The command that runs `__test__/run-tests.sh` with [operation] for the
+/// test [testName], a folder in `__test__`.
+///
+/// Throws an [UnsafeValueException] for a name that is not a folder name or
+/// that the script could read as an option.
+String runTestsCommand(String operation, String testName) {
+  checkPathSegment(testName, 'test name');
+  checkOperand(testName, 'test name');
+  return '__test__/run-tests.sh $operation ${shellQuote(testName)}';
 }
 
 /// Streams command output as it becomes available.
 /// Each chunk is yielded as soon as it is received from the process.
 /// Uses Process.start directly for true streaming behavior.
 ///
-/// [environment] is added to the environment of this process for the
-/// command (the variables of the agent mode, `sshAgentScriptEnvironment`).
+/// The command does not get the environment of this process, only the variables
+/// of [scriptProcessEnvironment] and those in [environment].
 Stream<String> streamCommand(Directory workingDir, String cmd,
     {Map<String, String>? environment}) {
   final controller = StreamController<String>();
@@ -450,7 +433,8 @@ Stream<String> streamCommand(Directory workingDir, String cmd,
     '/bin/sh',
     ['-c', cmd],
     workingDirectory: workingDir.path,
-    environment: environment,
+    environment: scriptProcessEnvironment(environment),
+    includeParentEnvironment: false,
     runInShell: false,
   ).then((process) {
     // Track when both streams are done

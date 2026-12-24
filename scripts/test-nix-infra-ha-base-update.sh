@@ -197,7 +197,7 @@ if [ "$CMD" = "port-forward" ]; then
   IFS=: read LOCAL_PORT REMOTE_PORT <<< "$PORT_MAPPING"
   IFS=$OLD_IFS  # Restore IFS to original value
 
-  $NIX_INFRA cluster port-forward -d $WORK_DIR --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster port-forward -d $WORK_DIR \
     --target="$TARGET" \
     --local-port="$LOCAL_PORT" \
     --remote-port="$REMOTE_PORT"
@@ -211,7 +211,7 @@ if [ "$CMD" = "update" ]; then
   fi
   (cd "$WORK_DIR" && git fetch origin && git reset --hard origin/$(git branch --show-current))
   
-  $NIX_INFRA cluster deploy-apps -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster deploy-apps -d $WORK_DIR --batch \
     --target="$REST"
   $NIX_INFRA cluster cmd -d $WORK_DIR --target="$REST" "nixos-rebuild switch --fast"
   $NIX_INFRA cluster cmd -d $WORK_DIR --target="$REST" "systemctl restart confd"
@@ -219,12 +219,12 @@ if [ "$CMD" = "update" ]; then
 
   
 
-  $NIX_INFRA secrets store -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA secrets store -d $WORK_DIR --batch \
     --secret="mysql://root:your-secure-password@[%%service001.overlayIp%%]:3306,[%%service003.overlayIp%%]:3306/db?&connectTimeout=10000&connectionLimit=10&multipleStatements=true" \
     --name="mariadb.connectionString"
 
   # ls  $WORK_DIR/app_modules
-  $NIX_INFRA cluster deploy-apps -d $WORK_DIR --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster deploy-apps -d $WORK_DIR --batch \
     --target="$REST"
   # $NIX_INFRA cluster cmd -d $WORK_DIR --target="$REST" "nixos-rebuild switch --fast"
   $NIX_INFRA cluster cmd -d $WORK_DIR --target="$REST" "ls /etc/nixos/app_modules"

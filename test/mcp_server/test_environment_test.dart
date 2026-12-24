@@ -595,10 +595,7 @@ void main() {
 
           final output = await outputOf(environment, started['session_id']);
           expect(output.trim(), endsWith('ARGS=$operation'));
-          // Unless the developer's shell set it, the script does not see it.
-          if (Platform.environment['TARGET'] == null) {
-            expect(output, contains('TARGET=none'));
-          }
+          expect(output, contains('TARGET=none'));
         });
       }
     }

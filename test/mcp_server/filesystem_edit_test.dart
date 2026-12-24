@@ -60,8 +60,7 @@ void main() {
   final String testDirName = '_filesystem_edit_test_temp';
 
   setUp(() async {
-    // Create a test directory under current working directory
-    // since getAbsolutePath uses Directory.current
+    // The current folder is the project folder of these tests
     testDir = Directory('${Directory.current.path}/$testDirName');
     if (await testDir.exists()) {
       await testDir.delete(recursive: true);
@@ -141,7 +140,7 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No absolute paths allowed');
+        expect(text, 'No absolute paths allowed: /absolute/path');
       });
 
       test('rejects hidden directories', () async {
@@ -153,7 +152,8 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No hidden files or directories allowed');
+        expect(text,
+            'No hidden files or directories allowed: $testDirName/.hidden_dir');
       });
     });
 
@@ -265,7 +265,7 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No absolute paths allowed');
+        expect(text, 'No absolute paths allowed: /absolute/path/file.txt');
       });
 
       test('rejects hidden files', () async {
@@ -277,7 +277,8 @@ void main() {
         );
 
         final text = (result.content.first as TextContent).text;
-        expect(text, 'No hidden files or directories allowed');
+        expect(text,
+            'No hidden files or directories allowed: $testDirName/.hidden_file');
       });
     });
 
@@ -922,6 +923,60 @@ void main() {
 
         final text = (result.content.first as TextContent).text;
         expect(text, contains('Not allowed for'));
+      });
+
+      test('follows the rule of project_path.dart, from the project folder',
+          () async {
+        final project = Directory('${testDir.path}/proj');
+        final outside = Directory('${testDir.path}/outside');
+        for (final folder in [
+          outside.path,
+          '${project.path}/modules',
+          '${project.path}/modules-private',
+        ]) {
+          await Directory(folder).create(recursive: true);
+        }
+        await Link('${project.path}/modules/out').create(outside.path);
+        await Link('${project.path}/modules/private')
+            .create('../modules-private');
+        await Link('${project.path}/modules/broken')
+            .create('${outside.path}/new.nix');
+
+        final tool = FileSystemEdit(
+          workingDir: project,
+          sshKeyName: 'fake',
+          provider: MockProvider(),
+          allowedPaths: [
+            '${project.path}/modules',
+            '${project.path}/app_modules',
+          ],
+        );
+        Future<String> create(String path) =>
+            tool.createFile(path: path, content: 'x');
+
+        for (final path in ['modules/a/b.nix', 'app_modules/c.nix']) {
+          expect(await create(path), 'Created file: $path');
+          expect(File('${project.path}/$path').existsSync(), isTrue);
+        }
+
+        for (final path in [
+          'modules-private/a.nix',
+          'modules/private/a.nix',
+          'modules/out/a.nix',
+          'modules/out/new/a.nix',
+          'modules/broken',
+          'modules/node.key',
+        ]) {
+          expect(await create(path), endsWith(': $path'));
+          expect(await create(path), isNot(startsWith('Created')));
+          expect(await tool.createDirectory(path: path),
+              isNot(startsWith('Created')));
+          expect(await tool.editFile(path: path, content: 'x'),
+              startsWith('Error: '));
+        }
+        expect(outside.listSync(), isEmpty);
+        expect(Directory('${project.path}/modules-private').listSync(),
+            isEmpty);
       });
     });
   });

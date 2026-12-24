@@ -3,6 +3,8 @@
 **Date**: January 2026  
 **Task**: Analysis of systemd credentials support in nix-infra
 
+> **Status on 2026-12-23.** The section "Current Implementation Overview" is corrected. The rest is the analysis of January 2026, and two statements in it are not right. Binary credentials are not supported: a secret must be UTF-8 text. And "services don't use `LoadCredentialEncrypted=`" does not hold for every project: nix-infra still makes no service configuration, but the netrc module in [SECRETS.md](../../docs/SECRETS.md#setup) and the container module of the template nix-infra-ha-cluster use it. The container module then gives the value to `podman run -e`. How secrets are protected now is described in [SECURITY.md](../../docs/SECURITY.md#secrets-at-runtime).
+
 ## Executive Summary
 
 This document analyzes how nix-infra currently supports systemd credentials and identifies gaps between the implementation and the full systemd credentials specification. The analysis reveals that nix-infra correctly uses `systemd-creds encrypt` for TPM/host-bound encryption on remote nodes. The gap is in **service integration**—secrets are properly encrypted but services don't use `LoadCredentialEncrypted=` to have systemd automatically decrypt them at service activation.
@@ -14,16 +16,16 @@ This document analyzes how nix-infra currently supports systemd credentials and 
 ### Architecture
 
 ```
-[Local] secrets/ (openssl AES-256-CBC PBKDF2 encrypted)
+[Local] secrets/ (AES-256-GCM, nix-infra-secret/v2)
     ↓ SSH (secret decrypted locally, sent over SSH, re-encrypted on remote)
 [Remote] systemd-creds encrypt → /root/secrets/$secretName (TPM/host-bound encrypted)
-    ↓ Apps must call systemd-creds decrypt OR use LoadCredentialEncrypted=
-[App] Currently: manual decryption required
+    ↓ The NixOS modules of the project: LoadCredentialEncrypted= OR systemd-creds decrypt
+[App]
 ```
 
-The `deploySecretOnRemote()` function correctly encrypts secrets on the remote host:
-```dart
-await shell.run('$sshCmd "systemd-creds encrypt - /root/secrets/$secretName"');
+`deploySecretOnRemote()` sends the value on stdin of `ssh` to this command on the node, with the path quoted:
+```bash
+systemd-creds encrypt - /root/secrets/<name>
 ```
 
 This creates TPM-bound or host-key-bound encrypted credentials that can only be decrypted on that specific machine.
@@ -36,19 +38,19 @@ The `secrets.dart` module provides:
 
 | Function | Purpose | Implementation |
 |----------|---------|----------------|
-| `saveSecret()` | Encrypt and store secrets locally | OpenSSL enc -pbkdf2 with password |
-| `readSecret()` | Decrypt local secrets | OpenSSL decryption |
-| `deploySecretOnRemote()` | Deploy encrypted to remote node | SSH + `systemd-creds encrypt` (TPM-bound) |
-| `syncSecrets()` | Sync expected secrets to node | Deploy needed, remove unused |
+| `saveSecret()` | Encrypt and store secrets locally | AES-256-GCM in the process (`secret_codec.dart`) |
+| `readSecret()` | Decrypt local secrets | v2; also the old formats, with a warning |
+| `deploySecretOnRemote()` | Deploy encrypted to remote node | SSH + `systemd-creds encrypt` (TPM/host-bound) |
+| `deploySecretsOnNode()` | Deploy the secrets that a node refers to | One `deploySecretOnRemote()` for each secret |
 
 **Variable Substitution**: Supports `[%%var%%]` syntax for dynamic values like IP addresses and hostnames.
 
 #### 2. cluster_node.dart - Deployment Integration
 
-- Integrates secret sync into deployment workflow (`deployAppsOnNode`)
+- Integrates secret deployment into deployment workflow (`deployAppsOnNode`)
 - Discovers expected secrets from NixOS configuration files
 - Deploys secrets to `/root/secrets/` directory
-- Cleans up unused secrets
+- Unused secrets are removed by `secret_cleanup.dart`, after the rebuild
 
 #### 3. helpers.dart - Supporting Utilities
 
@@ -57,11 +59,11 @@ The `secrets.dart` module provides:
 
 ### What Works Well
 
-1. **Local encryption**: Secrets stored encrypted locally using OpenSSL AES-256-CBC PBKDF2
+1. **Local encryption**: Secrets are stored locally as `nix-infra-secret/v2` files (AES-256-GCM)
 2. **Remote encryption**: Uses `systemd-creds encrypt` on remote for TPM/host-bound encryption ✅
 3. **Variable substitution**: Dynamic values like IPs can be injected at deployment time
-4. **Binary support**: Can handle credentials up to 1MB
-5. **Cleanup**: Automatically removes secrets that are no longer needed
+4. **Text only**: A secret must be UTF-8 text. Binary data must be encoded first, for example with base64
+5. **Cleanup**: `deploy-apps` removes the secrets that a node no longer uses, after a successful `nixos-rebuild`
 
 ## Gap Analysis: systemd Credentials Features
 

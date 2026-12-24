@@ -3,10 +3,14 @@ import 'package:args/command_runner.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dotenv/dotenv.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
+import 'package:nix_infra/nixos_infect.dart';
+import 'package:nix_infra/nixos_upgrade.dart';
+import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/provision_plan.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh.dart';
-import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/ssh_key_map.dart';
 import 'package:nix_infra/types.dart';
 import 'package:nix_infra/providers/providers.dart';
@@ -51,25 +55,136 @@ void checkSshKeyMap(String keyMapPath) {
   }
 }
 
+/// Ends the command with exit code 1 when the remote command failed on a
+/// node. [failed] is the result of [runOnNodes].
+void _exitIfFailed(List<String> failed) {
+  if (failed.isEmpty) return;
+  echo('ERROR! Command failed on: ${failed.join(', ')}');
+  exit(1);
+}
+
 class ProvisionCommand extends Command {
   @override
   final name = 'provision';
   @override
-  final description = 'Provision new cluster nodes';
+  final description = 'Create servers and install NixOS on them, or install '
+      'it over existing machines';
 
   ProvisionCommand() {
     argParser
-      ..addFlag('batch', defaultsTo: false)
+      ..addFlag('batch',
+          defaultsTo: false,
+          help: 'List the existing machines that are installed over, but do '
+              'not ask')
+      ..addFlag('reinstall',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Also install over a machine that runs NixOS already. '
+              'nixos-infect is not made for this: rather rebuild the server '
+              'with Ubuntu at the provider first')
       ..addOption('node-names', mandatory: true)
       ..addOption('nixos-version')
       ..addOption('machine-type')
       ..addOption('location')
       ..addOption('placement-group')
-      ..addOption('mutation');
+      ..addOption('mutation',
+          valueHelp: 'name',
+          help: 'For development: install with a script from the folder '
+              'mutations of nixos-infect. Needs --infect-commit and '
+              '--infect-sha256')
+      ..addOption('infect-commit',
+          valueHelp: '40 hex characters',
+          help: 'For development: use this commit of jhsware/nixos-infect '
+              'instead of the one that this release pins')
+      ..addOption('infect-sha256',
+          valueHelp: '64 hex characters',
+          help: 'The SHA-256 of the script at --infect-commit');
+  }
+
+  /// The script that installs NixOS, from the options.
+  InfectSource _infectSource() {
+    try {
+      return InfectSource.fromOptions(
+          commit: argResults!['infect-commit'],
+          sha256: argResults!['infect-sha256'],
+          mutation: argResults!['mutation']);
+    } on FormatException catch (e) {
+      usageException(e.message);
+    }
+  }
+
+  /// The system of each of [nodes]. With [allowUnknown] a machine that cannot
+  /// be read has an unknown system, else that is an error. A host key that is
+  /// refused always is.
+  static Future<List<(ClusterNode, NodeSystem)>> _systemsOf(
+          Directory workingDir, List<ClusterNode> nodes,
+          {required bool allowUnknown}) =>
+      Future.wait(nodes.map((node) async {
+        try {
+          return (node, await readNodeSystem(workingDir, node));
+        } on HostKeyException {
+          rethrow;
+        } on Exception catch (e) {
+          if (!allowUnknown) rethrow;
+          return (
+            node,
+            NodeSystem.unknown('$e'.replaceFirst('Exception: ', ''))
+          );
+        }
+      }));
+
+  /// Lists [existing], the machines that NixOS is installed over, and asks.
+  /// Throws when one of them must not be installed over ([provisionRefusal]).
+  ///
+  /// Returns the names of the machines that run NixOS now (`--reinstall`).
+  Future<Set<String>> _confirmExisting(Directory workingDir,
+      List<ClusterNode> existing, InfrastructureProvider provider) async {
+    if (existing.isEmpty) return {};
+    final bool batch = argResults!['batch'];
+    final bool reinstall = argResults!['reinstall'];
+    void check(List<(ClusterNode, NodeSystem)> systems) {
+      final refusal =
+          provisionRefusal(systems, reinstall: reinstall, batch: batch);
+      if (refusal != null) throw Exception(refusal);
+    }
+
+    var systems = await _systemsOf(workingDir, existing, allowUnknown: true);
+    check(systems);
+
+    if (systems.any((s) => s.$2.kind == SystemKind.nixos)) {
+      echo('WARNING! $reinstallAdvice');
+    }
+    echo('NixOS will be installed over these existing machines:');
+    areYouSure(
+        'Are you sure you want to replace the system of these machines?', batch,
+        affected: [
+          for (final (node, system) in systems)
+            '${describeNode(node, provider)}: ${system.label}',
+        ]);
+
+    // A machine that did not answer is checked before anything is created: it
+    // can run NixOS too.
+    final unread = [
+      for (final (node, system) in systems)
+        if (system.kind == SystemKind.unknown) node,
+    ];
+    if (unread.isNotEmpty) {
+      await waitForSsh(unread);
+      final now = await _systemsOf(workingDir, unread, allowUnknown: false);
+      check(now);
+      systems = [...systems, ...now];
+    }
+    return {
+      for (final (node, system) in systems)
+        if (system.kind == SystemKind.nixos) node.name,
+    };
   }
 
   @override
   void run() async {
+    // First, so that a typing error does not leave a server behind.
+    final infect = _infectSource();
+
     final workingDir =
         await getWorkingDirectory(parent?.argResults!['working-dir']);
     final env = await loadEnv(parent?.argResults!['env'], workingDir);
@@ -78,56 +193,91 @@ class ProvisionCommand extends Command {
         (parent?.argResults?['debug'] == true);
     final sshKeyName =
         resolveSshKeyName(parent?.argResults, env, requireName: true);
-    final List<String> nodeNames = argResults!['node-names'].split(' ');
+    final nodeNames =
+        splitNames(argResults!['node-names'], what: '--node-names');
     final String location = argResults!['location'];
     final String machineType = argResults!['machine-type'];
     final String? placementGroup = argResults!['placement-group'];
     final String nixOsVersion = argResults!['nixos-version'];
-    final String? mutation = argResults!['mutation'];
 
     final provider = await getProvider(workingDir, env, sshKeyName);
 
-    final createdNodeNames = await createNodes(workingDir, nodeNames,
-        provider: provider,
-        sshKeyName: sshKeyName,
-        location: location,
-        machineType: machineType,
-        placementGroup: placementGroup);
+    // Where servers cannot be created, a name that is not found is an error.
+    final existing = provider.supportsCreateServer
+        ? [
+            for (final node in await provider.getServers())
+              if (nodeNames.contains(node.name)) node,
+          ]
+        : (await provider.getServers(only: nodeNames)).toList();
+    final toCreate = nodeNames
+        .where((name) => !existing.any((node) => node.name == name))
+        .toList();
+    if (toCreate.isNotEmpty) {
+      echo('These servers will be created at ${provider.providerName}: '
+          '${toCreate.join(', ')}');
+    }
+    final ranNixos = await _confirmExisting(workingDir, existing, provider);
 
-    Iterable<ClusterNode> provisioningServers;
-    if (provider.supportsCreateServer) {
-      provisioningServers = await provider.getServers(only: createdNodeNames);
+    // The machines that this run installs, also in the retries below.
+    var targets = existing;
+    if (toCreate.isNotEmpty) {
+      final createdNodeNames = await createNodes(workingDir, toCreate,
+          provider: provider,
+          sshKeyName: sshKeyName,
+          location: location,
+          machineType: machineType,
+          placementGroup: placementGroup);
+      final created =
+          (await provider.getServers(only: createdNodeNames)).toList();
 
-      await clearKnownHosts(provisioningServers);
+      // Only new servers: an address can have the key of an earlier one. An
+      // existing machine keeps its recorded host key.
+      await forgetOldHostKeys(workingDir, created);
 
       await waitForServers(
         workingDir,
-        provisioningServers,
+        created,
         provider: provider,
       );
-    } else {
-      provisioningServers = await provider.getServers(only: nodeNames);
-
-      await clearKnownHosts(provisioningServers);
+      targets = [...created, ...existing];
     }
 
-    await waitForSsh(provisioningServers);
+    await waitForSsh(targets);
 
     echo('Converting to NixOS... $nixOsVersion');
-    await installNixos(
-      workingDir,
-      provisioningServers,
-      nixVersion: nixOsVersion,
-      sshKeyName: sshKeyName,
-      debug: debug,
-      mutation: mutation,
-      provider: provider,
-    );
+    echo('Using $infect');
+
+    // Throws when a downloaded script is not the expected one: the retries
+    // below would download the same file.
+    Future<Set<String>> install(List<ClusterNode> nodes) => installNixos(
+          workingDir,
+          nodes,
+          nixVersion: nixOsVersion,
+          sshKeyName: sshKeyName,
+          debug: debug,
+          infect: infect,
+          provider: provider,
+        );
+
+    var failedInstalls = await install(targets);
     echo('Done!');
 
     // Early return because we need to manually reboot customised installs for now
-    if (mutation != null) {
+    if (infect.mutation != null) {
       return;
+    }
+
+    // A machine that ran NixOS before still does when the install failed.
+    Future<List<ClusterNode>> notInstalled() async {
+      final withoutNixos =
+          await getServersWithoutNixos(workingDir, targets, debug: true);
+      return [
+        for (final node in targets)
+          if (withoutNixos.contains(node) ||
+              ranNixos.contains(node.name) &&
+                  failedInstalls.contains(node.name))
+            node,
+      ];
     }
 
     // In debug mode the install script does not reboot the node, so the
@@ -147,12 +297,10 @@ class ProvisionCommand extends Command {
       stdout.write('Reboot the nodes manually now, then press Enter to run '
           'the conversion check (Ctrl+C to skip): ');
       stdin.readLineSync();
-      await waitForSsh(provisioningServers);
-      final notConverted = await getServersWithoutNixos(
-          workingDir, provisioningServers,
-          debug: true);
+      await waitForSsh(targets);
+      final notConverted = await notInstalled();
       if (notConverted.isNotEmpty) {
-        echo('ERROR! Some nodes are still running the old OS: '
+        echo('ERROR! NixOS was not installed on: '
             '${notConverted.map((n) => n.name).join(', ')}');
         exit(2);
       }
@@ -160,27 +308,17 @@ class ProvisionCommand extends Command {
       return;
     }
 
-    final allServers = await provider.getServers(only: nodeNames);
     int triesLeft = 3;
-    List<ClusterNode> failedConversions =
-        await getServersWithoutNixos(workingDir, allServers, debug: true);
+    var failedConversions = await notInstalled();
     while (triesLeft-- > 0 && failedConversions.isNotEmpty) {
-      echo('WARN! Some nodes are still running Ubuntu, retrying...');
-      await installNixos(
-        workingDir,
-        failedConversions,
-        nixVersion: nixOsVersion,
-        sshKeyName: sshKeyName,
-        debug: debug,
-        provider: provider,
-      );
-      failedConversions = await getServersWithoutNixos(
-          workingDir, provisioningServers,
-          debug: true);
+      echo('WARN! NixOS was not installed on some nodes, retrying...');
+      failedInstalls = await install(failedConversions);
+      failedConversions = await notInstalled();
     }
 
     if (failedConversions.isNotEmpty) {
-      echo('ERROR! Some nodes are still running Ubuntu');
+      echo('ERROR! NixOS was not installed on: '
+          '${failedConversions.map((n) => n.name).join(', ')}');
       exit(2);
     }
   }
@@ -220,99 +358,103 @@ class GCCommand extends Command {
         'This clears the rollback history. Are you sure you want to garbage collect?',
         batch);
 
-    await Future.wait(nodes.map((node) async {
-      final message =
-          await runCommandOverSsh(workingDir, node, 'nix-collect-garbage -d');
-      echoFromNode(node.name, message);
-    }));
+    _exitIfFailed(await runOnNodes(
+        nodes,
+        (node) => runCommandOverSshWithStatus(
+            workingDir, node, 'nix-collect-garbage -d')));
   }
 }
 
+/// `fleet upgrade-nixos` and `cluster upgrade-nixos`. The plan and the steps
+/// are in lib/nixos_upgrade.dart.
 class UpgradeNixOsCommand extends Command {
   @override
   final name = 'upgrade-nixos';
   @override
-  final description = 'Upgrade cluster node';
+  final description = 'Upgrade NixOS on the nodes, one node at a time';
 
   UpgradeNixOsCommand() {
     argParser
       ..addFlag('batch', defaultsTo: false)
-      ..addOption('nixos-version', mandatory: false)
+      ..addOption('nixos-version',
+          mandatory: false,
+          help: 'The NixOS release to change to, such as 26.05. Without it, '
+              'the packages are updated within the release each node runs.')
+      ..addFlag('allow-downgrade',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Allow a --nixos-version older than the release a node runs')
+      ..addFlag('force',
+          defaultsTo: false,
+          negatable: false,
+          help: 'Change the release also when configuration.nix or flake.nix '
+              'on a node differs from the project')
       ..addOption('target', mandatory: true);
   }
 
   @override
   void run() async {
+    final String? nixVersion = argResults!['nixos-version'];
+    if (nixVersion != null && !isNixosRelease(nixVersion)) {
+      usageException('Invalid --nixos-version "$nixVersion": expected a NixOS '
+          'release such as 26.05.');
+    }
+
     final workingDir =
         await getWorkingDirectory(parent?.argResults!['working-dir']);
     final env = await loadEnv(parent?.argResults!['env'], workingDir);
 
     final bool batch = argResults!['batch'];
-    final String? nixVersion = argResults!['nixos-version'];
+    final bool allowDowngrade = argResults!['allow-downgrade'];
+    final bool force = argResults!['force'];
     final sshKeyName = resolveSshKeyName(parent?.argResults, env);
     final List<String> targets = argResults!['target'].split(' ');
 
-    areYouSure('Are you sure you want to upgrade to NixOS $nixVersion?', batch);
-
     final provider = await getProvider(workingDir, env, sshKeyName);
 
-    final nodes = await provider.getServers(only: targets);
+    // In the order of --target: the first node shows whether the upgrade works.
+    final nodes = (await provider.getServers(only: targets)).toList()
+      ..sort((a, b) =>
+          targets.indexOf(a.name).compareTo(targets.indexOf(b.name)));
     if (nodes.isEmpty) {
       echo('ERROR! Nodes not found in cluster: $targets');
       exit(2);
     }
 
-    await Future.wait(nodes.map((node) async {
-      String outp;
+    // Every node is read and planned before one is changed.
+    final upgrades = await Future.wait(nodes.map((node) async => NodeUpgrade(
+        node, await readNodeFacts(workingDir, node),
+        target: nixVersion, allowDowngrade: allowDowngrade)));
+    echo('Upgrade plan:');
+    for (final upgrade in upgrades) {
+      echo('  $upgrade');
+    }
 
-      outp = await runCommandOverSsh(workingDir, node, 'nixos-version');
-      echoFromNode(node.name, 'Current NixOS version: $outp');
+    final refused = upgrades.where((u) => u.kind == UpgradeKind.refused);
+    if (refused.isNotEmpty) {
+      echo('ERROR! NixOS $nixVersion is older than the release these nodes '
+          'run: ${refused.map((u) => u.node.name).join(', ')}. No node was '
+          'changed. Pass --allow-downgrade to downgrade them.');
+      exit(1);
+    }
 
-      // If we do a major upgrade we need to perform some extra steps
-      if (nixVersion != null && !outp.startsWith(nixVersion)) {
-        final authorizedKey = await publicKeyOf(workingDir, node);
+    areYouSure(
+        nixVersion == null
+            ? 'Update the packages on these nodes, each within the release it '
+                'runs, one node at a time?'
+            : 'Upgrade these nodes as planned above, one node at a time?',
+        batch);
 
-        final SSHSocket connection = await waitAndGetSshConnection(node);
-        final SSHClient sshClient =
-            await getSshClient(workingDir, node, connection);
-        final sftp = await sshClient.sftp();
-
-        await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-            '/etc/nixos/configuration.nix',
-            substitutions: {
-              'sshKey': authorizedKey,
-              'nodeName': node.name,
-              'nixVersion': nixVersion,
-            });
-
-        await sftpSend(
-            sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-            substitutions: {
-              'nixVersion':
-                  nixVersion, // This is neither a secret or a node specific value, should probably not be a variable
-              'nodeName': node.name,
-              'hwArch':
-                  'x86_64-linux', // QUESTION: Should we read variables from target node?
-            });
-
-        await closeSshQuietly(sshClient, sftp: sftp);
-
-        outp = await runCommandOverSsh(workingDir, node,
-            'nix-channel --add https://nixos.org/channels/nixos-$nixVersion nixos');
-        echoFromNode(node.name, outp);
-      }
-
-      // Now perform the actual update
-      outp = await runCommandOverSsh(workingDir, node, 'nix-channel --update');
-      echoFromNode(node.name, outp);
-
-      outp = await runCommandOverSsh(
-          workingDir, node, 'nixos-rebuild switch --fast');
-      echoFromNode(node.name, outp);
-
-      outp = await runCommandOverSsh(workingDir, node, 'nixos-version');
-      echoFromNode(node.name, 'Upgraded NixOS version: $outp');
-    }));
+    final succeeded = await upgradeNodes(
+        upgrades,
+        (upgrade) => upgradeNode(
+              upgrade,
+              SshNodeAccess(workingDir, upgrade.node),
+              render: (release) => renderBaseNixFiles(workingDir, upgrade.node,
+                  nixVersion: release, facts: upgrade.facts),
+              force: force,
+            ));
+    if (!succeeded) exit(1);
   }
 }
 
@@ -348,11 +490,10 @@ class RollbackCommand extends Command {
       exit(2);
     }
 
-    await Future.wait(nodes.map((node) async {
-      final message = await runCommandOverSsh(
-          workingDir, node, 'nixos-rebuild switch --rollback');
-      echoFromNode(node.name, message);
-    }));
+    _exitIfFailed(await runOnNodes(
+        nodes,
+        (node) => runCommandOverSshWithStatus(
+            workingDir, node, 'nixos-rebuild switch --rollback')));
   }
 }
 
@@ -506,10 +647,8 @@ class CmdCommand extends Command {
     }
     final cmd = argResults?.rest.join(' ') ?? 'uptime';
 
-    await Future.wait(nodes.map((node) async {
-      final inp = await runCommandOverSsh(workingDir, node, cmd);
-      echoFromNode(node.name, inp);
-    }));
+    _exitIfFailed(await runOnNodes(nodes,
+        (node) => runCommandOverSshWithStatus(workingDir, node, cmd)));
   }
 }
 
@@ -524,8 +663,16 @@ class ActionCommand extends Command {
     argParser
       ..addOption('target', mandatory: true)
       ..addOption('app-module', mandatory: true)
-      ..addOption('cmd', mandatory: true)
-      ..addOption('env-vars', mandatory: false)
+      ..addOption('cmd',
+          mandatory: true,
+          help: 'Arguments for action.sh, split into words as in a shell. Not '
+              'for secrets')
+      ..addOption('env-vars',
+          mandatory: false,
+          help: 'Environment variables for action.sh: <name>=<value>, '
+              'separated by commas (a value cannot contain one). Not for '
+              'secrets: programs on this computer can see them (ps), and '
+              'they stay in the shell history')
       ..addOption('save-as-secret', mandatory: false)
       ..addFlag('batch',
           help: 'Run non-interactively using environment variables',
@@ -548,8 +695,8 @@ class ActionCommand extends Command {
     final String? secretNamespace = argResults?['save-as-secret'];
     final List<String> envVars = argResults?['env-vars']?.split(',') ?? [];
 
-    final String secretsPwd = getSecretsPassword(env, batch);
-
+    final String secretsPwd = getSecretsPassword(env, batch,
+        isNew: secretNamespace != null && isNewSecretsPassword(workingDir));
 
     final provider = await getProvider(workingDir, env, sshKeyName);
 
@@ -561,19 +708,18 @@ class ActionCommand extends Command {
     }
 
     if (secretNamespace == null) {
-      await Future.wait(nodes.map((node) async {
-        final message = await runActionScriptOverSsh(
-          workingDir,
-          cluster,
-          target: node,
-          appModule: appModule,
-          cmd: cmd,
-          envVars: envVars,
-          debug: debug,
-          overlayNetwork: overlayNetwork,
-        );
-        echoFromNode(node.name, message);
-      }));
+      _exitIfFailed(await runOnNodes(
+          nodes,
+          (node) => runActionScriptOverSsh(
+                workingDir,
+                cluster,
+                target: node,
+                appModule: appModule,
+                cmd: cmd,
+                envVars: envVars,
+                debug: debug,
+                overlayNetwork: overlayNetwork,
+              )));
     } else {
       if (nodes.length > 1) {
         echo('ERROR! Cannot save multiple secrets at once');
@@ -588,7 +734,7 @@ class ActionCommand extends Command {
         exit(2);
       }
       final node = nodes.first;
-      final secret = await runActionScriptOverSsh(
+      final result = await runActionScriptOverSsh(
         workingDir,
         cluster,
         target: node,
@@ -597,8 +743,15 @@ class ActionCommand extends Command {
         envVars: envVars,
         overlayNetwork: overlayNetwork,
       );
+      // The output is not printed: it may hold (a part of) the secret.
+      if (!result.succeeded) {
+        echo('ERROR! The action failed on ${node.name} (${result.exitText}); '
+            'nothing was saved.');
+        exit(1);
+      }
       try {
-        await saveSecret(workingDir, secretsPwd, secretNamespace, secret);
+        await saveSecret(
+            workingDir, secretsPwd, secretNamespace, result.output);
       } on SecretExists {
         echo(existsMessage);
         exit(2);

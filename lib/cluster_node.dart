@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:nix_infra/control_node.dart' show etcdClusterExpression;
+import 'package:nix_infra/escape.dart';
+import 'package:nix_infra/etcd_command.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/node_facts.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:nix_infra/ssh.dart';
-import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
 
@@ -27,65 +30,59 @@ Future<Iterable<String>> getTrustedKeys(
   return trustedKeys;
 }
 
-/// Scan a file for [%%secrets.netrc/<name>%%] patterns and return the names.
-///
-/// Reads the file locally and runs substitute() with empty substitutions
-/// just to extract the netrc secret names. This is used by deployMachine()
-/// which needs to know about netrc secrets without deploying the file.
-/// In a `.nix` file the placeholders in comments are not counted.
-List<String> scanForNetrcSecrets(String filePath) {
-  final file = File(filePath);
-  if (!file.existsSync()) return [];
-
-  final contents = file.readAsStringSync();
-  final expectedNetrcSecrets = <String>[];
-  substitute(contents, {},
-      expectedNetrcSecrets: expectedNetrcSecrets,
-      skipNixComments: filePath.endsWith('.nix'));
-  return expectedNetrcSecrets;
+/// The value of `[%%nix-store.trusted-public-keys%%]`: a Nix list with each
+/// of [trustedKeys] as a string.
+String trustedKeysExpression(Iterable<String> trustedKeys) {
+  // The keys are read from secret files: an error does not show them.
+  final keys = trustedKeys.map((key) => nixStringLiteral(key,
+      what: 'nix-store.trusted-public-keys', secret: true));
+  return '[ ${keys.join(' ')} ]';
 }
 
-/// The shell commands that decrypt each netrc secret in /root/secrets and
-/// append it to /run/keys/combined-netrc.
+/// The shell commands of [buildNetrcBootstrapScript] that append the netrc
+/// secret [name], decrypted, to the file `$tmp`. They end the script when the
+/// secret cannot be decrypted, and name it.
+///
+/// A secret that is not on the node is skipped: the deployment has already
+/// printed a warning for it and continues without it.
 ///
 /// The deployed values have no final line break (readSecret returns the
 /// value as process_run `outText` did), so a line break is written after
 /// each entry. Otherwise two entries would join on one line. Blank lines
 /// are allowed in netrc.
-String buildNetrcDecryptCommands(List<String> netrcSecretNames) =>
-    netrcSecretNames
-        .map((name) =>
-            'systemd-creds decrypt /root/secrets/$name - >> /run/keys/combined-netrc'
-            ' && echo >> /run/keys/combined-netrc')
-        .join('\n');
+String _appendNetrcCommands(String name) {
+  final file = shellQuote('$remoteSecretsFolder/$name', what: 'secret name');
+  final error = shellQuote(
+      'The netrc secret ${quoteForMessage(name)} could not be decrypted');
+  return '''
+    if [ -e $file ]; then
+      systemd-creds decrypt $file - >> "\$tmp" || {
+        printf '%s\\n' $error >&2
+        exit 1
+      }
+      echo >> "\$tmp"
+    fi''';
+}
 
-/// Bootstrap netrc credentials on a remote node.
+/// The shell script of [bootstrapNetrcOnRemote] for [netrcSecretNames].
 ///
-/// Decrypts the specified secrets from /root/secrets/ and combines them
-/// into /run/keys/combined-netrc. Then restarts the nix-daemon so it
-/// picks up the netrc file via nix.settings.netrc-file which is already
-/// configured in the NixOS configuration but wasn't active when the
-/// daemon first started (before the netrc file existed).
-///
-/// This must be called AFTER the secrets have been deployed to
-/// /root/secrets/ (via syncSecrets or deploySecretOnRemote).
-Future<void> bootstrapNetrcOnRemote(
-  SSHClient sshClient,
-  String nodeName,
-  List<String> netrcSecretNames, {
-  bool debug = false,
-}) async {
-  if (netrcSecretNames.isEmpty) return;
-
-  if (debug) echoDebug("Bootstrap netrc on $nodeName");
-  if (debug) echoDebug('Netrc secrets: $netrcSecretNames');
-
-  final decryptCmds = buildNetrcDecryptCommands(netrcSecretNames);
-  await sshClient.run('''
+/// It stops with a non-zero exit status at the first step that fails. The
+/// netrc file is complete and has mode 0400 when it gets its name, so the
+/// file that was there before stays when a secret cannot be decrypted.
+String buildNetrcBootstrapScript(List<String> netrcSecretNames) {
+  return '''
+    set -eu
+    umask_before=\$(umask)
+    umask 077
     mkdir -p /run/keys
-    rm -f /run/keys/combined-netrc
-    $decryptCmds
-    chmod 0400 /run/keys/combined-netrc
+    tmp=\$(mktemp /run/keys/.combined-netrc.XXXXXX)
+    trap 'rm -f "\$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+${netrcSecretNames.map(_appendNetrcCommands).join('\n')}
+    chmod 0400 "\$tmp"
+    mv -f "\$tmp" /run/keys/combined-netrc
+    # Every user must be able to read nix.conf, which is written below.
+    umask "\$umask_before"
 
     # Ensure nix.conf has the netrc-file setting.
     # On first deploy, the NixOS config hasn't been applied yet so
@@ -104,7 +101,34 @@ Future<void> bootstrapNetrcOnRemote(
 
     # Restart nix-daemon so it picks up the netrc file and setting.
     systemctl restart nix-daemon
-  ''');
+  ''';
+}
+
+/// Bootstrap netrc credentials on a remote node.
+///
+/// Decrypts the specified secrets from /root/secrets/ and combines them
+/// into /run/keys/combined-netrc. Then restarts the nix-daemon so it
+/// picks up the netrc file via nix.settings.netrc-file which is already
+/// configured in the NixOS configuration but wasn't active when the
+/// daemon first started (before the netrc file existed).
+///
+/// This must be called AFTER the secrets have been deployed to
+/// /root/secrets/ (via [deploySecretsOnNode]). Throws an [Exception] that
+/// names the node, and the secret that cannot be decrypted, when a step of
+/// the script fails ([buildNetrcBootstrapScript]).
+Future<void> bootstrapNetrcOnRemote(
+  SSHClient sshClient,
+  String nodeName,
+  List<String> netrcSecretNames, {
+  bool debug = false,
+}) async {
+  if (netrcSecretNames.isEmpty) return;
+
+  if (debug) echoDebug("Bootstrap netrc on $nodeName");
+  if (debug) echoDebug('Netrc secrets: $netrcSecretNames');
+
+  await runOrThrow(sshClient, buildNetrcBootstrapScript(netrcSecretNames),
+      nodeName: nodeName, step: 'The netrc bootstrap');
 
   if (debug) echoDebug("Netrc bootstrap complete on $nodeName");
 }
@@ -117,43 +141,22 @@ Future<void> deployMachine(
   required String secretsPwd,
   bool debug = false,
 }) async {
-  final deployments = nodes.map((node) async {
-    final authorizedKey = await publicKeyOf(workingDir, node);
+  // Checked and rendered for every node before anything is written.
+  // When no version is given, each node keeps the version it is currently
+  // running, so an update never changes the NixOS version as a side
+  // effect. Only provision/init-machine and upgrade-nixos (which pass
+  // an explicit version) change it.
+  final baseFiles =
+      await prepareBaseNixFiles(workingDir, nodes, nixVersion: nixVersion);
 
+  final deployments = nodes.map((node) async {
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
     final sftp = await sshClient.sftp();
 
-    // When no version is given, keep the version the node is currently
-    // running so an update never changes the NixOS version as a side
-    // effect. Only provision/init-machine and upgrade-nixos (which pass
-    // an explicit version) change it.
-    // `nixos-version` prints e.g. "25.11.20260630.b6018f8 (Xantusia)";
-    // the first two components are the channel version the templates need.
-    final String effectiveNixVersion = nixVersion ??
-        (await runCommandOverSsh(workingDir, node, 'nixos-version'))
-            .trim()
-            .split('.')
-            .take(2)
-            .join('.');
-
-    // Deploy base NixOS configuration
-    await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-        '/etc/nixos/configuration.nix',
-        substitutions: {
-          'sshKey': authorizedKey,
-          'nodeName': node.name,
-          'nixVersion': effectiveNixVersion,
-        });
-
-    await sftpSend(sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-        substitutions: {
-          'nixVersion': effectiveNixVersion,
-          'nodeName': node.name,
-          'hwArch':
-              'x86_64-linux', // QUESTION: Should we read variables from target node?
-        });
+    // Deploy base NixOS configuration (configuration.nix and flake.nix)
+    await sftpWriteAll(sftp, baseFiles[node.name]!);
 
     await sftpSend(
         sftp, '${workingDir.path}/$nodeType', '/etc/nixos/cluster_node.nix');
@@ -177,7 +180,9 @@ Future<void> deployMachine(
   await Future.wait(deployments);
 }
 
-
+/// Sends the base configuration, the node type and the modules to [nodes].
+///
+/// [cluster] is not used: the node type has no placeholders for addresses.
 Future<void> deployClusterNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
@@ -187,54 +192,30 @@ Future<void> deployClusterNode(
   required Iterable<ClusterNode> ctrlNodes,
   required String secretsPwd,
 }) async {
-  // Create list of variable substitutions
-  final substitutions = Map.fromEntries(
-      cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
-  final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
-  for (final entry in overlayMeshIps.entries) {
-    substitutions['${entry.key}.overlayIp'] = entry.value;
-  }
+  // Placeholders of the node type that are Nix code.
+  final nixExpressions = {
+    'etcdCluster': etcdClusterExpression(ctrlNodes),
+    // The cache key for nix-store
+    'nix-store.trusted-public-keys':
+        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
+  };
 
-  // Add cache key for nix-store
-  final trustedKeys = await getTrustedKeys(workingDir, secretsPwd);
-  substitutions['nix-store.trusted-public-keys'] =
-      "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]";
+  // Checked and rendered for every node before anything is written.
+  final baseFiles =
+      await prepareBaseNixFiles(workingDir, nodes, nixVersion: nixVersion);
 
   final deployments = nodes.map((node) async {
-    // Update configuration.nix by adding imported configuration file
-    // for control plane services such as etcd.
-    final authorizedKey = await publicKeyOf(workingDir, node);
-
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
     final sftp = await sshClient.sftp();
 
-    await sftpSend(sftp, '${workingDir.path}/configuration.nix',
-        '/etc/nixos/configuration.nix',
-        substitutions: {
-          'sshKey': authorizedKey,
-          'nodeName': node.name,
-          'nixVersion': nixVersion,
-        });
-
-    await sftpSend(sftp, '${workingDir.path}/flake.nix', '/etc/nixos/flake.nix',
-        substitutions: {
-          'nixVersion':
-              nixVersion, // This is neither a secret or a node specific value, should probably not be a variable
-          'nodeName': node.name,
-          'hwArch':
-              'x86_64-linux', // QUESTION: Should we read variables from target node?
-        });
+    // configuration.nix (imports the node type, sent below) and flake.nix
+    await sftpWriteAll(sftp, baseFiles[node.name]!);
 
     await sftpSend(
         sftp, '${workingDir.path}/$nodeType', '/etc/nixos/cluster_node.nix',
-        substitutions: {
-          'etcdCluster': ctrlNodes
-              .map(
-                  (node) => '{ name = "${node.name}"; ip = "${node.ipAddr}"; }')
-              .join(' '),
-        });
+        nixExpressions: nixExpressions);
 
     // Create modules directory
     await sftpMkDir(sftp, '/etc/nixos/modules');
@@ -272,8 +253,9 @@ class AppDeployment {
   /// node has no such file.
   final String? nodeConfig;
 
-  /// The names of the secrets that [nodeConfig] refers to, each once.
-  final List<String> expectedSecrets;
+  /// The names of the secrets that [nodeConfig] refers to, each once. Null
+  /// when the node has no such file: it is not known which secrets it uses.
+  final List<String>? expectedSecrets;
 
   /// The names of the netrc secrets (also in [expectedSecrets]), each once.
   final List<String> expectedNetrcSecrets;
@@ -283,17 +265,143 @@ class AppDeployment {
   final Map<String, String> secrets;
 }
 
+/// `nodes/<name>.nix` of a node and the secrets it refers to, as they are in
+/// the project: the placeholders are not replaced yet.
+class _NodeSources {
+  const _NodeSources({
+    required this.node,
+    required this.file,
+    required this.config,
+    required this.expectedSecrets,
+    required this.expectedNetrcSecrets,
+    required this.secrets,
+  });
+
+  final ClusterNode node;
+  final File file;
+
+  /// The text of [file], or null when it does not exist.
+  final String? config;
+
+  // As in [AppDeployment], but [secrets] has the values as they are stored.
+  final List<String> expectedSecrets;
+  final List<String> expectedNetrcSecrets;
+  final Map<String, String> secrets;
+
+  /// Replaces the placeholders in the configuration and in the secrets.
+  AppDeployment render({
+    required Map<String, String> substitutions,
+    required Map<String, String> secretSubstitutions,
+    required Map<String, String> nixExpressions,
+  }) {
+    final config = this.config;
+    return AppDeployment(
+      node: node,
+      nodeConfig: config == null
+          ? null
+          : substitute(
+              config,
+              _nodeSubstitutions(node, substitutions),
+              nixExpressions: nixExpressions,
+              isNix: true,
+              source: file.path,
+            ),
+      expectedSecrets: config == null ? null : expectedSecrets,
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      secrets: {
+        for (final entry in secrets.entries)
+          entry.key: substitute(entry.value, secretSubstitutions),
+      },
+    );
+  }
+}
+
+/// [substitutions] and the `localhost.*` values of [node].
+Map<String, String> _nodeSubstitutions(
+        ClusterNode node, Map<String, String> substitutions) =>
+    {
+      ...substitutions,
+      'localhost.hostname': node.name,
+      'localhost.ipv4': node.ipAddr,
+      'localhost.overlayIp': substitutions['${node.name}.overlayIp'] ??
+          '-- overlayIp not found in etcd --',
+    };
+
+/// Reads the configuration of [node] and the secrets it refers to. The
+/// values in [substitutions] are only used to find the names of the secrets.
+Future<_NodeSources> _readNodeSources(
+  Directory workingDir,
+  ClusterNode node, {
+  required Directory configDir,
+  required String secretsPwd,
+  required Map<String, String> substitutions,
+  required Map<String, String> nixExpressions,
+  required bool requireSecrets,
+}) async {
+  final expectedSecrets = <String>[];
+  final expectedNetrcSecrets = <String>[];
+  final file = File('${configDir.path}/nodes/${node.name}.nix');
+  String? config;
+  if (file.existsSync()) {
+    config = await file.readAsString();
+    substitute(
+      config,
+      _nodeSubstitutions(node, substitutions),
+      nixExpressions: nixExpressions,
+      expectedSecrets: expectedSecrets,
+      expectedNetrcSecrets: expectedNetrcSecrets,
+      isNix: true,
+      source: file.path,
+    );
+  } else {
+    echo('WARNING! The configuration of ${node.name} does not exist: '
+        '${file.path}. No secret is deployed to the node, and none '
+        'is removed from it.');
+  }
+
+  final names = expectedSecrets.toSet().toList();
+  for (final name in names) {
+    if (!isValidSecretName(name)) {
+      throw InvalidSecretName(name, source: file.path);
+    }
+  }
+  final missing = [
+    for (final name in names)
+      if (requireSecrets && !secretExists(workingDir, name))
+        quoteForMessage(name),
+  ];
+  if (missing.isNotEmpty) {
+    throw Exception('The secrets folder has no ${missing.join(', ')}, which '
+        '${file.path} refers to. Add each one with: nix-infra secrets store '
+        '--name=<name> --secret-file=<file>');
+  }
+
+  return _NodeSources(
+    node: node,
+    file: file,
+    config: config,
+    expectedSecrets: names,
+    expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
+    secrets: await loadSecretsForDeploy(workingDir, secretsPwd, names,
+        nodeName: node.name),
+  );
+}
+
 /// Prepares the deployment of the apps on [node] without contacting it.
 ///
 /// Replaces the placeholders in `<configDir>/nodes/<name>.nix` with
-/// [substitutions] and the `localhost.*` values of [node] (placeholders in
-/// Nix comments are left alone), checks the names of the secrets it refers
-/// to, and reads and decrypts those secrets, with [secretSubstitutions]
-/// replaced in their values.
+/// [substitutions], the `localhost.*` values of [node] and [nixExpressions]
+/// (values that are Nix code, see [substitute]; placeholders in Nix comments
+/// are left alone), checks the names of the secrets it refers to, and reads
+/// and decrypts those secrets, with [secretSubstitutions] replaced in their
+/// values.
 ///
 /// Throws [InvalidSecretName] (naming the file) for a `[%%secrets/<name>%%]`
-/// placeholder with an invalid name, and the errors of
-/// [loadSecretsForDeploy] for a secret that cannot be read.
+/// placeholder with an invalid name, [UnsafeValueException] (naming the
+/// placeholder and the file) for a value that cannot be used where its
+/// placeholder stands, and the errors of [loadSecretsForDeploy] for a secret
+/// that cannot be read. With [requireSecrets] a secret that is missing
+/// locally is an error too, else a warning.
 Future<AppDeployment> prepareAppDeployment(
   Directory workingDir,
   ClusterNode node, {
@@ -301,49 +409,22 @@ Future<AppDeployment> prepareAppDeployment(
   required String secretsPwd,
   required Map<String, String> substitutions,
   required Map<String, String> secretSubstitutions,
+  Map<String, String> nixExpressions = const {},
+  bool requireSecrets = false,
 }) async {
-  final nodeSubstitutions = {
-    ...substitutions,
-    'localhost.hostname': node.name,
-    'localhost.ipv4': node.ipAddr,
-    'localhost.overlayIp': substitutions['${node.name}.overlayIp'] ??
-        '-- overlayIp not found in etcd --',
-  };
-
-  final expectedSecrets = <String>[];
-  final expectedNetrcSecrets = <String>[];
-  String? nodeConfig;
-  final nodeConfigFile = File('${configDir.path}/nodes/${node.name}.nix');
-  if (nodeConfigFile.existsSync()) {
-    nodeConfig = substitute(
-      await nodeConfigFile.readAsString(),
-      nodeSubstitutions,
-      expectedSecrets: expectedSecrets,
-      expectedNetrcSecrets: expectedNetrcSecrets,
-      skipNixComments: true,
-    );
-  }
-
-  for (final name in expectedSecrets) {
-    if (!isValidSecretName(name)) {
-      throw InvalidSecretName(name, source: nodeConfigFile.path);
-    }
-  }
-
-  final secrets = await loadSecretsForDeploy(
+  final sources = await _readNodeSources(
     workingDir,
-    secretsPwd,
-    expectedSecrets,
-    nodeName: node.name,
-    substitutions: secretSubstitutions,
+    node,
+    configDir: configDir,
+    secretsPwd: secretsPwd,
+    substitutions: substitutions,
+    nixExpressions: nixExpressions,
+    requireSecrets: requireSecrets,
   );
-
-  return AppDeployment(
-    node: node,
-    nodeConfig: nodeConfig,
-    expectedSecrets: expectedSecrets.toSet().toList(),
-    expectedNetrcSecrets: expectedNetrcSecrets.toSet().toList(),
-    secrets: secrets,
+  return sources.render(
+    substitutions: substitutions,
+    secretSubstitutions: secretSubstitutions,
+    nixExpressions: nixExpressions,
   );
 }
 
@@ -364,17 +445,77 @@ List<FileSystemEntity> _appModuleEntries(Directory appModulesDir) {
   return entries;
 }
 
+/// Prepares the deployment of the apps on [nodes] without changing one (see
+/// [prepareAppDeployment]). The node configurations are read from [testDir]
+/// when given. The result is for [deployPreparedApps].
+///
+/// First the node configurations and their secrets are read, so an invalid
+/// name or a secret that cannot be read stops the command before any node is
+/// contacted. With [requireSecrets] a secret that is missing locally does so
+/// too. Then the overlay addresses are read from etcd ([overlayNetwork]).
+Future<List<AppDeployment>> prepareAppDeployments(
+  Directory workingDir,
+  Iterable<ClusterNode> cluster,
+  Iterable<ClusterNode> nodes, {
+  required String secretsPwd,
+  bool overlayNetwork = true,
+  bool requireSecrets = false,
+  Directory? testDir,
+}) async {
+  final addresses = {
+    for (final node in cluster) '${node.name}.ipv4': node.ipAddr,
+  };
+
+  // Only in node configurations: the cache key for nix-store.
+  final nixExpressions = {
+    'nix-store.trusted-public-keys':
+        trustedKeysExpression(await getTrustedKeys(workingDir, secretsPwd)),
+  };
+
+  final sources = await Future.wait(nodes.map((node) => _readNodeSources(
+        workingDir,
+        node,
+        configDir: testDir ?? workingDir,
+        secretsPwd: secretsPwd,
+        requireSecrets: requireSecrets,
+        nixExpressions: nixExpressions,
+        substitutions: {
+          ...addresses,
+          // Not known yet. This pass only looks for the names of the secrets,
+          // so any address will do.
+          if (overlayNetwork)
+            for (final node in cluster) '${node.name}.overlayIp': node.ipAddr,
+        },
+      )));
+
+  // Placeholders in node configurations and in secret values: the IP and
+  // overlay IP of each node.
+  final overlayIps = overlayNetwork
+      ? await getOverlayMeshIps(workingDir, cluster)
+      : const <String, String>{};
+  final substitutions = {
+    ...addresses,
+    for (final entry in overlayIps.entries)
+      '${entry.key}.overlayIp': entry.value,
+  };
+  return [
+    for (final source in sources)
+      source.render(
+        substitutions: substitutions,
+        secretSubstitutions: substitutions,
+        nixExpressions: nixExpressions,
+      ),
+  ];
+}
+
 /// Deploys the apps on [nodes]: their secrets, the app modules and their
 /// node configuration (`nodes/<name>.nix`, from [testDir] when given).
 ///
-/// Every node is prepared locally first (see [prepareAppDeployment]), so an
-/// invalid secret name or a secret that cannot be read stops the command
-/// before any node is changed. Then each node gets, in this order: its
-/// secrets, the netrc bootstrap, the app modules, its node configuration,
-/// and last the removal of the secrets it no longer uses. The configuration
-/// is written after the files it uses, so a deployment that fails part way
-/// does not leave a configuration that refers to files that are not there.
-Future<void> deployAppsOnNode(
+/// Every node is prepared first ([prepareAppDeployments]), so an invalid
+/// secret name or a secret that cannot be read stops the command before any
+/// node is changed. Then the nodes are written ([deployPreparedApps], which
+/// also describes the result).
+Future<ExpectedSecrets> deployAppsOnNode(
   Directory workingDir,
   Iterable<ClusterNode> cluster,
   Iterable<ClusterNode> nodes, {
@@ -383,40 +524,38 @@ Future<void> deployAppsOnNode(
   bool overlayNetwork = true,
   // If we are running a test, we add a test directory that contains separate node configurations
   Directory? testDir,
+}) async =>
+    deployPreparedApps(
+      workingDir,
+      await prepareAppDeployments(
+        workingDir,
+        cluster,
+        nodes,
+        secretsPwd: secretsPwd,
+        overlayNetwork: overlayNetwork,
+        testDir: testDir,
+      ),
+      debug: debug,
+    );
+
+/// Writes [deployments] to their nodes. Each node gets, in this order: its
+/// secrets, the netrc bootstrap, the app modules and its node configuration.
+/// The configuration is written after the files it uses, so a deployment that
+/// fails part way does not leave a configuration that refers to files that
+/// are not there.
+///
+/// Returns the secrets that each node uses now. The secrets that it no longer
+/// uses are still there, because the running configuration may need them:
+/// pass the result to `rebuildAndRemoveUnusedSecrets`
+/// (lib/secret_cleanup.dart), which removes them after the rebuild.
+Future<ExpectedSecrets> deployPreparedApps(
+  Directory workingDir,
+  Iterable<AppDeployment> deployments, {
+  bool debug = false,
 }) async {
-  // Placeholders in secret values: the IP and overlay IP of each node.
-  final clusterSubstitutions = Map.fromEntries(
-      cluster.map((node) => MapEntry('${node.name}.ipv4', node.ipAddr)));
-
-  if (overlayNetwork) {
-    final overlayMeshIps = await getOverlayMeshIps(workingDir, cluster);
-    for (final entry in overlayMeshIps.entries) {
-      clusterSubstitutions['${entry.key}.overlayIp'] = entry.value;
-    }
-  }
-
-  // Placeholders in node configurations: also the cache key for nix-store.
-  final trustedKeys = await getTrustedKeys(workingDir, secretsPwd);
-  final substitutions = {
-    ...clusterSubstitutions,
-    'nix-store.trusted-public-keys':
-        "[ ${trustedKeys.map((k) => '"$k"').join(" ")} ]",
-  };
-
-  // 1. Prepare locally. Nothing has been written to a node yet.
   final appModulesDir = Directory('${workingDir.path}/app_modules');
   final appModules = _appModuleEntries(appModulesDir);
-  final deployments = await Future.wait(nodes.map((node) =>
-      prepareAppDeployment(
-        workingDir,
-        node,
-        configDir: testDir ?? workingDir,
-        secretsPwd: secretsPwd,
-        substitutions: substitutions,
-        secretSubstitutions: clusterSubstitutions,
-      )));
 
-  // 2. Write to the nodes.
   await Future.wait(deployments.map((deployment) async {
     final node = deployment.node;
     final SSHSocket connection = await waitAndGetSshConnection(node);
@@ -456,15 +595,34 @@ Future<void> deployAppsOnNode(
       } finally {
         await closeSftpQuietly(sftp);
       }
-
-      // Last, so the secrets of the previous configuration stay until the
-      // new configuration is in place.
-      await removeUnusedSecretsOnNode(sshClient, deployment.expectedSecrets);
     } finally {
       await closeSshQuietly(sshClient);
     }
   }));
+
+  return {
+    for (final deployment in deployments)
+      deployment.node.name: deployment.expectedSecrets,
+  };
 }
+
+/// The command that registers [node], with the names of its [services], in
+/// etcd on [ctrlNode]. It runs on [node].
+String registerNodeCommand(
+  ClusterNode node, {
+  required ClusterNode ctrlNode,
+  required List<String> services,
+}) =>
+    etcdctlCommand(node.name, [
+      etcdEndpointOption(ctrlNode),
+      'put',
+      '/cluster/nodes/${node.name}',
+      jsonEncode({
+        'name': node.name,
+        'ipv4': node.ipAddr,
+        'services': services,
+      }),
+    ]);
 
 Future<void> registerClusterNode(
   Directory workingDir,
@@ -473,50 +631,46 @@ Future<void> registerClusterNode(
   required List<String> services,
 }) async {
   final registrations = nodes.map((node) async {
+    final command = registerNodeCommand(node,
+        ctrlNode: ctrlNodes.first, services: services);
     final SSHSocket connection = await waitAndGetSshConnection(node);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
-
-    final payload = {
-      "name": node.name,
-      "ipv4": node.ipAddr,
-      "services": services
-    };
-
-    final jsonPayload = jsonEncode(payload).replaceAll('"', '\\"');
-    await sshClient.run('''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/${node.name}-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/${node.name}-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${ctrlNodes.first.ipAddr}:2379 put /cluster/nodes/${node.name} "$jsonPayload"
-    ''', stdout: true, stderr: true);
-    await closeSshQuietly(sshClient);
+    try {
+      await runOrThrow(sshClient, command,
+          nodeName: node.name, step: 'The registration with etcd');
+    } finally {
+      await closeSshQuietly(sshClient);
+    }
     echo('Registered ${node.name} with etcd');
   });
 
   await Future.wait(registrations);
 }
 
+/// The script that removes [node] from etcd on [ctrlNode] and stops its
+/// overlay network. It runs on [node].
+String unregisterNodeScript(ClusterNode node,
+    {required ClusterNode ctrlNode}) {
+  final delete = etcdctlCommand(node.name, [
+    etcdEndpointOption(ctrlNode),
+    'del',
+    '/cluster/nodes/${node.name}',
+  ]);
+  return '$delete\nsystemctl stop flannel';
+}
+
 Future<void> unregisterClusterNode(
     Directory workingDir, Iterable<ClusterNode> nodes,
     {required Iterable<ClusterNode> ctrlNodes}) async {
   final registrations = nodes.map((node) async {
+    final script = unregisterNodeScript(node, ctrlNode: ctrlNodes.first);
     final SSHSocket connection =
         await waitAndGetSshConnection(node, maxTries: 5);
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
 
-    await sshClient.run('''
-      export ETCDCTL_DIAL_TIMEOUT=3s
-      export ETCDCTL_CACERT=/root/certs/ca-chain.cert.pem
-      export ETCDCTL_CERT=/root/certs/\$(hostname)-client-tls.cert.pem
-      export ETCDCTL_KEY=/root/certs/\$(hostname)-client-tls.key.pem
-      export ETCDCTL_API=3
-      etcdctl --endpoints=https://${ctrlNodes.first.ipAddr}:2379 del /cluster/nodes/\$(hostname)
-      systemctl stop flannel
-    ''');
+    await sshClient.run(script);
     await closeSshQuietly(sshClient);
     echo('Unregistered ${node.name} from etcd');
   });
@@ -532,9 +686,7 @@ Future<void> triggerConfdUpdate(
     final SSHClient sshClient =
         await getSshClient(workingDir, node, connection);
 
-    await sshClient.run('''
-      systemctl restart confd
-    ''');
+    await sshClient.run('systemctl restart confd');
     await closeSshQuietly(sshClient);
     echo('Regenerated confd templates for ${node.name}');
   });

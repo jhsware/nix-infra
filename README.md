@@ -17,7 +17,7 @@ Create a private PaaS on Hetzner Cloud or your own servers in minutes. Leverage 
 
 - **Fleet mode** — manage standalone NixOS machines or groups of independent servers
 - **Cluster mode** — HA clusters with etcd, encrypted overlay network (Flanneld + WireGuard), and service mesh (HAProxy + confd)
-- **Secrets management** — encrypted secrets with OpenSSL pbkdf2, three input methods (inline, file, stdin), systemd-creds runtime decryption
+- **Secrets management** — secrets encrypted with AES-256-GCM on your computer, three input methods (stdin, file, inline), systemd-creds on the node
 - **Provider abstraction** — Hetzner Cloud and self-hosted servers (including VMware via nixos-infect mutations), with automatic detection
 - **Container registry** — private OCI image distribution
 - **MCP servers** — experimental AI-assisted infrastructure management via Claude or other MCP-compatible assistants
@@ -26,9 +26,33 @@ Create a private PaaS on Hetzner Cloud or your own servers in minutes. Leverage 
 
 ### Prerequisites
 
-- [Download](https://github.com/jhsware/nix-infra/releases) and install the nix-infra binary
+- [Download](https://github.com/jhsware/nix-infra/releases) the nix-infra binary, [check it](#check-a-download) and install it
 - SSH and OpenSSL installed on your workstation
 - A Hetzner Cloud API token or existing servers accessible via SSH
+
+### Check a Download
+
+Releases after 0.17.0-beta have a file `SHA256SUMS`. Download it into the same folder as the files that you want to check.
+
+**Linux** (replace `<tag>` with the tag of the release)
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify nix-infra --repo jhsware/nix-infra --source-ref "refs/tags/<tag>"
+```
+
+The first command compares the files with the release. The second one checks that GitHub built `nix-infra` from the source with that tag; repeat it for each MCP server that you downloaded. It needs the [GitHub CLI](https://cli.github.com), logged in with `gh auth login`. When both succeed, run `chmod +x nix-infra` and move the file into a folder of your `PATH`.
+
+**macOS**
+
+```sh
+shasum -a 256 --check --ignore-missing SHA256SUMS
+spctl --assess --type install --verbose nix-infra-macos.pkg
+```
+
+The second command must print `accepted` and `source=Notarized Developer ID`. The package has no attestation, because GitHub does not build it.
+
+See [Releases](./docs/SECURITY.md#releases) for what these checks prove and what they do not.
 
 ### Choose Your Setup
 
@@ -72,6 +96,7 @@ Treat the following as public API — avoid breaking changes, and note any chang
 - `ClusterNode` (`lib/types.dart`) — notably `name`, `ipAddr`, `username`, `sshKeyPath` (`ssh_key` of `servers.yaml`), `keySource` (key file, agent key, or not available), and `getEffectiveSshKeyPath`
 - `SelfHosting` servers.yaml parsing (`lib/providers/self_hosting.dart`)
 - `loadEnv(envFileName, workingDir, {processEnvironment})` and `envWithProcessPrecedence` (`lib/helpers.dart`) — see [Configuration and `.env`](./docs/ARCHITECTURE.md#configuration-and-env)
+- `hostKeyMode` and `HostKeyException` (`lib/known_hosts.dart`) — every SSH connection checks the host key against `known_hosts` in the project folder. The default `HostKeyMode.record` records the key of a new machine and prints a line on stderr (`hostKeySink`); set `hostKeyMode = HostKeyMode.strict` before the first connection to refuse machines without a recorded key and never write the file. A refused connection throws a `HostKeyException` (see [Host keys](./docs/ARCHITECTURE.md#host-keys))
 
 ## Building From Source
 
@@ -79,13 +104,14 @@ Treat the following as public API — avoid breaking changes, and note any chang
    - https://nixos.org/download/
    - https://github.com/DeterminateSystems/nix-installer (supports uninstall)
 
-2. Clone and build:
+2. Clone and build on macOS:
 ```sh
-nix-shell -p dart # if you don't have a recent version of Dart
 git clone git@github.com:jhsware/nix-infra.git
-cd nix-infra && ./build.sh
-# output: bin/nix-infra
+cd nix-infra && ./build.sh build-macos --local
+# output: bin/nix-infra and the three MCP servers, bin/nix-infra-*-mcp
 ```
+
+Without `--local`, the build stops unless the tree is clean and the commit has the tag of the version, as a release needs it.
 
 ## Development
 
@@ -100,13 +126,7 @@ scripts/end-to-end-tests/test-nix-infra-test.sh --env=./.env
 
 #### Releasing
 
-1. Update version in pubspec.yaml
-2. Build macOS binary: `./build.sh build-macos --env=.env`
-3. Package and notarise macOS binary
-4. Run build workflow to create draft release with Linux binary
-5. Add macOS binary to release
-6. Add release notes
-7. Publish release
+See [RELEASING.md](./RELEASING.md).
 
 #### References
 

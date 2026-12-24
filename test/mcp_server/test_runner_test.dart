@@ -792,10 +792,28 @@ void main() {
 
         final output = await outputOf(runner, started['session_id']);
         expect(output, contains('ARGS=run t1'));
-        // Unless the developer's shell set it, the script does not see it.
-        if (Platform.environment['TARGET'] == null) {
-          expect(output, contains('TARGET=none'));
-        }
+        expect(output, contains('TARGET=none'));
+      });
+    }
+
+    test('the script gets a test name with shell characters unchanged',
+        () async {
+      const name = r"a 'b' $(id);id";
+      Directory('${dir.path}/__test__/$name').createSync();
+      final runner = runnerOf();
+      final started =
+          await jsonOf(runner, {'operation': 'run', 'test-name': name});
+      final output = await outputOf(runner, started['session_id']);
+      expect(output, contains('ARGS=run $name\n'));
+    });
+
+    for (final name in ['..', '-x', 'a\nb']) {
+      test('the test name ${jsonEncode(name)} is refused', () async {
+        final folder = Directory('${dir.path}/__test__/$name');
+        if (!folder.existsSync()) folder.createSync();
+        final result = await runnerOf()
+            .callback(args: {'operation': 'run', 'test-name': name});
+        expect(textOf(result), startsWith('Unsafe value for test name'));
       });
     }
 

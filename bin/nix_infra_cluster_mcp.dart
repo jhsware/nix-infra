@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'package:dotenv/dotenv.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:nix_infra/providers/providers.dart';
+import 'mcp_server/command_limits.dart';
 import 'mcp_server/remote_command.dart';
 import 'mcp_server/available_nodes.dart';
 import 'mcp_server/etcd.dart';
@@ -10,11 +12,22 @@ import 'mcp_server/systemctl.dart';
 import 'mcp_server/system_stats.dart';
 import 'mcp_server/file_upload.dart';
 import 'mcp_server/server_keys.dart';
+import 'mcp_server/utils/call_log.dart';
+import 'mcp_server/utils/remote_path.dart';
+import 'mcp_server/utils/stdio_server.dart';
 import 'package:nix_infra/helpers.dart';
+import 'package:nix_infra/known_hosts.dart';
 
-void main(List<String> arguments) async {
+void main(List<String> arguments) =>
+    runMcpServer((transport) => _start(arguments, transport));
+
+Future<void> _start(
+    List<String> arguments, StdioServerTransport transport) async {
+  // Only machines whose host key the user has recorded. No option changes it.
+  hostKeyMode = HostKeyMode.strict;
+
   String? projectDir;
-  String dotEnvFile = '.env';
+  String? dotEnvFile; // null: <workingDir>/.env, which may be missing
   int sshTimeoutSeconds = 10;
 
   // Parse arguments
@@ -37,6 +50,17 @@ void main(List<String> arguments) async {
   // --ssh-timeout=<seconds> when on a poor internet connection.
   final sshConnectTimeout = Duration(seconds: sshTimeoutSeconds);
 
+  // How long a command of a tool may run on a node, and how much it may
+  // print: --command-timeout=<seconds> and --max-output=<bytes>.
+  final commandLimits = commandLimitsOrExit(arguments);
+
+  // The folder on a node that file-upload writes to: --upload-root=<path>.
+  final uploadRoot = uploadRootOrExit(arguments);
+
+  // One line for each tool call, on stderr and in the file of
+  // --call-log=<file>.
+  final callLog = callLogOrExit("nix-infra-cluster-mcp", arguments);
+
   late final Directory workingDir;
   try {
     workingDir = await getWorkingDirectory(projectDir ?? Directory.current.path);
@@ -45,11 +69,23 @@ void main(List<String> arguments) async {
     exit(2);
   }
 
-  final env = await loadEnv(dotEnvFile, workingDir);
+  late final DotEnv env;
+  try {
+    env = await loadEnv(dotEnvFile, workingDir);
+  } catch (e) {
+    stderr.writeln('ERROR! ${'$e'.replaceFirst(RegExp('^Exception: '), '')}');
+    exit(2);
+  }
 
   // SSH_KEY, or a key map (SSH_KEY_MAP_PATH) with SSH_AUTH_SOCK.
   final keys = mcpKeySettingsOrExit(env, workingDir);
   final sshKeyName = keys.sshKeyName;
+
+  // The file tools refuse these files under any name.
+  final refusedFiles = [
+    envFilePath(dotEnvFile, workingDir),
+    ?keys.keyMapPath,
+  ];
 
   // Use ProviderFactory to create the appropriate provider
   late final InfrastructureProvider provider;
@@ -83,13 +119,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
     "remote-command",
     description: RemoteCommand.description,
     inputSchemaProperties: RemoteCommand.inputSchemaProperties,
-    callback: remoteCommand.callback,
+    callback: callLog.wrap("remote-command", remoteCommand.callback),
   );
 
   // *** ListAvailableNodes ***
@@ -104,7 +141,7 @@ void main(List<String> arguments) async {
     "list-available-nodes",
     description: ListAvailableNodes.description,
     inputSchemaProperties: ListAvailableNodes.inputSchemaProperties,
-    callback: listClusterNodes.callback,
+    callback: callLog.wrap("list-available-nodes", listClusterNodes.callback),
   );
 
   // *** ControlPlaneEtcd ***
@@ -114,13 +151,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
     "etcd",
     description: ControlPlaneEtcd.description,
     inputSchemaProperties: ControlPlaneEtcd.inputSchemaProperties,
-    callback: controlPlaneEtcd.callback,
+    callback: callLog.wrap("etcd", controlPlaneEtcd.callback),
   );
 
   // *** JournalCtl ***
@@ -130,13 +168,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
     "journalctl",
     description: JournalCtl.description,
     inputSchemaProperties: JournalCtl.inputSchemaProperties,
-    callback: journalCtl.callback,
+    callback: callLog.wrap("journalctl", journalCtl.callback),
   );
 
   // *** SystemCtl ***
@@ -146,13 +185,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
     "systemctl",
     description: SystemCtl.description,
     inputSchemaProperties: SystemCtl.inputSchemaProperties,
-    callback: systemCtl.callback,
+    callback: callLog.wrap("systemctl", systemCtl.callback),
   );
 
   // *** Filesystem ***
@@ -171,13 +211,14 @@ void main(List<String> arguments) async {
       "${workingDir.absolute.path}/configuration.nix",
       "${workingDir.absolute.path}/flake.nix",
     ],
+    refusedFiles: refusedFiles,
   );
 
   server.tool(
     "configuration-files",
     description: FileSystem.description,
     inputSchemaProperties: FileSystem.inputSchemaProperties,
-    callback: filesystem.callback,
+    callback: callLog.wrap("configuration-files", filesystem.callback),
   );
 
   // *** SystemStats ***
@@ -187,13 +228,14 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    commandLimits: commandLimits,
   );
 
   server.tool(
     "system-stats",
     description: SystemStats.description,
     inputSchemaProperties: SystemStats.inputSchemaProperties,
-    callback: systemStats.callback,
+    callback: callLog.wrap("system-stats", systemStats.callback),
   );
 
   // *** FileUpload ***
@@ -203,14 +245,16 @@ void main(List<String> arguments) async {
     sshKeyName: sshKeyName,
     provider: provider,
     sshConnectTimeout: sshConnectTimeout,
+    uploadRoot: uploadRoot,
+    refusedFiles: refusedFiles,
   );
 
   server.tool(
     "file-upload",
-    description: FileUpload.description,
-    inputSchemaProperties: FileUpload.inputSchemaProperties,
-    callback: fileUpload.callback,
+    description: fileUpload.description,
+    inputSchemaProperties: fileUpload.inputSchemaProperties,
+    callback: callLog.wrap("file-upload", fileUpload.callback),
   );
 
-  server.connect(StdioServerTransport());
+  await server.connect(transport);
 }

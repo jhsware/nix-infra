@@ -1,9 +1,14 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart' show SSHIdentity, SSHKeyPair;
 import 'package:path/path.dart' as p;
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart' show getSshKeyAsPemFromNode;
+import 'package:nix_infra/key_file_mode.dart';
+import 'package:nix_infra/known_hosts.dart';
 import 'package:nix_infra/ssh_agent.dart';
 import 'package:nix_infra/ssh_key_errors.dart';
 import 'package:nix_infra/ssh_key_path.dart' show publicKeyOfKeyFile;
@@ -12,8 +17,9 @@ import 'package:nix_infra/types.dart';
 // One place for "the key of a machine" (docs/design/ssh_agent_keys.md
 // §6.2). These three functions are the only code that reads a key for a
 // login ([identitiesOf]), reads the public key of a machine ([publicKeyOf])
-// or builds an `ssh` command line for a machine ([sshCommand]). Each one
-// follows the key source of the machine ([ClusterNode.keySource]):
+// or builds an `ssh` command line for a machine ([sshCommand], which
+// [withSshCommand] and [runSsh] use). Each one follows the key source of the
+// machine ([ClusterNode.keySource]):
 //
 // - [KeyFileSource]: the private key file, as before.
 // - [AgentKeySource]: the key of the ssh-agent with the fingerprint of the
@@ -80,22 +86,118 @@ Future<String> publicKeyOf(Directory workingDir, ClusterNode node,
   }
 }
 
-/// An `ssh` command line for a machine ([sshCommand]); [dispose] it when the
-/// command has run.
+/// An `ssh` command line for a machine ([sshCommand]), as a program and its
+/// arguments: no shell reads it. [dispose] it when the command has run.
 final class SshCommand {
-  SshCommand._(this.command, this._tempDir);
+  SshCommand._(
+      List<String> arguments, this._tempDir, this._workingDir, this._node,
+      {required bool isRecorded})
+      : arguments = List.unmodifiable(arguments),
+        _isRecorded = isRecorded;
 
-  /// `ssh` with its options and `root@<ip>`, without a remote command. The
-  /// caller appends the remote command.
-  final String command;
+  /// The program: `ssh`, looked up on PATH.
+  String get program => 'ssh';
+
+  /// The options and `root@<ip>`, without a remote command. The caller adds
+  /// the remote command as one more argument; [run] does.
+  final List<String> arguments;
 
   /// The folder of the temporary public key file, for an agent key.
   final Directory? _tempDir;
 
-  /// The temporary public key file that [command] names with `-i`, for an
+  final Directory _workingDir;
+  final ClusterNode _node;
+
+  /// Whether a host key of the machine is recorded.
+  bool _isRecorded;
+
+  /// The temporary public key file that [arguments] names with `-i`, for an
   /// agent key; null for a key file.
   String? get publicKeyFile =>
       _tempDir == null ? null : p.join(_tempDir.path, _publicKeyFileName);
+
+  /// Runs [remoteCommand] on the machine and returns the exit status of
+  /// `ssh`: the one of the command, or 255 when `ssh` itself failed. A
+  /// status other than 0 does not throw.
+  ///
+  /// The shell of the machine reads [remoteCommand]: quote every value in it
+  /// with `shellQuote` (lib/escape.dart).
+  ///
+  /// The command reads [stdin], or nothing when it is null. [onStdout] and
+  /// [onStderr] get the output in pieces, as it arrives; without them it is
+  /// dropped. Throws the error of [stdin] when it cannot be read, and a
+  /// [ProcessException] when `ssh` cannot be started.
+  ///
+  /// Throws a [HostKeyMismatchException] when the machine offers another host
+  /// key than the recorded one; [onStderr] then does not get the warning of
+  /// `ssh`. When `ssh` records the key of the machine, its fingerprint is
+  /// printed.
+  Future<int> run(
+    String remoteCommand, {
+    Stream<List<int>>? stdin,
+    void Function(String text)? onStdout,
+    void Function(String text)? onStderr,
+  }) async {
+    if (remoteCommand.isEmpty || remoteCommand.startsWith('-')) {
+      // ssh opens a shell, or reads an option.
+      throw ArgumentError.value(remoteCommand, 'remoteCommand');
+    }
+    final Process process;
+    try {
+      process = await Process.start(program, [...arguments, remoteCommand]);
+    } on ProcessException catch (e) {
+      // Without the arguments: they name the key file.
+      throw ProcessException(program, const [], e.message, e.errorCode);
+    }
+
+    const decoder = Utf8Decoder(allowMalformed: true);
+    final errors = _SshErrorOutput(onStderr ?? (_) {});
+    final output = [
+      process.stdout.transform(decoder).forEach(onStdout ?? (_) {}),
+      process.stderr.transform(decoder).forEach(errors.add),
+    ];
+
+    (Object, StackTrace)? inputError;
+    // An error of a write is handled below.
+    process.stdin.done.ignore();
+    try {
+      if (stdin != null) {
+        await process.stdin.addStream(stdin.transform(
+            StreamTransformer.fromHandlers(handleError: (e, s, sink) {
+          // Do not let the command take a part of the input for all of it.
+          inputError ??= (e, s);
+          process.kill();
+          sink.close();
+        })));
+      }
+      await process.stdin.close();
+    } on IOException {
+      // The command ended before it read all of its input: the exit status
+      // tells why.
+    }
+
+    await Future.wait(output);
+    final exitCode = await process.exitCode;
+    if (exitCode == 255) {
+      final offered = errors.refusedKey(knownHostsFile(_workingDir));
+      if (offered != null) {
+        throw HostKeyMismatchException(_node.name, _node.ipAddr,
+            recorded: recordedHostKeys(_workingDir, _node), offered: offered);
+      }
+    }
+    errors.flush();
+    if (!_isRecorded) {
+      final recorded = recordedHostKeys(_workingDir, _node);
+      _isRecorded = recorded.isNotEmpty;
+      for (final key in recorded) {
+        reportRecordedHostKey(_node, key);
+      }
+    }
+    if (inputError case (final error, final stackTrace)) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+    return exitCode;
+  }
 
   /// Deletes the temporary public key file, if there is one.
   Future<void> dispose() async {
@@ -108,24 +210,69 @@ const _publicKeyFileName = 'key.pub';
 
 /// The `ssh` command line for [node], up to `root@<ip>`.
 ///
-/// - Key file:
-///   `ssh -i "<private key file>" -o StrictHostKeyChecking=no root@<ip>`,
-///   the string that nix-infra always built.
-/// - Agent key:
-///   `ssh -o "IdentityAgent=<socket>" -o IdentitiesOnly=yes -o ForwardAgent=no -i "<public key file>" -o StrictHostKeyChecking=no root@<ip>`.
-///   The public key of the machine is written to a temporary file (mode
-///   600) in a new temporary folder, so `ssh` offers that one key of the
-///   agent. The agent is never forwarded. [SshCommand.dispose] deletes the
-///   file; prefer [withSshCommand], which always does.
+/// `ssh -o IdentityAgent=<agent> -o IdentitiesOnly=yes -o IdentityFile=none -o ForwardAgent=no -i <key> <host key options> root@<ip>`
+///
+/// - Key file: the agent is `none`, and the key is the private key file.
+/// - Agent key: the agent is the socket, and the key is the public key of the
+///   machine in a temporary file (mode 600) in a new temporary folder.
+///   [SshCommand.dispose] deletes the file; prefer [withSshCommand] or
+///   [runSsh], which always do.
 /// - Not available: a [NodeKeyException], and no file is written.
+///
+/// So `ssh` offers that one key, and never forwards an agent. The user's
+/// `~/.ssh/config` stays in effect, because a machine behind a jump host needs
+/// it: an `IdentityFile` there for the same host is offered as well.
+///
+/// The host key options make `ssh` use the `known_hosts` of the project, and
+/// no other one, as the connections of dartssh2 do (lib/known_hosts.dart):
+/// `StrictHostKeyChecking` is `accept-new` in [HostKeyMode.record] and `yes`
+/// in [HostKeyMode.strict].
+///
+/// Throws a [HostKeyException] when the file `known_hosts` cannot be used, or
+/// in [HostKeyMode.strict] when no host key is recorded. Throws an
+/// [UnsafeValueException] for an address of [node] that is neither an IP
+/// address nor a host name, and for a path that `ssh` would change: it has
+/// its own expansion of `%` and `${`.
 Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
     {String? agentSocket}) async {
-  final target = '-o StrictHostKeyChecking=no root@${node.ipAddr}';
+  final address = checkHost(
+      node.ipAddr, 'the address of ${quoteForMessage(node.name)}');
+  final knownHosts = _sshConfigPath(
+      knownHostsFile(workingDir).path, 'the path of the project folder');
+  // Also finds a line that cannot be read, which `ssh` would skip.
+  final isRecorded = recordedHostKeys(workingDir, node).isNotEmpty;
+  final strict = hostKeyMode == HostKeyMode.strict;
+  if (strict && !isRecorded) throw HostKeyUnknownException(node.name, address);
+  final target = [
+    '-o', 'UserKnownHostsFile=$knownHosts', //
+    '-o', 'GlobalKnownHostsFile=/dev/null',
+    '-o', 'HashKnownHosts=no',
+    '-o', 'UpdateHostKeys=no',
+    '-o', 'StrictHostKeyChecking=${strict ? 'yes' : 'accept-new'}',
+    'root@$address',
+  ];
+  // [identityFile] is the only key that nix-infra lets `ssh` offer: no other
+  // key of an agent, and no default key of the user (`~/.ssh/id_*`).
+  // `ssh` skips an `-i` file that does not exist, and would then try the
+  // default keys; `IdentityFile=none` stops that, and adds no key itself.
+  SshCommand command(String identityFile, Directory? tempDir,
+          {required String identityAgent}) =>
+      SshCommand._([
+        '-o', 'IdentityAgent=$identityAgent', //
+        '-o', 'IdentitiesOnly=yes',
+        '-o', 'IdentityFile=none',
+        '-o', 'ForwardAgent=no',
+        '-i', _checkIdentityFile(identityFile),
+        ...target,
+      ], tempDir, workingDir, node, isRecorded: isRecorded);
+
   if (node.keySource is KeyFileSource) {
-    final keyFile = node.getEffectiveSshKeyPath(workingDir.path);
-    return SshCommand._('ssh -i "$keyFile" $target', null);
+    final keyPath = node.getEffectiveSshKeyPath(workingDir.path);
+    _warnAboutKeyFile(node, keyPath);
+    return command(keyPath, null, identityAgent: 'none');
   }
   final (_, socket) = _agentKeyOf(node, agentSocket);
+  final identityAgent = _sshConfigPath(socket, 'the socket of the SSH agent');
   final publicKey = await publicKeyOf(workingDir, node, agentSocket: socket);
   final dir = await Directory.systemTemp.createTemp('nix-infra-ssh-');
   try {
@@ -133,10 +280,7 @@ Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
     await file.create(exclusive: true);
     await _chmod600(file.path);
     await file.writeAsString('$publicKey\n', flush: true);
-    return SshCommand._(
-        'ssh -o "IdentityAgent=$socket" -o IdentitiesOnly=yes '
-        '-o ForwardAgent=no -i "${file.path}" $target',
-        dir);
+    return command(file.path, dir, identityAgent: identityAgent);
   } catch (_) {
     await dir.delete(recursive: true);
     rethrow;
@@ -147,13 +291,112 @@ Future<SshCommand> sshCommand(Directory workingDir, ClusterNode node,
 /// deletes its temporary public key file afterwards, also when [run]
 /// throws.
 Future<T> withSshCommand<T>(Directory workingDir, ClusterNode node,
-    Future<T> Function(String sshCommand) run,
+    Future<T> Function(SshCommand ssh) run,
     {String? agentSocket}) async {
   final ssh = await sshCommand(workingDir, node, agentSocket: agentSocket);
   try {
-    return await run(ssh.command);
+    return await run(ssh);
   } finally {
     await ssh.dispose();
+  }
+}
+
+/// Runs [remoteCommand] on [node] with the program `ssh` and returns its
+/// exit status. See [SshCommand.run] and [sshCommand].
+Future<int> runSsh(
+  Directory workingDir,
+  ClusterNode node,
+  String remoteCommand, {
+  Stream<List<int>>? stdin,
+  void Function(String text)? onStdout,
+  void Function(String text)? onStderr,
+}) =>
+    withSshCommand(
+        workingDir,
+        node,
+        (ssh) => ssh.run(remoteCommand,
+            stdin: stdin, onStdout: onStdout, onStderr: onStderr));
+
+/// Returns [path] when `ssh -i` takes it as it is.
+///
+/// `ssh` replaces `%h`, `${HOME}` and the like in it. `%%` does not help: `-i`
+/// first looks for a file with the name as it was given.
+String _checkIdentityFile(String path) {
+  // The text holds no path, as the errors about a key do (design §7).
+  if (path.contains('%') || path.contains(r'${')) {
+    throw const UnsafeValueException('the path of the SSH key file',
+        r'ssh cannot use a path that contains "%" or "${"');
+  }
+  return path;
+}
+
+/// [path] as the value of an `ssh -o <option>=` that takes a path. [what]
+/// names the path in an error.
+///
+/// `ssh` reads the value as a line of its config file: words with quotes,
+/// and `%` and `${` are expanded. An ordinary path is not changed.
+String _sshConfigPath(String path, String what) {
+  if (path.contains(r'${')) {
+    // The text holds no path (design §7).
+    throw UnsafeValueException(
+        what, r'ssh cannot use a path that contains "${"');
+  }
+  final value = path.replaceAll('%', '%%');
+  if (!value.contains(RegExp(r'''[\s"'\\#]'''))) return value;
+  return '"${value.replaceAllMapped(RegExp(r'["\\]'), (m) => '\\${m[0]}')}"';
+}
+
+/// Passes on what `ssh` writes to stderr, but holds back its warning about a
+/// host key, which is the first thing it writes: a frame of `@`.
+class _SshErrorOutput {
+  _SshErrorOutput(this._onText);
+
+  static final _frame = '@' * 20;
+
+  final void Function(String text) _onText;
+  final _held = StringBuffer();
+  bool _passOn = false;
+
+  void add(String text) {
+    if (_passOn) return _onText(text);
+    _held.write(text);
+    final held = '$_held';
+    final canBeWarning = held.length < _frame.length
+        ? _frame.startsWith(held)
+        : held.startsWith(_frame);
+    // The warning is shorter than this.
+    if (!canBeWarning || held.length > 20000) flush();
+  }
+
+  /// Passes on what was held back.
+  void flush() {
+    _passOn = true;
+    if (_held.isNotEmpty) _onText('$_held');
+    _held.clear();
+  }
+
+  /// The key that the machine offered, when `ssh` refused it because another
+  /// one is recorded in [knownHosts], else null.
+  ///
+  /// The path tells the warning from one of an `ssh` that ran on the machine.
+  HostKeyInfo? refusedKey(File knownHosts) {
+    final text = '$_held';
+    if (!text.contains('REMOTE HOST IDENTIFICATION HAS CHANGED') ||
+        !text.contains(knownHosts.path)) {
+      return null;
+    }
+    final match = RegExp(r'fingerprint for the (\S+) key sent by the remote '
+            r'host is\s+(SHA256:[A-Za-z0-9+/]+)')
+        .firstMatch(text);
+    if (match == null) return null;
+    return (
+      type: switch (match[1]!) {
+        'ED25519' => 'ssh-ed25519',
+        'RSA' => 'ssh-rsa',
+        final other => other,
+      },
+      fingerprint: match[2]!,
+    );
   }
 }
 
@@ -176,6 +419,12 @@ Future<T> withSshCommand<T>(Directory workingDir, ClusterNode node,
       KeyFileSource() => throw StateError('${node.name} uses a key file'),
     };
 
+/// Warns once when other users can access the private key file [keyPath] of
+/// [node]. `ssh` refuses such a file; dartssh2 does not look.
+void _warnAboutKeyFile(ClusterNode node, String keyPath) =>
+    warnIfOthersHaveAccess(
+        keyPath, 'SSH key file of machine ${quoteForMessage(node.name)}');
+
 /// The key pairs of the private key file of [node].
 Future<List<SSHIdentity>> _keyFileIdentities(
     Directory workingDir, ClusterNode node) async {
@@ -192,6 +441,7 @@ Future<List<SSHIdentity>> _keyFileIdentities(
             ? NodeKeyFileProblem.unreadable
             : NodeKeyFileProblem.missing);
   }
+  _warnAboutKeyFile(node, keyPath);
   try {
     return [...SSHKeyPair.fromPem(pem)];
   } catch (_) {

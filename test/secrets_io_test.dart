@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:nix_infra/cluster_node.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/secrets.dart';
 import 'package:process_run/shell.dart';
@@ -301,27 +300,52 @@ void main() {
     });
   });
 
-  group('legacy base64 warning', () {
-    test('is printed once and lists the names, without values', () async {
+  group('the warning for old formats', () {
+    const announcement = 'A coming release will refuse this format. '
+        'Run: nix-infra secrets migrate';
+
+    test('v2 files give none, and an unknown format is an error', () async {
+      final key = generateFilesKey();
+      await saveSecret(project, key, 'v2', 'value');
+      File('${secretsDir.path}/junk').writeAsStringSync('not base64 !!\n');
+      copyFixture('legacy_b64_single');
+
+      await readSecret(project, key, 'v2');
+      await expectLater(readSecret(project, key, 'junk'),
+          throwsA(isA<SecretFormatUnknown>()));
+      expect(warnings, isEmpty);
+    });
+
+    test('is printed once for several OpenSSL files, without values',
+        () async {
+      copyFixture('openssl3_pbkdf2');
+      copyFixture('libressl_pbkdf2');
+      await readSecret(project, _fixturePass, 'openssl3_pbkdf2');
+      await readSecret(project, _fixturePass, 'libressl_pbkdf2');
+      await readSecret(project, _fixturePass, 'openssl3_pbkdf2');
+
+      expect(warnings, [
+        'WARNING! These secret files have no protection against changes '
+            '(OpenSSL): "libressl_pbkdf2", "openssl3_pbkdf2". $announcement'
+      ]);
+    });
+
+    test('names both formats at once, also when only one is read', () async {
       copyFixture('legacy_b64_single');
       copyFixture('legacy_b64_netrc');
       copyFixture('openssl3_pbkdf2');
-      final key = _fixturePass;
+      await saveSecret(project, generateFilesKey(), 'v2-file', 'value');
 
-      await readSecret(project, key, 'openssl3_pbkdf2');
-      expect(warnings, isEmpty);
-
-      await readSecret(project, key, 'legacy_b64_single');
-      await readSecret(project, key, 'legacy_b64_netrc');
-      await readSecret(project, key, 'legacy_b64_single');
+      await readSecret(project, _fixturePass, 'openssl3_pbkdf2');
+      await readSecret(project, _fixturePass, 'legacy_b64_single');
 
       expect(warnings, hasLength(1));
-      expect(warnings.single, contains('not encrypted'));
-      expect(warnings.single, contains('nix-infra secrets migrate'));
-      expect(warnings.single, contains('legacy_b64_single'));
-      expect(warnings.single, contains('legacy_b64_netrc'));
-      expect(warnings.single, isNot(contains('openssl3_pbkdf2')));
-      expect(warnings.single, isNot(contains('dummy')));
+      expect(warnings.single.split('\n'), [
+        'WARNING! These secret files are not encrypted (base64 only): '
+            '"legacy_b64_netrc", "legacy_b64_single". $announcement',
+        'WARNING! These secret files have no protection against changes '
+            '(OpenSSL): "openssl3_pbkdf2". $announcement',
+      ]);
     });
   });
 
@@ -342,7 +366,11 @@ void main() {
       expect(value, isNull);
       expect(printed.join('\n'),
           contains("WARNING! Secret 'missing' not found in secrets directory"));
-      expect(printed.join('\n'), contains('nix-infra store-secret'));
+      expect(
+          printed.join('\n'),
+          contains("nix-infra secrets store --name='missing' "
+              '--secret-file=<file>'));
+      expect(printed.join('\n'), isNot(contains('--secret=')));
     });
 
     test('damaged secret prints an error and throws', () async {
@@ -377,18 +405,6 @@ void main() {
       final (value, printed) = await load(key, 'ok');
       expect(value, 'v');
       expect(printed, isEmpty);
-    });
-  });
-
-  group('buildNetrcDecryptCommands', () {
-    test('writes a line break after each decrypted entry', () {
-      final cmds = buildNetrcDecryptCommands(['github-netrc', 'gitlab-netrc']);
-      expect(
-          cmds.split('\n'),
-          equals([
-            'systemd-creds decrypt /root/secrets/github-netrc - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc',
-            'systemd-creds decrypt /root/secrets/gitlab-netrc - >> /run/keys/combined-netrc && echo >> /run/keys/combined-netrc',
-          ]));
     });
   });
 }

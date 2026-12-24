@@ -206,7 +206,7 @@ if [ "$CMD" = "port-forward" ]; then
   IFS=: read LOCAL_PORT REMOTE_PORT <<< "$PORT_MAPPING"
   IFS=$OLD_IFS  # Restore IFS to original value
 
-  $NIX_INFRA cluster port-forward -d "$WORK_DIR" --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster port-forward -d "$WORK_DIR" \
     --target="$TARGET" \
     --local-port="$LOCAL_PORT" \
     --remote-port="$REMOTE_PORT"
@@ -220,10 +220,10 @@ if [ "$CMD" = "update" ]; then
   fi
   (cd "$WORK_DIR" && git fetch origin && git reset --hard origin/$(git branch --show-current))
 
-  # $NIX_INFRA secrets store -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  # $NIX_INFRA secrets store -d "$WORK_DIR" --batch \
   #   --secret="mysql://root:your-secure-password@[%%service001.overlayIp%%]:3306/test?&connectTimeout=10000&connectionLimit=10&multipleStatements=true" \
   #   --name="mariadb.connectionString"
-  #$NIX_INFRA cluster deploy-apps -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" --target="$REST"
+  #$NIX_INFRA cluster deploy-apps -d "$WORK_DIR" --batch --target="$REST"
   #$NIX_INFRA cluster cmd -d "$WORK_DIR" --target="$REST" "nixos-rebuild switch --fast"
   # publishImageToRegistry app-mariadb-pod "$WORK_DIR/app_images/app-mariadb-pod.tar.gz" "1.0"
   # $NIX_INFRA cluster cmd -d "$WORK_DIR" --target="$REST" "systemctl restart podman-app-mariadb-pod"
@@ -356,7 +356,7 @@ if [ "$CMD" = "create" ]; then
   # We split the provisioning calls so we can select --placement-groups
   # where it makes sense. Since provisioning takes a while we run
   # them in parallel as background jobs.
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -364,7 +364,7 @@ if [ "$CMD" = "create" ]; then
       --node-names="$CTRL" \
       --placement-group="ctrl-plane" &
   pid1=$!
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -372,7 +372,7 @@ if [ "$CMD" = "create" ]; then
       --node-names="$SERVICE" \
       --placement-group="service-workers" &
   pid2=$!
-  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster provision -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -389,35 +389,35 @@ if [ "$CMD" = "create" ]; then
 
   # Init nodes
 
-  $NIX_INFRA cluster init-ctrl -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-ctrl -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --cluster-uuid="d6b76143-bcfa-490a-8f38-91d79be62fab" \
       --target="$CTRL"
 
   _init_ctrl=$(date +%s)
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="$REGISTRY" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version="$NIXOS_VERSION" \
       --target="$WORKER" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="backends services" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version=$NIXOS_VERSION \
       --target="$SERVICE" \
       --node-module="node_types/cluster_node.nix" \
       --service-group="services" \
       --ctrl-nodes="$CTRL" &
 
-  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA cluster init-node -d "$WORK_DIR" --batch \
       --nixos-version=$NIXOS_VERSION \
       --target="$INGRESS" \
       --node-module="node_types/ingress_node.nix" \
@@ -436,14 +436,14 @@ if [ "$CMD" = "create" ]; then
 
     # Create secrets used by nodes
 
-  $NIX_INFRA secrets store -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA secrets store -d "$WORK_DIR" --batch \
     --secret="super_secret_secret" \
     --name="my.test"
-  $NIX_INFRA secrets store -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA secrets store -d "$WORK_DIR" --batch \
     --secret="redis://default:SUPER_SECRET_PASSWORD@[%%service001.overlayIp%%]:6380" \
     --name="keydb.connectionString"
     # --secret="redis://default:SUPER_SECRET_PASSWORD@127.0.0.1:6380" \
-  $NIX_INFRA secrets store -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA secrets store -d "$WORK_DIR" --batch \
     --secret="http://127.0.0.1:9200" \
     --name="elasticsearch.connectionString"
     # --secret="http://[%%service001.overlayIp%%]:9200,http://[%%service002.overlayIp%%]:9200,http://[%%service003.overlayIp%%]:9200" \

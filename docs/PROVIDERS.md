@@ -75,7 +75,7 @@ servers:
     ip: 192.168.1.10
     ssh_key: ./ssh/web-server-key
     description: Primary web server       # Optional
-    username: admin                        # Optional, defaults to 'root'
+    username: root                         # Optional, defaults to 'root' (see below)
     metadata:                              # Optional, for your own use
       location: rack-1
       environment: production
@@ -94,10 +94,11 @@ servers:
 
 | Field | Required | Description |
 |-------|:--------:|-------------|
-| `ip` | Yes* | Server IP address. Required unless `provider` is set. |
+| `ip` | Yes* | IP address or host name of the server (a cluster needs an IP address for its certificates). Required unless `provider` is set. |
 | `ssh_key` | Yes | Path to SSH private key (relative to working directory or absolute). Its public key is `<ssh_key>.pub`, else derived from the private key. An entry of the key map (`SSH_KEY_MAP_PATH`, by name or `default`; see [SSH keys](./ARCHITECTURE.md#ssh-keys)) wins over `ssh_key`: the server is then reached with the key of the `ssh-agent` that the entry names, or not at all (an `unavailable` entry), and the file is not read. The field is still required. |
 | `description` | No | Human-readable server description |
-| `username` | No | SSH username (defaults to `root`) |
+| `username` | No | Login name of the SSH connections that nix-infra makes itself (defaults to `root`). Leave it out: another name does not work for every command. The commands need root on the server and do not use `sudo`, and `provision`, `registry`, the deployment of secrets and the certificates of a cluster always log in as `root`. |
+| `vpn` | No | Name of the VPN that you need to reach the server, or `true`. nix-infra does not connect to it; the MCP servers show it in the list of nodes. |
 | `metadata` | No | Key-value pairs for your own organisation |
 | `provider` | No* | Cloud provider name for dynamic IP resolution (e.g., `hetzner`). Mutually exclusive with `ip`. |
 
@@ -108,6 +109,11 @@ servers:
 - Every server entry must have `ssh_key`
 - Every server entry must have exactly one of `ip` or `provider`
 - If `provider` is specified, the corresponding credentials must be available (e.g., `HCLOUD_TOKEN` for `hetzner`)
+- `ip` must be an IP address or a host name
+- The server name must be usable as a file name (no `/`, not `..`), and it, `username` and `ssh_key` cannot contain control characters
+- Names and text fields must be text: put a value that YAML reads as a number or as `true`/`false` in quotes, such as `"001"`
+
+A wrong entry stops every command with an error that names the server and the field. A server from the Hetzner API is checked too: it must have a public IPv4 address, and a name that is usable as a file name.
 
 ### Capabilities
 
@@ -118,7 +124,7 @@ servers:
 | Placement groups | ✗ |
 | SSH key management | ✗ (managed manually) |
 
-The `provision` command still works with self-hosted servers — it converts the existing OS to NixOS via nixos-infect. You just can't create or destroy servers through nix-infra.
+The `provision` command still works with self-hosted servers — it converts the existing OS to NixOS via nixos-infect. It lists the machines and asks first, and it stops when a machine runs NixOS already (see [Existing machines](./FLEET.md#existing-machines)). You just can't create or destroy servers through nix-infra.
 
 ## Hybrid Mode
 
@@ -163,22 +169,30 @@ For VMware environments, nix-infra supports a mutation system that customises th
 
 ### Usage
 
-Pass the `--mutation` flag during provisioning:
+Pass the `--mutation` flag during provisioning, with the commit of nixos-infect that has the mutation, and the SHA-256 of the mutation at that commit. Mutations are not part of the version that nix-infra pins, so read the script first:
 
 ```sh
+commit=<full commit hash, 40 characters>
+curl -fsSL "https://raw.githubusercontent.com/jhsware/nixos-infect/$commit/mutations/nixos-infect-vmware" | shasum -a 256
+
 nix-infra fleet provision \
   --node-names="vmware-server-1" \
   --nixos-version=24.11 \
-  --mutation=nixos-infect-vmware
+  --machine-type=none --location=none \
+  --mutation=nixos-infect-vmware \
+  --infect-commit=$commit \
+  --infect-sha256=<SHA-256>
 ```
+
+A self-hosted server does not use the values of `--machine-type` and `--location`, but `provision` stops without the two options.
 
 ### How Mutations Work
 
-During normal provisioning, `installNixos()` downloads and executes the standard nixos-infect script. When `--mutation` is specified, it instead downloads the mutation script from `https://raw.githubusercontent.com/jhsware/nixos-infect/refs/heads/ki-dev/mutations/<mutation-name>`.
+During normal provisioning, `installNixos()` downloads the pinned nixos-infect script, checks its SHA-256 and executes it. When `--mutation` is specified, it does the same with the mutation script from `https://raw.githubusercontent.com/jhsware/nixos-infect/<commit>/mutations/<mutation-name>`. A mutation that downloads nixos-infect from `NIXOS_INFECT_URL` gets it from the same commit (see [Security — Install Scripts](./SECURITY.md#install-scripts)).
 
 The mutation script is applied with the `--apply` flag, which modifies the nixos-infect behavior for the target environment (e.g., VMware-specific disk layout, drivers, or boot configuration).
 
-**Important:** When using mutations, the provisioning command returns early after the install script completes. You must manually reboot the server to complete the NixOS conversion. This is because custom environments may require manual verification before rebooting.
+**Important:** With a mutation, `provision` does not check afterwards whether the servers run NixOS, and it does not try again. The install script reboots a server when every step worked (not with `--debug`). When the install failed, the command prints an error but exits with code 0, except after a wrong SHA-256. So look for `NIX_INFRA_OK <node>` in the output, and check the server yourself before you go on.
 
 ## Supported Base Images
 
@@ -215,6 +229,14 @@ services.openssh.settings.Macs = [
 ```
 
 This is typically included in the base `configuration.nix` template, but if you encounter SSH connection issues, verify these settings are present.
+
+### Host Keys
+
+nix-infra records the host key of each server in `known_hosts` in the project folder, by its address, and refuses a server that shows another key later (see [Security — Host Keys](./SECURITY.md#host-keys)). Commit the file: it holds no secret.
+
+- **Hetzner Cloud:** `provision` forgets an old key of the address of a server that it has just created, and `destroy` forgets the key of a server that it destroyed. The first connection of `provision` records the new key and prints its fingerprint. That connection is not checked, so compare the fingerprint in the console of Hetzner.
+- **Self-hosted servers:** the key stays when `provision` installs NixOS on a server in `servers.yaml`. After you reinstalled a server yourself, or gave its address to another one, run `nix-infra ssh-key forget-host --target=<name>`.
+- **A server that you add to `servers.yaml`:** run `nix-infra ssh-key record-host --target=<name>`, and compare the fingerprint. The MCP servers do not connect before that.
 
 ## Mixed Environments and Migration
 

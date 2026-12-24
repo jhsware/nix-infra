@@ -1,16 +1,15 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/secret_codec.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/ssh_identity.dart';
 import 'package:nix_infra/types.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:process_run/shell.dart';
 
 // Secrets are stored in [project]/secrets/<name> (see lib/secret_codec.dart
 // for the file formats), encrypted with the files key (SECRETS_PASS).
@@ -18,7 +17,8 @@ import 'package:process_run/shell.dart';
 // When deploying apps on a node, the secrets the node configuration refers
 // to are decrypted locally and encrypted again on the node with
 // `systemd-creds encrypt - /root/secrets/<name>`. Secrets in /root/secrets
-// that are no longer needed are removed.
+// that are no longer needed are removed after the next successful
+// nixos-rebuild (lib/secret_cleanup.dart).
 
 /// Thrown by [readSecret] when `secrets/<name>` does not exist.
 class SecretNotFound implements Exception {
@@ -65,12 +65,10 @@ void Function(String message) secretWarningSink = stderrLog;
 
 bool _legacyWarningShown = false;
 
-/// Lets the next legacy base64 read print the warning again (for tests).
+/// Lets the next read of a legacy file print the warning again (for tests).
 void resetLegacySecretWarning() {
   _legacyWarningShown = false;
 }
-
-final _random = Random.secure();
 
 Directory _secretsDir(Directory workingDir) =>
     Directory('${workingDir.path}/secrets');
@@ -123,10 +121,6 @@ Future<void> _chmod(String mode, String path) async {
     throw FileSystemException('chmod $mode failed: ${res.stderr}', path);
   }
 }
-
-String _randomHex(int bytes) => List.generate(
-        bytes, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-    .join();
 
 /// Encrypts [secret] with [secretsPassword] (the files key or a password)
 /// and writes it as a `nix-infra-secret/v2` file to `secrets/<name>`.
@@ -186,7 +180,7 @@ Future<void> _writeSecretAtomic(
   void Function()? beforeRename,
 }) async {
   final target = File('${secretsDir.path}/$name');
-  final tmpFile = File('${secretsDir.path}/.tmp-${_randomHex(8)}');
+  final tmpFile = File('${secretsDir.path}/.tmp-${randomHex(8)}');
   try {
     // Created empty and restricted before any content is written.
     await tmpFile.create(exclusive: true);
@@ -486,7 +480,7 @@ List<String> formatSecretListRows(List<SecretListRow> rows) {
 }
 
 /// Reads and decrypts `secrets/<name>` (v2, legacy OpenSSL or legacy
-/// base64).
+/// base64). The first file of a legacy format prints a warning.
 ///
 /// Throws [SecretNotFound] when the file does not exist, and passes through
 /// [SecretDecryptFailed], [SecretKeyMismatch] and [SecretFormatUnknown].
@@ -505,7 +499,7 @@ Future<String> readSecret(
   }
 
   final result = await decryptSecret(bytes, key: secretsPassword);
-  if (result.format == SecretFileFormat.legacyBase64) {
+  if (result.format != SecretFileFormat.v2) {
     _warnLegacySecrets(secretsDir);
   }
 
@@ -516,30 +510,40 @@ Future<String> readSecret(
   return const LineSplitter().convert(result.plaintext).join('\n');
 }
 
-/// Prints one warning per process that lists the legacy base64 (not
-/// encrypted) files in [secretsDir]. Only names are printed, no values.
+/// Prints one warning per process that lists the files in [secretsDir] of
+/// each old format. Only names are printed, no values.
 void _warnLegacySecrets(Directory secretsDir) {
   if (_legacyWarningShown) return;
   _legacyWarningShown = true;
 
-  final names = <String>[];
+  final names = <SecretFileFormat, List<String>>{};
   for (final entry in secretsDir.listSync()) {
     if (entry is! File) continue;
     final name = entry.uri.pathSegments.last;
     if (name.startsWith('.')) continue;
     try {
-      if (detectSecretFormat(entry.readAsBytesSync()) ==
-          SecretFileFormat.legacyBase64) {
-        names.add(name);
-      }
+      final format = detectSecretFormat(entry.readAsBytesSync());
+      names.putIfAbsent(format, () => []).add(name);
     } on FileSystemException {
       // Not readable: not listed.
     }
   }
-  names.sort();
-  secretWarningSink(
-      'WARNING! These secret files are not encrypted, run `nix-infra secrets migrate`: '
-      '${names.join(', ')}');
+
+  String? warning(SecretFileFormat format, String problem) {
+    final files = names[format];
+    if (files == null) return null;
+    files.sort();
+    return 'WARNING! These secret files $problem: '
+        '${files.map(quoteForMessage).join(', ')}. '
+        'A coming release will refuse this format. '
+        'Run: nix-infra secrets migrate';
+  }
+
+  secretWarningSink([
+    warning(SecretFileFormat.legacyBase64, 'are not encrypted (base64 only)'),
+    warning(SecretFileFormat.opensslSalted,
+        'have no protection against changes (OpenSSL)'),
+  ].nonNulls.join('\n'));
 }
 
 /// Loads a secret for deployment to [nodeName].
@@ -555,8 +559,10 @@ Future<String?> loadSecretForDeploy(
   } on SecretNotFound {
     echo(
         "WARNING! Secret '$secretName' not found in secrets directory, skipping deployment to $nodeName");
+    // No value on the command line: `ps` and the shell history show it.
+    final nameArg = shellQuote(secretName, what: 'secret name');
     echo(
-        "  Add it with: nix-infra store-secret --secret=\"<value>\" --store-as-secret=\"$secretName\"");
+        '  Add it with: nix-infra secrets store --name=$nameArg --secret-file=<file>');
     return null;
   } catch (err) {
     final reason = err is SecretCodecException ? err.message : '$err';
@@ -565,6 +571,17 @@ Future<String?> loadSecretForDeploy(
   }
 }
 
+/// The command that encrypts its stdin on a node into
+/// `/root/secrets/<secretName>`.
+String encryptSecretCommand(String secretName) {
+  _checkSecretName(secretName);
+  final remotePath =
+      shellQuote('/root/secrets/$secretName', what: 'secret name');
+  return 'systemd-creds encrypt - $remotePath';
+}
+
+/// Encrypts [secret] on [node] into `/root/secrets/<secretName>`. The value
+/// goes to `systemd-creds` on stdin, never on a command line.
 Future<void> deploySecretOnRemote(
   Directory workingDir,
   String secretName,
@@ -573,43 +590,42 @@ Future<void> deploySecretOnRemote(
   required SSHClient sshClient,
   bool debug = false,
 }) async {
-  await withSshCommand(workingDir, node, (sshCmd) async {
-    final controller = StreamController<List<int>>();
-
-    final shell = Shell(
-      runInShell: true,
-      verbose: debug,
-      stdin: controller.stream,
-    );
-
-    controller.add(utf8.encode(secret));
-    controller.close();
-
-    await shell
-        .run('$sshCmd "systemd-creds encrypt - /root/secrets/$secretName"');
-  });
+  final errors = StringBuffer();
+  final exitCode = await runSsh(
+    workingDir,
+    node,
+    encryptSecretCommand(secretName),
+    stdin: Stream.value(utf8.encode(secret)),
+    onStdout: debug ? stdout.write : null,
+    onStderr: errors.write,
+  );
+  if (debug) stderr.write(errors);
+  if (exitCode != 0) {
+    // stderr does not hold the value.
+    final text = '$errors'.trim();
+    throw Exception('Encrypting the secret "$secretName" failed on '
+        '${node.name} (exit $exitCode)${text.isEmpty ? '' : ':\n$text'}');
+  }
 }
 
 /// Reads and decrypts the secrets in [secretNames] for deployment to
-/// [nodeName], and replaces the placeholders in their values with
-/// [substitutions]. Nothing is sent to the node.
+/// [nodeName]. Nothing is sent to the node.
 ///
-/// Returns the values by name, each name once. A missing secret is left out
-/// with a warning (see [loadSecretForDeploy]); any other error is thrown, so
-/// the deployment stops before anything is written to the node.
+/// Returns the values by name, each name once, as they are stored: the
+/// placeholders in them are not replaced. A missing secret is left out with a
+/// warning (see [loadSecretForDeploy]); any other error is thrown, so the
+/// deployment stops before anything is written to the node.
 Future<Map<String, String>> loadSecretsForDeploy(
   Directory workingDir,
   String secretsPwd,
   Iterable<String> secretNames, {
   required String nodeName,
-  required Map<String, String> substitutions,
 }) async {
   final secrets = <String, String>{};
   for (final secretName in secretNames.toSet()) {
     final secret = await loadSecretForDeploy(workingDir, secretsPwd, secretName,
         nodeName: nodeName);
-    if (secret == null) continue;
-    secrets[secretName] = substitute(secret, substitutions);
+    if (secret != null) secrets[secretName] = secret;
   }
   return secrets;
 }
@@ -640,25 +656,76 @@ Future<void> deploySecretsOnNode(
   }
 }
 
-/// Removes the files in `/root/secrets` on the node that are not in
-/// [expectedSecrets], the secrets that the node configuration refers to.
+/// The folder of the deployed secrets on a node.
+const remoteSecretsFolder = '/root/secrets';
+
+/// The names of the secrets that the configuration of each node refers to,
+/// by node name.
 ///
-/// A secret that is missing locally is still in [expectedSecrets], so its
-/// copy on the node is kept.
-Future<void> removeUnusedSecretsOnNode(
+/// Null for a node whose configuration (`nodes/<name>.nix`) does not exist:
+/// then it is not known which secrets the node uses, and none may be removed.
+typedef ExpectedSecrets = Map<String, List<String>?>;
+
+/// The names of the files in [folder] on the node that are not in
+/// [expectedSecrets], sorted.
+Future<List<String>> _listUnusedSecrets(
+    SftpClient sftp, Iterable<String> expectedSecrets, String folder) async {
+  final List<SftpName> files;
+  try {
+    files = await sftp.listdir(folder);
+  } on SftpStatusError catch (e) {
+    if (e.code == 2) return []; // 2 = file not found
+    rethrow;
+  }
+  final keep = expectedSecrets.toSet();
+  return [
+    for (final file in files)
+      if (!file.attr.isDirectory && !keep.contains(file.filename))
+        file.filename,
+  ]..sort();
+}
+
+/// The names of the secrets on the node that [removeUnusedSecretsOnNode]
+/// would remove. Changes nothing.
+Future<List<String>> unusedSecretsOnNode(
   SSHClient sshClient,
-  Iterable<String> expectedSecrets,
-) async {
-  final keep = {'.', '..', ...expectedSecrets};
+  Iterable<String> expectedSecrets, {
+  String folder = remoteSecretsFolder,
+}) async {
   final sftp = await sshClient.sftp();
   try {
-    await sftpMkDir(sftp, '/root/secrets');
-    for (final file in await sftp.listdir('/root/secrets')) {
-      if (!keep.contains(file.filename)) {
-        echo('/root/secrets/${file.filename}');
-        await sftp.remove('/root/secrets/${file.filename}');
-      }
+    return await _listUnusedSecrets(sftp, expectedSecrets, folder);
+  } finally {
+    // The SSH client belongs to the caller: close only the SFTP session.
+    await closeSftpQuietly(sftp);
+  }
+}
+
+/// Removes the secrets on the node that are not in [expectedSecrets], the
+/// names that the node configuration refers to. Prints and returns the names
+/// of the removed ones.
+///
+/// Call it only after a successful `nixos-rebuild`: until then the node runs
+/// a configuration that may use them. `rebuildAndRemoveUnusedSecrets`
+/// (lib/secret_cleanup.dart) does both.
+///
+/// A secret that is missing locally is still in [expectedSecrets], so its
+/// copy on the node is kept. [folder] is a seam for the tests.
+Future<List<String>> removeUnusedSecretsOnNode(
+  SSHClient sshClient,
+  Iterable<String> expectedSecrets, {
+  required String nodeName,
+  String folder = remoteSecretsFolder,
+}) async {
+  final sftp = await sshClient.sftp();
+  try {
+    final unused = await _listUnusedSecrets(sftp, expectedSecrets, folder);
+    for (final name in unused) {
+      await sftp.remove('$folder/$name');
+      echo('Removed the unused secret ${quoteForMessage(name)} '
+          'from $nodeName');
     }
+    return unused;
   } finally {
     // The SSH client belongs to the caller: close only the SFTP session.
     await closeSftpQuietly(sftp);

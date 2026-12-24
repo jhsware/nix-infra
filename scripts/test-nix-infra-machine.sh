@@ -106,7 +106,7 @@ if [ "$CMD" = "port-forward" ]; then
   IFS=: read LOCAL_PORT REMOTE_PORT <<< "$PORT_MAPPING"
   IFS=$OLD_IFS  # Restore IFS to original value
 
-  $NIX_INFRA fleet port-forward -d "$WORK_DIR" --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet port-forward -d "$WORK_DIR" \
     --target="$TARGET" \
     --local-port="$LOCAL_PORT" \
     --remote-port="$REMOTE_PORT"
@@ -119,13 +119,13 @@ if [ "$CMD" = "update" ]; then
     exit 1
   fi
   (cd "$WORK_DIR" && git fetch origin && git reset --hard origin/$(git branch --show-current))
-  $NIX_INFRA fleet update -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet update -d "$WORK_DIR" --batch \
     --nixos-version=$NIXOS_VERSION \
     --target="$REST" \
     --node-module="node_types/standalone_machine.nix" \
     --rebuild
   
-  $NIX_INFRA fleet deploy-apps -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet deploy-apps -d "$WORK_DIR" --batch \
     --target="$REST"
   $NIX_INFRA fleet cmd -d "$WORK_DIR" --target="$REST" "nixos-rebuild switch --fast"
   exit 0
@@ -214,7 +214,7 @@ if [ "$CMD" = "create" ]; then
   # We split the provisioning calls so we can select --placement-groups
   # where it makes sense. Since provisioning takes a while we run
   # them in parallel as background jobs.
-  $NIX_INFRA fleet provision -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet provision -d "$WORK_DIR" --batch \
       --nixos-version=$NIXOS_VERSION \
       --ssh-key=$SSH_KEY \
       --location=hel1 \
@@ -224,7 +224,7 @@ if [ "$CMD" = "create" ]; then
 
   _provision=$(date +%s)
 
-  $NIX_INFRA fleet init-machine -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet init-machine -d "$WORK_DIR" --batch \
       --nixos-version=$NIXOS_VERSION \
       --target="$NODES" \
       --node-module="node_types/standalone_machine.nix"
@@ -237,7 +237,7 @@ if [ "$CMD" = "create" ]; then
   # Now the nodes are up an running, let install apps
   echo "INSTALLING APPS..."
 
-  $NIX_INFRA fleet deploy-apps -d "$WORK_DIR" --batch --env="$WORK_DIR/.env" \
+  $NIX_INFRA fleet deploy-apps -d "$WORK_DIR" --batch \
     --target="$NODES"
   $NIX_INFRA fleet cmd -d "$WORK_DIR" --target="$NODES" "nixos-rebuild switch --fast"
   

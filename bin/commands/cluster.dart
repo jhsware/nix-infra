@@ -5,8 +5,10 @@ import 'package:nix_infra/cluster_node.dart';
 import 'package:nix_infra/control_node.dart';
 import 'package:nix_infra/helpers.dart';
 import 'package:nix_infra/provision.dart';
+import 'package:nix_infra/secret_cleanup.dart';
 import 'package:nix_infra/ssh.dart';
 import 'package:nix_infra/types.dart';
+import 'certs.dart';
 import 'etcd.dart';
 import 'shared.dart';
 import 'utils.dart';
@@ -47,6 +49,7 @@ class ClusterCommand extends Command {
 
     addSubcommand(UploadCommand());
 
+    addSubcommand(CertsCommand());
     addSubcommand(EtcdCommand());
   }
 }
@@ -217,6 +220,19 @@ class InitNodeCommand extends Command {
     // Allow passing multiple node names
     final provider = await getProvider(workingDir, env, sshKeyName);
     final nodes = await provider.getServers(only: targets);
+    final ctrlNodes = await provider.getServers(only: ctrlNodeNames);
+    final cluster = await provider.getServers();
+
+    // Reads and decrypts every secret: one that is missing or cannot be read
+    // stops the command before a certificate is made or a node is changed.
+    final appDeployments = await prepareAppDeployments(
+      workingDir,
+      cluster,
+      nodes,
+      secretsPwd: secretsPwd,
+      overlayNetwork: true,
+      requireSecrets: true,
+    );
 
     await generateCerts(
       workingDir,
@@ -234,9 +250,6 @@ class InitNodeCommand extends Command {
     await deployEtcdCertsOnClusterNode(workingDir, nodes, [CertType.tls],
         debug: debug);
 
-    final ctrlNodes = await provider.getServers(only: ctrlNodeNames);
-    final cluster = await provider.getServers();
-
     await deployClusterNode(
       workingDir,
       cluster,
@@ -247,16 +260,10 @@ class InitNodeCommand extends Command {
       secretsPwd: secretsPwd,
     );
 
-    await deployAppsOnNode(
-      workingDir,
-      cluster,
-      nodes,
-      secretsPwd: secretsPwd,
-      debug: debug,
-      overlayNetwork: true,
-    );
+    final expectedSecrets =
+        await deployPreparedApps(workingDir, appDeployments, debug: debug);
 
-    await nixosRebuild(workingDir, nodes);
+    await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
     await triggerConfdUpdate(workingDir, nodes);
 
     await registerClusterNode(workingDir, nodes,
@@ -332,7 +339,8 @@ class DestroyCommand extends Command {
 
   DestroyCommand() {
     argParser
-      ..addFlag('batch', defaultsTo: false)
+      ..addFlag('batch',
+          defaultsTo: false, help: 'List the nodes, but do not ask')
       ..addOption('ctrl-nodes')
       ..addOption('target', mandatory: true);
   }
@@ -345,23 +353,48 @@ class DestroyCommand extends Command {
 
     final bool batch = argResults!['batch'];
     final sshKeyName = resolveSshKeyName(parent?.argResults, env);
-    final List<String> ctrlNodeNames =
-        argResults!['ctrl-nodes']?.split(' ') ?? env['CTRL_NODES']?.split(' ');
-    final List<String> targets = argResults!['target'].split(' ');
-
-    areYouSure('Are you sure you want to destroy these nodes?', batch);
+    final ctrlNodeNames = splitNames(
+        argResults!['ctrl-nodes'] ?? env['CTRL_NODES'],
+        what: '--ctrl-nodes (or CTRL_NODES)');
+    final targets = splitNames(argResults!['target'], what: '--target');
 
     final provider = await getProvider(workingDir, env, sshKeyName);
+    // Each of these throws when one of the names is not found.
     final ctrlNodes = await provider.getServers(only: ctrlNodeNames);
     final nodes = await provider.getServers(only: targets);
 
-    await unregisterClusterNode(workingDir, nodes, ctrlNodes: ctrlNodes)
-        .catchError((_) {});
+    final canDestroy = provider.supportsDestroyServer;
+    echo(canDestroy
+        ? 'These nodes will be destroyed, with all their data:'
+        : 'These nodes will be unregistered from the cluster (they are not '
+            'destroyed):');
+    areYouSure(
+        canDestroy
+            ? 'Are you sure you want to destroy these nodes?'
+            : 'Are you sure you want to unregister these nodes?',
+        batch,
+        affected: [for (final node in nodes) describeNode(node, provider)]);
+
+    // A node that cannot be reached must still be destroyable.
+    final notUnregistered = <String>[];
+    await Future.wait(nodes.map((node) async {
+      try {
+        await unregisterClusterNode(workingDir, [node], ctrlNodes: ctrlNodes);
+      } catch (error) {
+        notUnregistered.add(node.name);
+        echo('WARNING! ${node.name} was not unregistered from etcd. '
+            '${'$error'.replaceFirst('Exception: ', '')}');
+      }
+    }));
 
     // Check if provider supports destroying servers
-    if (!provider.supportsDestroyServer) {
+    if (!canDestroy) {
       echo('WARNING: The ${provider.providerName} provider does not support destroying servers.');
       echo('For self-hosted servers, remove them manually from servers.yaml instead.');
+      if (notUnregistered.isNotEmpty) {
+        throw Exception('Not unregistered from the cluster: '
+            '${notUnregistered.join(', ')}');
+      }
       echo('Node unregistered from cluster successfully.');
       return;
     }
@@ -412,7 +445,7 @@ class DeployAppsCommand extends Command {
     final provider = await getProvider(workingDir, env, sshKeyName);
     final nodes = await provider.getServers(only: targets);
     final cluster = await provider.getServers();
-    await deployAppsOnNode(
+    final expectedSecrets = await deployAppsOnNode(
       workingDir,
       cluster,
       nodes,
@@ -422,10 +455,12 @@ class DeployAppsCommand extends Command {
       testDir: testDir,
     );
     if (rebuild) {
-      await nixosRebuild(workingDir, nodes);
+      await rebuildAndRemoveUnusedSecrets(workingDir, nodes, expectedSecrets);
       // I don't believe this is needed for app updates, it should
       // be done automatically:
       // await triggerConfdUpdate(nodes);
+    } else {
+      await reportUnusedSecrets(workingDir, nodes, expectedSecrets);
     }
   }
 }

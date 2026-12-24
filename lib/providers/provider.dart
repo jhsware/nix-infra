@@ -1,5 +1,25 @@
 import 'dart:io';
+import 'package:nix_infra/escape.dart';
 import 'package:nix_infra/types.dart';
+
+/// The error `Server "<server>": <problem>`.
+Exception serverEntryException(String server, String problem) =>
+    Exception('Server ${quoteForMessage(server)}: $problem');
+
+/// Returns the result of [check] (a `check...` function of lib/escape.dart)
+/// for [value], the [field] of the entry of [server]. Throws an [Exception]
+/// that names both when it is refused; [showValue] false leaves the value
+/// out of the text.
+String checkServerField(String server, String field, String value,
+    String Function(String value, String what) check,
+    {bool showValue = true}) {
+  try {
+    return check(value, field);
+  } on UnsafeValueException catch (e) {
+    final shown = showValue ? ' ${quoteForMessage(value)}' : '';
+    throw serverEntryException(server, '$field$shown: ${e.reason}');
+  }
+}
 
 /// Abstract interface for infrastructure providers.
 ///

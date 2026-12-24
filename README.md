@@ -66,6 +66,60 @@ Use the [nix-infra-machine](https://github.com/jhsware/nix-infra-machine) templa
 
 Each template contains detailed instructions. You can either run the provided test script to automate installation, or clone the repo and create custom automation scripts.
 
+## Upgrading nix-infra
+
+These steps are for a project that you used with 0.18.0-beta or earlier. Do them in the project folder, in this order. The [CHANGELOG](./CHANGELOG.md) describes every change in detail.
+
+1. **Install the new version everywhere first:** on each computer that deploys the project, and in CI. An older version cannot read the secret files of step 3 (it skips them, so the machine runs without the secret) and does not know the placeholder of step 5.
+
+2. **Record the host keys of your machines.** nix-infra now checks them at every connection, and the MCP servers refuse a machine without a recorded key.
+
+   ```sh
+   nix-infra ssh-key record-host --target="web-1 web-2"
+   ```
+
+   Compare each fingerprint with the machine itself, in the console of your provider: `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Then commit `known_hosts`, and add `.known_hosts.lock` to `.gitignore`. See [Host Keys](./docs/SECURITY.md#host-keys).
+
+3. **Encrypt old secret files.** Files made before 0.18.0-beta are not encrypted, only encoded, and a coming release will refuse them.
+
+   ```sh
+   nix-infra secrets migrate --dry-run
+   nix-infra secrets migrate
+   ```
+
+   If the `secrets/` folder was ever committed, copied or shared before, change those secrets at their source too. See [Migrating existing secrets](./docs/SECRETS.md#migrating-existing-secrets).
+
+4. **Check your scripts and CI jobs.** What most often needs a change:
+
+   - Add `--batch` where a script answered a question with `echo y |`. Without a terminal, a command that asks now stops.
+   - Remote commands and `nixos-rebuild` that fail now give exit code 1. Allow for it where a failure is expected, such as `systemctl status` of a stopped service.
+   - A file named with `--env` must exist, and a relative path starts at the project folder (`-d`). Leave `--env` out to use the `.env` of the project.
+   - Variables of the environment now win over the same name in `.env`.
+   - `provision` stops when a named machine runs NixOS already. Make sure that your script does not destroy the machines when `provision` fails.
+   - `cluster etcd ctl` takes separate arguments: `-- get / --prefix`, not `-- "get / --prefix"`.
+
+5. **Keep `system.stateVersion` fixed.** In `configuration.nix`, replace `system.stateVersion = nixVersion;` with
+
+   ```nix
+   system.stateVersion = "[%%stateVersion%%]";
+   ```
+
+   Otherwise it changes with every upgrade to another NixOS release, and services such as PostgreSQL choose their defaults from it. See [Facts read on the node](./docs/ARCHITECTURE.md#facts-read-on-the-node).
+
+6. **Deploy the project once with the NixOS release that each machine runs now.** Start with a machine that is not critical:
+
+   ```sh
+   nix-infra fleet update --target="web-1" --node-module=node_types/web-server.nix
+   ```
+
+   In a cluster, use [`cluster update-ctrl` and `cluster update-node`](./docs/CLUSTER.md) instead, and look at the end dates of the certificates with `nix-infra cluster certs list`.
+
+7. **Restart the MCP servers,** and check the prompts that use them: `remote-command` accepts fewer commands, `file-upload` writes only below `/root/uploads`, and test scripts no longer get `HCLOUD_TOKEN` and passwords from the server. See [MCP Server Safety](./docs/SECURITY.md#mcp-server-safety).
+
+After that, you can update NixOS on the machines, one at a time, with `upgrade-nixos`: see [Upgrade NixOS](./docs/FLEET.md#upgrade-nixos).
+
+If you use nix-infra as a Dart library, read "Breaking changes for library users" in the CHANGELOG.
+
 ## Documentation
 
 Comprehensive documentation is available in the [`docs/`](./docs/) directory:

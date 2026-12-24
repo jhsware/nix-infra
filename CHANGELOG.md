@@ -2,6 +2,8 @@ NOTE: This are pre 1.0 releases, this means there can be breaking changes on min
 
 ## Unreleased
 
+To upgrade an existing project, follow the steps in README.md "Upgrading nix-infra".
+
 ### Breaking changes
 
 - BREAKING, SECURITY: the host key of a machine is checked at every connection, before the login, against the new file `known_hosts` in the project folder. Before, nix-infra accepted every key, so someone in the network path could answer for a machine and receive its secrets and configuration. The CLI records the key at the first connection to a machine and prints its fingerprint; that first connection is not checked. Afterwards another key stops the command with an error that shows both fingerprints. Your own `~/.ssh/known_hosts` is no longer read or changed. What to do in an existing project:
@@ -121,6 +123,7 @@ NOTE: This are pre 1.0 releases, this means there can be breaking changes on min
 
 ### Other changes and fixes
 
+- `provision` works with NixOS 26.05 and later. Before, the install ended without an error, but after the reboot the machine ran a mix of the old system and NixOS, without a default IPv4 route. A machine that was left in this state must be installed again: rebuild the server with Ubuntu first
 - `destroy` lists the name, address and provider of each machine above the question, `provision` the servers it will create and the existing machines with the system they run, and `ssh-key remove` the name and fingerprint of the key. With `--batch` they print the list and do not ask. `destroy` looks the machines up before it asks, so a name that does not exist stops it first. The help of `ssh-key remove` said that it adds a key
 - `provision` finds out whether a machine runs NixOS from `/etc/os-release`. Before, every system other than Ubuntu counted as NixOS, so a failed install on Debian or Rocky Linux was reported as a success
 - on Hetzner Cloud, the lists of servers, placement groups, SSH keys and server actions are now read page by page. Before, only the first page (25 entries) was read. In a project with more than 25 servers, a server on a later page was "not found", so every command failed for it, and the servers of the first page were listed more than once. A placement group after the first page was not seen, so `provision` tried to create it again. An SSH key after the first page was not found: `provision` and `ssh-key add` tried to register it again, and `ssh-key remove` did not remove it

@@ -73,7 +73,7 @@ When this prints `tag` instead of `commit`, the hash is that of the tag object: 
 
 ## Moving the pin of nixos-infect
 
-A release runs one commit of [nixos-infect](https://github.com/jhsware/nixos-infect) and one version of the Nix installer, both named with their SHA-256 in `lib/nixos_infect.dart`. A push to nixos-infect reaches the users only when the pin moves, in a release of nix-infra. This also holds for a fix, such as the ones for NixOS 26.05 (backlog item fc2aa126).
+A release runs one commit of [nixos-infect](https://github.com/jhsware/nixos-infect) and one version of the Nix installer, both named with their SHA-256 in `lib/nixos_infect.dart`. A push to nixos-infect reaches the users only when the pin moves, in a release of nix-infra. This also holds for a fix.
 
 1. Read the difference between the two commits. All of it runs as root on every new machine:
    `https://github.com/jhsware/nixos-infect/compare/<old commit>...<new commit>`

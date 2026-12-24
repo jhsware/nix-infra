@@ -8,11 +8,11 @@ import 'package:nix_infra/escape.dart';
 
 /// The commit of https://github.com/jhsware/nixos-infect that is used when
 /// the caller names no other. Change it together with [pinnedInfectSha256].
-const pinnedInfectCommit = 'ed4b37f35e8526e225ebe399925124e290c0a006';
+const pinnedInfectCommit = '957d385079f383f5a84d7d62673e5b8341d44867';
 
 /// The SHA-256 of the file `nixos-infect` at [pinnedInfectCommit].
 const pinnedInfectSha256 =
-    'aca672a523faf12dba0fcfd0611326511508a87fa29a83c24494d939c0df41b1';
+    'f8473855f3d43f7f2244d140deaf93f51d1dc1fc1f3cb08c1f2c5bba40d91425';
 
 /// The version of Nix that nixos-infect installs to build the first system.
 /// Change it together with [pinnedNixInstallerSha256].
